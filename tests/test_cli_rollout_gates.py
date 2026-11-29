@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable
 from types import SimpleNamespace
 
@@ -45,9 +47,9 @@ def rollout_server(monkeypatch):
     return server
 
 
-def _root_help(capsys) -> str:
+def _root_help(capsys, argv: list[str] | None = None) -> str:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["--help"])
+        cli.main(["--help"] if argv is None else argv)
     assert exc.value.code == 0
     return capsys.readouterr().out
 
@@ -134,6 +136,49 @@ def test_root_help_shows_everything_when_the_server_requires_an_upgrade(
     out = _root_help(capsys)
     assert "graph" in out
     assert "stickers" in out
+
+
+def test_help_read_stops_at_an_overall_deadline(rollout_server, monkeypatch) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow(request: httpx.Request) -> dict[str, list[str]]:
+        entered.set()
+        try:
+            release.wait(timeout=2)
+            return {"rollouts": ["entity-graph", "achievements"]}
+        finally:
+            finished.set()
+
+    rollout_server.body = slow
+    monkeypatch.setattr(cli, "_HELP_ROLLOUT_TIMEOUT", 0.02)
+    started = time.monotonic()
+    hidden = cli._hidden_gated_commands()
+    elapsed = time.monotonic() - started
+    assert entered.wait(timeout=2)
+    assert hidden == frozenset()
+    assert elapsed < 1.0
+    release.set()
+    assert finished.wait(timeout=2)
+
+
+@pytest.mark.parametrize("flag", ["--h", "--he", "--hel"])
+def test_shortened_root_help_hides_the_gated_nouns(rollout_server, capsys, flag: str) -> None:
+    rollout_server.body = {"rollouts": []}
+    out = _root_help(capsys, [flag])
+    assert "graph" not in out
+    assert "stickers" not in out
+    assert "hubs" in out
+    assert [request.url.path for request in rollout_server.seen] == ["/api/v1/rollouts"]
+
+
+@pytest.mark.parametrize("flag", ["--h", "--he", "--hel"])
+def test_shortened_graph_help_hides_its_verbs(rollout_server, capsys, flag: str) -> None:
+    rollout_server.body = {"rollouts": []}
+    out = _noun_help(capsys, ["graph", flag])
+    assert "Your strongest ties, strongest first." not in out
+    assert [request.url.path for request in rollout_server.seen] == ["/api/v1/rollouts"]
 
 
 def test_root_help_shows_everything_when_the_host_is_unreachable(rollout_server, capsys) -> None:
@@ -256,9 +301,13 @@ def test_ungated_noun_help_does_not_read_rollouts(rollout_server, capsys) -> Non
     [
         (["--help"], "root"),
         (["-h"], "root"),
+        (["--h"], "root"),
+        (["--hel"], "root"),
+        (["--help=x"], None),
         (["--profile", "p", "--help"], "root"),
         (["--profile=p", "-h"], "root"),
         (["graph", "--help"], "graph"),
+        (["graph", "--hel"], "graph"),
         (["graph", "list", "-h"], "graph"),
         (["stickers", "--help"], "stickers"),
         (["messages", "--help"], None),

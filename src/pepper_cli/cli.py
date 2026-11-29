@@ -734,9 +734,23 @@ def _register_account_commands(sub: Any) -> None:
 #: Top-level commands hidden from help until the server lists their rollout key.
 _GATED_COMMANDS = {"graph": "entity-graph", "stickers": "achievements"}
 
-#: How long help waits for the rollout list. Help is useful offline, so a slow
-#: server costs that account the hiding of a gated noun rather than holding up ``--help``.
+#: Absolute deadline for the help-time rollout read. httpx timeouts are per step,
+#: so the read runs on a daemon worker that help waits for at most this long.
+#: Help is useful offline, so a slow server costs that account the hiding of a
+#: gated noun rather than holding up ``--help``.
 _HELP_ROLLOUT_TIMEOUT = 2.0
+
+
+def _is_help_option(token: str) -> bool:
+    """Whether argparse treats this token as ``-h`` / ``--help``.
+
+    argparse accepts unambiguous long-option prefixes, so ``--hel`` prints help too.
+    An option with an explicit value (``--help=x``) is an error, not a help request.
+    """
+    if token == "-h":
+        return True
+    name, sep, _value = token.partition("=")
+    return not sep and len(name) > 2 and "--help".startswith(name)
 
 
 def _help_target(argv: Sequence[str]) -> str | None:
@@ -755,12 +769,12 @@ def _help_target(argv: Sequence[str]) -> str | None:
     for token in rest:
         if token == "--":
             break
-        if token in {"-h", "--help"}:
+        if _is_help_option(token):
             asked = True
             break
     if not asked or not rest:
         return None
-    if rest[0] in {"-h", "--help"}:
+    if _is_help_option(rest[0]):
         return "root"
     return rest[0] if rest[0] in _GATED_COMMANDS else None
 
@@ -787,13 +801,14 @@ def _misplaced_profile(argv: Sequence[str]) -> str | None:
 def _hidden_gated_commands() -> frozenset[str]:
     """Gated top-level commands whose rollout key the server does not list.
 
-    The read happens once per invocation, for help only. A 404 is an answer, not a
-    failure: an older server has no rollout endpoint, so no key is on and the gated
-    nouns stay hidden. Any other failure (no credentials, an unreadable credentials
-    file, the network, an unreadable body, a 426) hides nothing: help must still
-    print, and every command stays runnable. A 426 is deliberate here: the shared
-    handler for it wraps a command's handler, not the parser build that reads these
-    keys. Real commands still raise it and get their upgrade message.
+    The read happens once per invocation, for help only, and cannot hold help past
+    `_HELP_ROLLOUT_TIMEOUT`. A 404 is an answer, not a failure: an older server has
+    no rollout endpoint, so no key is on and the gated nouns stay hidden. Any other
+    failure (no credentials, an unreadable credentials file, the network, an
+    unreadable body, a 426) hides nothing: help must still print, and every command
+    stays runnable. A 426 is deliberate here: the shared handler for it wraps a
+    command's handler, not the parser build that reads these keys. Real commands
+    still raise it and get their upgrade message.
     """
     try:
         creds = credentials.load()
@@ -801,17 +816,37 @@ def _hidden_gated_commands() -> frozenset[str]:
         # ``load`` catches the file-format problems itself; a permission or I/O error
         # from ``exists``/``stat``/``open`` arrives as ``OSError``.
         return frozenset()
-    try:
-        with api_client.ApiClient(
-            server_url=creds.server_url, token=creds.token, timeout=_HELP_ROLLOUT_TIMEOUT
-        ) as api:
-            enabled = api.rollout_keys()
-    except (
-        api_client.ApiError,
-        api_client.UpgradeRequiredError,
-        api_client.ProxyEnvironmentError,
-        httpx.RequestError,
-    ):
+
+    # An httpx timeout is per connect/read/write, so a slow drip can hold a request
+    # open past any fixed limit. Run the read on a daemon worker and wait only until
+    # one absolute deadline; the request also gets the remaining budget as its
+    # timeout so the worker winds down on its own. Nothing here can stop help.
+    deadline = time.monotonic() + _HELP_ROLLOUT_TIMEOUT
+    enabled: frozenset[str] | None = None
+
+    def read() -> None:
+        nonlocal enabled
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            with api_client.ApiClient(
+                server_url=creds.server_url, token=creds.token, timeout=remaining
+            ) as api:
+                enabled = api.rollout_keys()
+        except (
+            api_client.ApiError,
+            api_client.UpgradeRequiredError,
+            api_client.ProxyEnvironmentError,
+            httpx.RequestError,
+            OSError,
+        ):
+            return
+
+    worker = threading.Thread(target=read, name="pepper-help-rollouts", daemon=True)
+    worker.start()
+    worker.join(max(deadline - time.monotonic(), 0.0))
+    if worker.is_alive() or enabled is None:
         return frozenset()
     return frozenset(name for name, key in _GATED_COMMANDS.items() if key not in enabled)
 
