@@ -327,13 +327,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     proctitle.set_process_title("pepper")
     argv = list(sys.argv[1:]) if argv is None else list(argv)
 
-    # Build the parser first so the set of known subcommand names
-    # comes from the same place that registers them. If we hard-coded
-    # the names here, a future ``trajectory`` (or whatever) subparser
-    # would silently fall into the implicit-chat path until someone
-    # remembered to bump the constant.
-    parser, subcommand_names = _build_parser()
-
     # A leading ``--profile NAME`` is consumed before the implicit-chat
     # decision below, so ``pepper --profile x groups …`` reaches ``groups``
     # and ``pepper --profile x hello`` is still implicit chat. Set on every
@@ -344,6 +337,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"pepper: {exc}", file=sys.stderr)
         return 2
+
+    # Build the parser before the implicit-chat decision so the set of known
+    # subcommand names comes from the same place that registers them. If we
+    # hard-coded the names here, a future ``trajectory`` (or whatever) subparser
+    # would silently fall into the implicit-chat path until someone remembered to
+    # bump the constant. Only root help asks the server which gated nouns this
+    # account may see; running a command never waits on that read.
+    if _root_help_requested(argv):
+        parser, subcommand_names = _build_parser(hidden=_hidden_gated_commands())
+    else:
+        parser, subcommand_names = _build_parser()
 
     if not argv:
         # Bare ``pepper`` opens the full-screen TUI on a real terminal and
@@ -721,7 +725,70 @@ def _register_account_commands(sub: Any) -> None:
     p.set_defaults(handler=cmd_preferences_edit)
 
 
-def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
+#: Top-level commands hidden from help until the server lists their rollout key.
+_GATED_COMMANDS = {"graph": "entity-graph", "stickers": "achievements"}
+
+#: How long root help waits for the rollout list. Help is useful offline, so a slow
+#: server costs that account the hiding of a gated noun rather than holding up ``--help``.
+_HELP_ROLLOUT_TIMEOUT = 2.0
+
+
+def _root_help_requested(argv: Sequence[str]) -> bool:
+    """Whether this invocation prints the root parser's help, not a subcommand's."""
+    rest = list(argv)
+    if rest[:1] == ["--profile"]:
+        rest = rest[2:]
+    elif rest[:1] and rest[0].startswith("--profile="):
+        rest = rest[1:]
+    return bool(rest) and rest[0] in {"-h", "--help"}
+
+
+def _hidden_gated_commands() -> frozenset[str]:
+    """Gated top-level commands whose rollout key the server does not list.
+
+    The read happens once per invocation, for root help only. A 404 is an answer, not a
+    failure: an older server has no rollout endpoint, so no key is on and the gated
+    nouns stay hidden. Any other failure (no credentials, the network, an unreadable
+    body) hides nothing: help must still print, and every command stays runnable.
+    """
+    try:
+        creds = credentials.load()
+    except credentials.CredentialsError:
+        return frozenset()
+    try:
+        with api_client.ApiClient(
+            server_url=creds.server_url, token=creds.token, timeout=_HELP_ROLLOUT_TIMEOUT
+        ) as api:
+            enabled = api.rollout_keys()
+    except (api_client.ApiError, api_client.ProxyEnvironmentError, httpx.RequestError):
+        return frozenset()
+    return frozenset(name for name, key in _GATED_COMMANDS.items() if key not in enabled)
+
+
+def _add_gated_subparser(
+    sub: Any,
+    name: str,
+    *,
+    hidden: frozenset[str],
+    help_text: str,
+    description: str,
+    parents: Sequence[argparse.ArgumentParser] = (),
+) -> argparse.ArgumentParser:
+    """Register a gated noun, leaving its help line out when it is hidden.
+
+    Leaving the ``help`` keyword out creates no ``_ChoicesPseudoAction``, so the noun is
+    absent from the parent's help list. Passing ``help=argparse.SUPPRESS`` does not:
+    Python 3.13's formatter prints the pseudo-action with ``==SUPPRESS==`` as its text.
+    ``add_parser`` still registers the noun either way, so it stays runnable.
+    """
+    if name in hidden:
+        return sub.add_parser(name, description=description, parents=parents)
+    return sub.add_parser(name, help=help_text, description=description, parents=parents)
+
+
+def _build_parser(
+    *, hidden: frozenset[str] = frozenset()
+) -> tuple[argparse.ArgumentParser, frozenset[str]]:
     """Construct the argparse parser and return it alongside the
     frozen set of subcommand names registered on it.
 
@@ -730,6 +797,10 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
     :func:`main` in sync with whatever subparsers we declare — new
     commands added to this function are automatically excluded from
     the chat fallback without a second edit.
+
+    ``hidden`` names gated commands to leave out of help. They stay registered and
+    parseable: a person who knows the command can still run it and get the server's
+    answer, and only the noun list stops advertising it.
     """
     parser = argparse.ArgumentParser(
         prog="pepper",
@@ -1095,9 +1166,11 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
     )
     p.set_defaults(handler=cmd_feed_show)
 
-    p = sub.add_parser(
+    p = _add_gated_subparser(
+        sub,
         "stickers",
-        help="Your sticker book: the stickers Pepper's weekly Wrapped has awarded you.",
+        hidden=hidden,
+        help_text="Your sticker book: the stickers Pepper's weekly Wrapped has awarded you.",
         description=(
             "List the stickers you have earned in the Sunday Wrapped, with each one's tier and how "
             "many weeks you earned it. --all adds the ones you have not earned yet and how to earn "
@@ -1255,9 +1328,11 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
     )
     p.set_defaults(handler=cmd_hubs_notify)
 
-    p_graph = sub.add_parser(
+    p_graph = _add_gated_subparser(
+        sub,
         "graph",
-        help="Inspect the people Pepper has seen in your mail and meetings; merge duplicates.",
+        hidden=hidden,
+        help_text="Inspect the people Pepper has seen in your mail and meetings; merge duplicates.",
         description=(
             "Read what Pepper's entity graph holds: who someone is to you, when you last spoke, "
             "how close the tie is and your past meetings. The graph is built from mail headers and "

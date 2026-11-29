@@ -2780,6 +2780,25 @@ class ApiClient:
         resp = self._request("GET", "/api/v1/whoami", timeout=timeout)
         return _whoami_from(_wire_row(resp.json(), "whoami response"), "whoami response")
 
+    def rollout_keys(self, *, timeout: float | None = None) -> frozenset[str]:
+        """``GET /api/v1/rollouts``: the rollout keys turned on for this token's person.
+
+        A 404 means an older server with no rollout endpoint, so no key is on. Unknown
+        keys are returned as-is and ignored by callers. A body that cannot be read raises,
+        so a caller deciding what to show falls back to showing everything.
+        """
+        try:
+            resp = self._request("GET", "/api/v1/rollouts", timeout=timeout)
+        except ApiError as exc:
+            if exc.status == 404:
+                return frozenset()
+            raise
+        body = _wire_row(resp.json(), "rollouts response")
+        keys = body.get("rollouts")
+        if not isinstance(keys, list):
+            raise _malformed("rollouts response field 'rollouts' has the wrong type")
+        return frozenset(key for key in keys if isinstance(key, str))
+
     def get_agent_self(self) -> AgentSelf | None:
         """``GET /api/v1/groups/self``: who this agent token is. Agent tokens only (a PAT is a
         403). ``None`` when the server has no such route (a 404, an older server), so the caller
