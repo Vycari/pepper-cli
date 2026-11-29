@@ -337,14 +337,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"pepper: {exc}", file=sys.stderr)
         return 2
+    if misplaced := _misplaced_profile(argv):
+        print(f"pepper: {_UNAPPLIED_PROFILE.format(option=misplaced)}", file=sys.stderr)
+        raise SystemExit(2)
 
     # Build the parser before the implicit-chat decision so the set of known
     # subcommand names comes from the same place that registers them. If we
     # hard-coded the names here, a future ``trajectory`` (or whatever) subparser
     # would silently fall into the implicit-chat path until someone remembered to
-    # bump the constant. Only root help asks the server which gated nouns this
-    # account may see; running a command never waits on that read.
-    if _root_help_requested(argv):
+    # bump the constant. Help for the root or a gated noun asks the server which
+    # gated commands this account may see; running a command never waits on that read.
+    if _help_target(argv) is not None:
         parser, subcommand_names = _build_parser(hidden=_hidden_gated_commands())
     else:
         parser, subcommand_names = _build_parser()
@@ -428,6 +431,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
 
 
+#: Error for a ``--profile`` that was not the one leading argument.
+_UNAPPLIED_PROFILE = (
+    "{option} was not applied: give --profile NAME exactly once, spelled in full, "
+    "as the first argument (pepper --profile NAME <command> ...)."
+)
+
+
 def _consume_profile(argv: list[str]) -> tuple[str | None, list[str]]:
     """Strip a leading ``--profile NAME`` / ``--profile=NAME`` from ``argv``.
 
@@ -467,11 +477,7 @@ class _RejectUnappliedProfile(argparse.Action):
         option_string: str | None = None,
     ) -> None:
         del namespace, values
-        parser.error(
-            f"{option_string or '--profile'} was not applied: give --profile NAME "
-            "exactly once, spelled in full, as the first argument "
-            "(pepper --profile NAME <command> ...)."
-        )
+        parser.error(_UNAPPLIED_PROFILE.format(option=option_string or "--profile"))
 
 
 def _bare_opens_tui() -> bool:
@@ -728,32 +734,70 @@ def _register_account_commands(sub: Any) -> None:
 #: Top-level commands hidden from help until the server lists their rollout key.
 _GATED_COMMANDS = {"graph": "entity-graph", "stickers": "achievements"}
 
-#: How long root help waits for the rollout list. Help is useful offline, so a slow
+#: How long help waits for the rollout list. Help is useful offline, so a slow
 #: server costs that account the hiding of a gated noun rather than holding up ``--help``.
 _HELP_ROLLOUT_TIMEOUT = 2.0
 
 
-def _root_help_requested(argv: Sequence[str]) -> bool:
-    """Whether this invocation prints the root parser's help, not a subcommand's."""
+def _help_target(argv: Sequence[str]) -> str | None:
+    """Which parser help this invocation asks for, or ``None`` when it asks for none.
+
+    ``"root"`` is top-level help. A gated noun's name means help for that noun or one of
+    its verbs, so the rollout read also runs for ``pepper graph --help`` and
+    ``pepper graph list --help``. Help for an ungated noun needs no read.
+    """
     rest = list(argv)
     if rest[:1] == ["--profile"]:
         rest = rest[2:]
     elif rest[:1] and rest[0].startswith("--profile="):
         rest = rest[1:]
-    return bool(rest) and rest[0] in {"-h", "--help"}
+    asked = False
+    for token in rest:
+        if token == "--":
+            break
+        if token in {"-h", "--help"}:
+            asked = True
+            break
+    if not asked or not rest:
+        return None
+    if rest[0] in {"-h", "--help"}:
+        return "root"
+    return rest[0] if rest[0] in _GATED_COMMANDS else None
+
+
+def _misplaced_profile(argv: Sequence[str]) -> str | None:
+    """A ``--profile`` still in ``argv`` after the leading one was consumed.
+
+    argparse's own reject action never sees it when an earlier ``--help`` exits, which
+    would otherwise leave the default login's rollout keys deciding the help. Leading
+    option abbreviations are checked too, since argparse accepts them.
+    """
+    leading = True
+    for token in argv:
+        if token == "--":
+            return None
+        option = token.split("=", 1)[0]
+        if option == "--profile" or (leading and "--profile".startswith(option)):
+            return option
+        if not token.startswith("-"):
+            leading = False
+    return None
 
 
 def _hidden_gated_commands() -> frozenset[str]:
     """Gated top-level commands whose rollout key the server does not list.
 
-    The read happens once per invocation, for root help only. A 404 is an answer, not a
+    The read happens once per invocation, for help only. A 404 is an answer, not a
     failure: an older server has no rollout endpoint, so no key is on and the gated
-    nouns stay hidden. Any other failure (no credentials, the network, an unreadable
-    body) hides nothing: help must still print, and every command stays runnable.
+    nouns stay hidden. Any other failure (no credentials, an unreadable credentials
+    file, the network, an unreadable body) hides nothing: help must still print, and
+    every command stays runnable.
     """
     try:
         creds = credentials.load()
-    except credentials.CredentialsError:
+    except (credentials.CredentialsError, OSError):
+        # ``load`` catches the file-format problems itself; a permission or I/O error
+        # from ``exists``/``stat``/``open`` arrives as ``OSError``.
         return frozenset()
     try:
         with api_client.ApiClient(
@@ -1340,8 +1384,27 @@ def _build_parser(
             "Reads are read-only; merge, undo, not-same and household change the graph."
         ),
     )
-    sub_graph = p_graph.add_subparsers(dest="graph_action", required=True)
-    p = sub_graph.add_parser(
+    if "graph" in hidden:
+        sub_graph = p_graph.add_subparsers(
+            dest="graph_action", required=True, metavar="GRAPH_ACTION"
+        )
+    else:
+        sub_graph = p_graph.add_subparsers(dest="graph_action", required=True)
+
+    def add_graph_verb(sub: Any, name: str, **kwargs: Any) -> argparse.ArgumentParser:
+        """Register a graph verb, leaving its help line out when the noun is hidden.
+
+        Same reason as :func:`_add_gated_subparser`: omitting ``help`` creates no
+        ``_ChoicesPseudoAction``, so the verb is absent from the help list, while
+        ``argparse.SUPPRESS`` would print ``==SUPPRESS==``. The verb still parses and
+        reaches its handler.
+        """
+        if "graph" in hidden:
+            kwargs.pop("help", None)
+        return sub.add_parser(name, **kwargs)
+
+    p = add_graph_verb(
+        sub_graph,
         "list",
         help="Your strongest ties, strongest first.",
         parents=[_json_parent],
@@ -1350,7 +1413,8 @@ def _build_parser(
         "--limit", type=int, default=10, metavar="N", help="How many people (default 10, max 50)."
     )
     p.set_defaults(handler=cmd_graph_people)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "search",
         help="Look a person up by email address or part of a name.",
         description="An exact email address, else part of a name or address.",
@@ -1361,14 +1425,16 @@ def _build_parser(
         "--limit", type=int, default=10, metavar="N", help="How many people (default 10, max 50)."
     )
     p.set_defaults(handler=cmd_graph_people)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "show",
         help="The attendees of one calendar event, as cards.",
         parents=[_json_parent],
     )
     p.add_argument("event", metavar="EVENT_ID", help="A calendar event id (see 'graph upcoming').")
     p.set_defaults(handler=cmd_graph_brief)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "upcoming",
         help="Your next meetings the graph knows, with each attendee's card.",
         parents=[_json_parent],
@@ -1377,7 +1443,8 @@ def _build_parser(
         "--limit", type=int, default=5, metavar="N", help="How many meetings (default 5, max 50)."
     )
     p.set_defaults(handler=cmd_graph_upcoming)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "entity",
         help="One of your entities: its edges by type, and its catalog entry.",
         description=(
@@ -1400,7 +1467,8 @@ def _build_parser(
         "--history", action="store_true", help="Include closed edges, marked with when they closed."
     )
     p.set_defaults(handler=cmd_graph_entity)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "catalog",
         help="A catalog entry and the entities of yours that link to it.",
         description=(
@@ -1416,7 +1484,8 @@ def _build_parser(
         "--history", action="store_true", help="Include closed edges, marked with when they closed."
     )
     p.set_defaults(handler=cmd_graph_catalog)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "merge",
         help="Merge two of your entities into one.",
         description=(
@@ -1429,14 +1498,16 @@ def _build_parser(
     p.add_argument("from_id", metavar="FROM_ID", help="The entity to merge away.")
     p.add_argument("into_id", metavar="INTO_ID", help="The entity to merge it into.")
     p.set_defaults(handler=cmd_graph_merge)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "merges",
         help="The merge history of one entity (undone merges included).",
         parents=[_json_parent],
     )
     p.add_argument("entity_id", metavar="ID", help="An entity id (see 'graph list').")
     p.set_defaults(handler=cmd_graph_merges)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "undo",
         help="Undo one of your merges (last in, first out).",
         description=(
@@ -1447,14 +1518,16 @@ def _build_parser(
     )
     p.add_argument("log_id", metavar="LOG_ID", help="A merge log id (see 'graph merges').")
     p.set_defaults(handler=cmd_graph_undo)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "duplicates",
         help="People who look like the same person.",
         description="Likely duplicates, computed now. Act with 'graph merge' or 'graph not-same'.",
         parents=[_json_parent],
     )
     p.set_defaults(handler=cmd_graph_duplicates)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "not-same",
         help="Say two entities are different people.",
         description="Mark a pair as different people so they are not joined automatically.",
@@ -1463,7 +1536,8 @@ def _build_parser(
     p.add_argument("a_id", metavar="A_ID", help="One entity id.")
     p.add_argument("b_id", metavar="B_ID", help="The other entity id.")
     p.set_defaults(handler=cmd_graph_not_same)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "suggestions",
         help='Pepper\'s open "same thing?" questions about your entities.',
         description=(
@@ -1474,7 +1548,8 @@ def _build_parser(
     )
     p.add_argument("--entity", metavar="ID", help="Only the questions about this entity.")
     p.set_defaults(handler=cmd_graph_suggestions)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "decide",
         help='Answer one "same thing?" question.',
         description=(
@@ -1488,13 +1563,15 @@ def _build_parser(
     )
     p.add_argument("answer", choices=_GRAPH_ANSWERS, help="Your answer.")
     p.set_defaults(handler=cmd_graph_decide)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "households",
         help="Your households: shared addresses kept off every person.",
         parents=[_json_parent],
     )
     p.set_defaults(handler=cmd_graph_households)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "household-create",
         help="Make a household from an address.",
         description=(
@@ -1514,13 +1591,14 @@ def _build_parser(
         help="Another member's person entity id (repeatable, up to 20).",
     )
     p.set_defaults(handler=cmd_graph_household_create)
-    p = sub_graph.add_parser(
-        "household-add", help="Add a person to a household.", parents=[_json_parent]
+    p = add_graph_verb(
+        sub_graph, "household-add", help="Add a person to a household.", parents=[_json_parent]
     )
     p.add_argument("household_id", metavar="HOUSEHOLD_ID", help="A household id.")
     p.add_argument("entity_id", metavar="ID", help="The person entity to add.")
     p.set_defaults(handler=cmd_graph_household_add)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "household-remove",
         help="Remove a member from a household (you, unless --member is given).",
         parents=[_json_parent],
@@ -1528,7 +1606,8 @@ def _build_parser(
     p.add_argument("household_id", metavar="HOUSEHOLD_ID", help="A household id.")
     p.add_argument("--member", metavar="ID", help="The person entity to remove (default: you).")
     p.set_defaults(handler=cmd_graph_household_remove)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "household-dissolve",
         help="Undo a household: its address goes back to a person.",
         parents=[_json_parent],
@@ -1540,7 +1619,8 @@ def _build_parser(
         help="The person entity the address goes back to (default: the household becomes one).",
     )
     p.set_defaults(handler=cmd_graph_household_dissolve)
-    p = sub_graph.add_parser(
+    p = add_graph_verb(
+        sub_graph,
         "me",
         help="List the addresses you marked as your own; 'me mark' and 'me unmark' change them.",
         description=(
@@ -1560,8 +1640,12 @@ def _build_parser(
         default=argparse.SUPPRESS,
         help="Emit JSON on stdout instead of text (also on when PEPPER_JSON=1).",
     )
-    sub_me = p.add_subparsers(dest="graph_me_action", metavar="{mark,unmark}")
-    p = sub_me.add_parser(
+    sub_me = p.add_subparsers(
+        dest="graph_me_action",
+        metavar="ME_ACTION" if "graph" in hidden else "{mark,unmark}",
+    )
+    p = add_graph_verb(
+        sub_me,
         "mark",
         help="Mark an entity's addresses as yours.",
         description=(
@@ -1581,7 +1665,8 @@ def _build_parser(
     )
     which.add_argument("--all", action="store_true", help="Every email address the entity has.")
     p.set_defaults(handler=cmd_graph_me_mark)
-    p = sub_me.add_parser(
+    p = add_graph_verb(
+        sub_me,
         "unmark",
         help="Take one address off your marks.",
         description=(

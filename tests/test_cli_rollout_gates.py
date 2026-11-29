@@ -1,4 +1,4 @@
-"""Rollout-gated top-level commands: root help hides only what the server turns off."""
+"""Rollout-gated top-level commands: help hides only what the server turns off."""
 
 from __future__ import annotations
 
@@ -178,16 +178,85 @@ def test_a_hidden_noun_is_still_registered_and_dispatches(capsys) -> None:
 
 
 @pytest.mark.parametrize(
+    "error", [PermissionError("permission denied"), OSError("input/output error")]
+)
+def test_root_help_prints_when_the_credentials_file_cannot_be_read(
+    monkeypatch, capsys, error: OSError
+) -> None:
+    def boom() -> None:
+        raise error
+
+    monkeypatch.setattr(credentials, "load", boom)
+    out = _root_help(capsys)
+    assert "graph" in out
+    assert "stickers" in out
+
+
+@pytest.mark.parametrize("argv", [["--help", "--profile", "work"], ["--help", "--prof", "work"]])
+def test_profile_after_help_is_an_error_not_the_default_logins_help(
+    rollout_server, capsys, argv: list[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "was not applied" in captured.err
+    assert rollout_server.seen == []
+
+
+def _noun_help(capsys, argv: list[str]) -> str:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 0
+    return capsys.readouterr().out
+
+
+def test_gated_noun_help_hides_its_verbs_when_the_key_is_absent(rollout_server, capsys) -> None:
+    rollout_server.body = {"rollouts": []}
+    out = _noun_help(capsys, ["graph", "--help"])
+    assert "pepper graph" in out
+    assert "Your strongest ties, strongest first." not in out
+    assert "Look a person up by email address" not in out
+    assert [request.url.path for request in rollout_server.seen] == ["/api/v1/rollouts"]
+
+
+def test_gated_noun_help_shows_its_verbs_when_the_key_is_listed(rollout_server, capsys) -> None:
+    rollout_server.body = {"rollouts": ["entity-graph"]}
+    out = _noun_help(capsys, ["graph", "--help"])
+    assert "Your strongest ties, strongest first." in out
+    assert "Look a person up by email address" in out
+
+
+def test_gated_leaf_noun_help_still_prints_when_the_key_is_absent(rollout_server, capsys) -> None:
+    rollout_server.body = {"rollouts": []}
+    out = _noun_help(capsys, ["stickers", "--help"])
+    assert "pepper stickers" in out
+    assert [request.url.path for request in rollout_server.seen] == ["/api/v1/rollouts"]
+
+
+def test_ungated_noun_help_does_not_read_rollouts(rollout_server, capsys) -> None:
+    out = _noun_help(capsys, ["messages", "--help"])
+    assert "pepper messages" in out
+    assert rollout_server.seen == []
+
+
+@pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        (["--help"], True),
-        (["-h"], True),
-        (["--profile", "p", "--help"], True),
-        (["--profile=p", "-h"], True),
-        ([], False),
-        (["graph", "--help"], False),
-        (["--profile"], False),
+        (["--help"], "root"),
+        (["-h"], "root"),
+        (["--profile", "p", "--help"], "root"),
+        (["--profile=p", "-h"], "root"),
+        (["graph", "--help"], "graph"),
+        (["graph", "list", "-h"], "graph"),
+        (["stickers", "--help"], "stickers"),
+        (["messages", "--help"], None),
+        (["chat", "--help"], None),
+        (["graph"], None),
+        ([], None),
+        (["--profile"], None),
     ],
 )
-def test_root_help_requested(argv: list[str], expected: bool) -> None:
-    assert cli._root_help_requested(argv) is expected
+def test_help_target(argv: list[str], expected: str | None) -> None:
+    assert cli._help_target(argv) == expected
