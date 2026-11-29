@@ -790,8 +790,10 @@ def _hidden_gated_commands() -> frozenset[str]:
     The read happens once per invocation, for help only. A 404 is an answer, not a
     failure: an older server has no rollout endpoint, so no key is on and the gated
     nouns stay hidden. Any other failure (no credentials, an unreadable credentials
-    file, the network, an unreadable body) hides nothing: help must still print, and
-    every command stays runnable.
+    file, the network, an unreadable body, a 426) hides nothing: help must still
+    print, and every command stays runnable. A 426 is deliberate here: the shared
+    handler for it wraps a command's handler, not the parser build that reads these
+    keys. Real commands still raise it and get their upgrade message.
     """
     try:
         creds = credentials.load()
@@ -804,7 +806,12 @@ def _hidden_gated_commands() -> frozenset[str]:
             server_url=creds.server_url, token=creds.token, timeout=_HELP_ROLLOUT_TIMEOUT
         ) as api:
             enabled = api.rollout_keys()
-    except (api_client.ApiError, api_client.ProxyEnvironmentError, httpx.RequestError):
+    except (
+        api_client.ApiError,
+        api_client.UpgradeRequiredError,
+        api_client.ProxyEnvironmentError,
+        httpx.RequestError,
+    ):
         return frozenset()
     return frozenset(name for name, key in _GATED_COMMANDS.items() if key not in enabled)
 

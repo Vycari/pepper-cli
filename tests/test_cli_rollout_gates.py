@@ -126,6 +126,16 @@ def test_root_help_shows_everything_when_the_read_fails(rollout_server, capsys) 
     assert "stickers" in out
 
 
+def test_root_help_shows_everything_when_the_server_requires_an_upgrade(
+    rollout_server, capsys
+) -> None:
+    rollout_server.status = 426
+    rollout_server.body = {"detail": "Upgrade now", "minimum_version": "9.0.0"}
+    out = _root_help(capsys)
+    assert "graph" in out
+    assert "stickers" in out
+
+
 def test_root_help_shows_everything_when_the_host_is_unreachable(rollout_server, capsys) -> None:
     rollout_server.error = httpx.ConnectError("no route to host")
     out = _root_help(capsys)
