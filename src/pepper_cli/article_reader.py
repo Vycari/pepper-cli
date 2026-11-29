@@ -206,28 +206,36 @@ class _Page(HTMLParser):
 
 def _walk(node: Any, key: str) -> Any:
     """The first value under ``key`` anywhere in a JSON-LD structure."""
-    if isinstance(node, dict):
-        if node.get(key):
-            return node[key]
-        for v in node.values():
-            if (found := _walk(v, key)) is not None:
-                return found
-    elif isinstance(node, list):
-        for v in node:
-            if (found := _walk(v, key)) is not None:
-                return found
+    # JSON-LD is third-party text. A recursive walk can exceed the interpreter's depth
+    # limit on a deeply nested block even after json.loads() accepted it, so use a stack.
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if current.get(key):
+                return current[key]
+            stack.extend(reversed(list(current.values())))
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
     return None
 
 
 def _name(value: Any) -> str | None:
-    if isinstance(value, str):
-        return _clean(value) or None
-    if isinstance(value, dict):
-        return _name(value.get("name"))
-    if isinstance(value, list):
-        names = [n for v in value if (n := _name(v))]
-        return ", ".join(names) or None
-    return None
+    # Author values can nest dicts and lists as deeply as the rest of the JSON-LD block.
+    names: list[str] = []
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if name := _clean(current):
+                names.append(name)
+        elif isinstance(current, dict):
+            nested = current.get("name")
+            if nested is not None:
+                stack.append(nested)
+        elif isinstance(current, list):
+            stack.extend(reversed(current))
+    return ", ".join(names) or None
 
 
 def parse(url: str, text: str) -> Article:
@@ -240,7 +248,9 @@ def parse(url: str, text: str) -> Article:
     for block in page.jsonld:
         try:
             ld.append(json.loads(block))
-        except ValueError:
+        except (ValueError, RecursionError):
+            # Malformed or too deeply nested JSON-LD is metadata we cannot use. The page's
+            # title and paragraphs do not depend on it.
             continue
     m = page.meta
     author = m.get("author") or m.get("article:author") or m.get("twitter:creator")
