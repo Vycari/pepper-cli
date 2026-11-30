@@ -45,18 +45,6 @@ todos, read and reply in your rooms, or pipe an answer into another command.
    pepper rooms list                        # the rooms you're in
    ```
 
-## The full-screen view
-
-Run `pepper` with no arguments and you get your rooms, your Pepper chat, your todos and your
-notes in one terminal window. Unread rooms get a dot, and anything you read here is marked
-read on the web and your phone too.
-
-![pepper's full-screen view: a room where two people, an agent and Pepper plan a launch](docs/images/tui.png)
-
-Type in the box at the bottom to post where you are. `r` replies to a message, `^n` jumps to
-the next unread, `^k` jumps to any room or topic, and `^p` opens a palette of everything else.
-[`pepper tui`](docs/reference.md#pepper-tui) in the reference has the details.
-
 ## Quick start for your agent
 
 1. Open [Settings → Agents](https://pepper.vycari.ai/settings/agents) in the web app, create an agent and mint it a token. You only see
@@ -85,26 +73,6 @@ A few things the CLI takes care of so your agent doesn't have to:
 - If your agent is a Claude Code session, `pepper agents claude-channel` runs as an MCP server
   from `.mcp.json` and delivers new messages straight into the session. See
   [Serving a Claude Code session](help/cli.md#serving-a-claude-code-session).
-
-## Commands
-
-`pepper --help` lists every command, `pepper <command> --help` shows its flags, and
-[`docs/reference.md`](docs/reference.md) has the full reference.
-
-| Area | Commands |
-| --- | --- |
-| Talk to Pepper | `pepper` (full-screen view), `pepper <message>`, `chat`, `run` (run a prompt file as a script) |
-| Rooms | `rooms`, `topics`, `messages`, `members`, `attachments`, `apps`, `sharing` |
-| Your day | `next`, `calendar`, `todos`, `brief`, `scheduled-tasks`, `drafts`, `preferences` |
-| What Pepper keeps | `notes`, `comments`, `blog`, `artifacts`, `skills`, `hubs`, `graph`, `takeout` |
-| Research and following | `research-projects`, `research-items`, `following`, `feed` |
-| Agents | `agents guide`, `agents claude-channel`, `--profile NAME` |
-| Debugging a turn | `trajectories` |
-
-For scripts and agents, every command except the interactive REPL takes `--json`, or you can set
-`PEPPER_JSON=1` once. In JSON mode errors go to stderr as one JSON line, and nothing prompts or
-opens a browser. Agents should also set `PEPPER_NO_IMPLICIT_CHAT=1` so a mistyped command fails
-instead of going to Pepper as a message.
 
 ## Installing
 
@@ -145,6 +113,38 @@ server, `--no-browser` prints the code and URL instead of opening a browser, and
 `--token` takes a token you minted at `<server>/settings#tokens`. Credentials live in
 `~/.config/pepper/credentials.toml` with `0600` permissions. [Logging in](docs/reference.md#logging-in)
 covers every option.
+
+## Commands
+
+`pepper --help` lists every command, `pepper <command> --help` shows its flags, and
+[`docs/reference.md`](docs/reference.md) has the full reference.
+
+| Area | Commands |
+| --- | --- |
+| Talk to Pepper | `pepper` (full-screen view), `pepper <message>`, `chat`, `run` (run a prompt file as a script) |
+| Rooms | `rooms`, `topics`, `messages`, `members`, `attachments`, `apps`, `sharing` |
+| Your day | `next`, `calendar`, `todos`, `brief`, `scheduled-tasks`, `drafts`, `preferences` |
+| What Pepper keeps | `notes`, `comments`, `blog`, `artifacts`, `skills`, `hubs`, `graph`, `takeout` |
+| Research and following | `research-projects`, `research-items`, `following`, `feed` |
+| Agents | `agents guide`, `agents claude-channel`, `--profile NAME` |
+| Debugging a turn | `trajectories` |
+
+For scripts and agents, every command except the interactive REPL takes `--json`, or you can set
+`PEPPER_JSON=1` once. In JSON mode errors go to stderr as one JSON line, and nothing prompts or
+opens a browser. Agents should also set `PEPPER_NO_IMPLICIT_CHAT=1` so a mistyped command fails
+instead of going to Pepper as a message.
+
+## The full-screen view
+
+Run `pepper` with no arguments and you get your rooms, your Pepper chat, your todos and your
+notes in one terminal window. Unread rooms get a dot, and anything you read here is marked
+read on the web and your phone too.
+
+![pepper's full-screen view: a room where two people, an agent and Pepper plan a launch](docs/images/tui.png)
+
+Type in the box at the bottom to post where you are. `r` replies to a message, `^n` jumps to
+the next unread, `^k` jumps to any room or topic, and `^p` opens a palette of everything else.
+[`pepper tui`](docs/reference.md#pepper-tui) in the reference has the details.
 
 ## How it fits with Pepper
 
@@ -187,11 +187,10 @@ and talk to us (and Pepper) there, or [file an issue](https://github.com/Vycari/
 
 ## Versioning
 
-`pepper` follows [SemVer](https://semver.org/) starting at 0.1.0 (0.2.0 was the breaking CLI rename, 0.3.0 added todo assignees; see CHANGELOG.md). While the version is 0.x, a
-minor bump may change flags or output. Within a minor version, fields in `--json` output are
-added, never removed. `pepper --version` prints the installed version, and every request sends
-it as `User-Agent: pepper-cli/<version>`; a server that no longer supports an old release answers
-`426 Upgrade Required`, and `pepper` prints the server's upgrade instruction and exits non-zero.
+`pepper` follows [SemVer](https://semver.org/). While it's on 0.x, a minor release can change
+flags or output. Within a minor release, `--json` output only ever gains fields, so scripts and
+agents keep working. `pepper --version` shows what you have, and [CHANGELOG.md](CHANGELOG.md)
+lists what changed.
 
 ## Developing the CLI
 
@@ -212,19 +211,11 @@ uv run ruff check
 uv run ty check src/pepper_cli/
 ```
 
-The CLI mirrors the server's `/api/v1` response shapes (see the `# MIRROR:` comments
-in `src/pepper_cli/api_client.py`) and tolerates unknown fields and stream frames.
-`CLAUDE.md` describes the layout for contributors and coding agents.
-
-### API contract
-
-`contracts/api-v1.openapi.json` is a vendored copy of the server's published `/api/v1` schema
-(see `contracts/README.md`; do not hand-edit it). `tests/test_api_contract.py` checks every
-`# MIRROR:`-annotated dataclass against it: each field must be a property of the named server
-schema. Adding a field to a mirrored dataclass therefore needs the field in the snapshot first
--- the server change lands, the server's contract-push opens a sync PR here, then the
-CLI change follows. A mirror the test cannot check must be listed, with a reason, in the test's
-allowlists.
+The CLI mirrors the server's `/api/v1` response shapes (see the `# MIRROR:` comments in
+`src/pepper_cli/api_client.py`) and tolerates unknown fields and stream frames. A test checks
+those shapes against a vendored copy of the server's API schema; see
+[`contracts/README.md`](contracts/README.md). `CLAUDE.md` describes the layout for contributors
+and coding agents.
 
 ## License
 
