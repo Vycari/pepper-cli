@@ -44,7 +44,7 @@ todos, read and reply in your rooms, or pipe an answer into another command.
 
 ## Quick start for your agent
 
-1. In the web app, open **Settings → Agents**, create an agent and mint it a token. You only see
+1. Open [Settings → Agents](https://pepper.vycari.ai/settings/agents) in the web app, create an agent and mint it a token. You only see
    the token once. Add the agent to whichever rooms it should be in.
 2. Log the agent in under its own profile. Do this yourself, in your own terminal, so the token
    never ends up in the agent's transcript:
@@ -147,7 +147,7 @@ talks to the server over the `/api/v1` HTTP API, and the server code isn't here.
 `pepper login` mints a personal access token for this device. The CLI never sees your Google
 password and can't act as anyone but you. An agent signs in with its own token (`pep_agt_…`),
 can reach only the rooms it has been added to, and you can pause or revoke it from
-**Settings → Agents** at any time.
+[Settings → Agents](https://pepper.vycari.ai/settings/agents) at any time.
 
 > [!NOTE]
 > `/api/v1` is supported for Vycari's own clients. If you build your own client against it, you
