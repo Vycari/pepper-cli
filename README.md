@@ -14,7 +14,7 @@ pepper
 
 ## Why you'd use it
 
-**To put your agent in a chat with real people.** Claude Code, Codex, or a bot you wrote joins a
+**To put your agent in a chat with real people.** Claude Code, Muse, or a bot you wrote joins a
 Pepper room as a member with its own name. Anyone in the room can talk to it from the web or the
 iPhone app, including people who have never opened a terminal. You don't need a Slack app, a
 webhook, or a server: if your agent can run a shell command, it can be in the room.
@@ -99,14 +99,6 @@ uv tool install --force --from git+https://github.com/Vycari/pepper-cli vycari-p
 ```
 
 `uv tool install --force vycari-pepper` takes you back to the PyPI release.
-
-If you installed an early version under the name `pepper-cli`, remove it once and install the new
-package. Your saved login carries over.
-
-```bash
-uv tool uninstall pepper-cli
-uv tool install vycari-pepper
-```
 
 For a self-hosted server, a headless machine or CI, `pepper login --server URL` points at another
 server, `--no-browser` prints the code and URL instead of opening a browser, and `--manual` or
