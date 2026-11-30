@@ -11,6 +11,11 @@ from pepper_cli import article_reader
 
 LONG = "This is a sentence long enough to count as a real paragraph of the article."
 
+
+def _ld_script(payload: object) -> str:
+    return f'<script type="application/ld+json">{json.dumps(payload)}</script>'
+
+
 PAGE = f"""<!doctype html><html><head>
 <title>Fallback title</title>
 <meta property="og:title" content="The Real Title">
@@ -83,6 +88,65 @@ def test_without_an_article_element_every_paragraph_counts() -> None:
     )
     assert art.paragraphs == [LONG, f"{LONG} more"]
     assert art.title is None and art.author is None
+
+
+def test_a_deeply_nested_json_ld_block_is_walked_without_recursion() -> None:
+    payload: object = {"author": "Ada Writer"}
+    for _ in range(1500):
+        payload = {"wrapper": payload}
+    art = article_reader.parse(
+        "u",
+        "<html><head><title>Deep title</title>"
+        f"{_ld_script(payload)}</head><body><article>"
+        f"<p>{LONG}</p><p>{LONG} More.</p></article></body></html>",
+    )
+    assert art.author == "Ada Writer"
+    assert art.title == "Deep title"
+    assert art.paragraphs == [LONG, f"{LONG} More."]
+
+
+def test_a_deeply_nested_author_name_is_read_without_recursion() -> None:
+    name: object = "Ada Writer"
+    for _ in range(1500):
+        name = {"name": name}
+    art = article_reader.parse(
+        "u",
+        "<html><head><title>Deep author</title>"
+        f"{_ld_script({'author': name})}</head><body><article>"
+        f"<p>{LONG}</p><p>{LONG} More.</p></article></body></html>",
+    )
+    assert art.author == "Ada Writer"
+    assert art.title == "Deep author"
+    assert art.paragraphs == [LONG, f"{LONG} More."]
+
+
+def test_json_ld_too_deep_to_decode_is_ignored() -> None:
+    too_deep = "[" * 10_000 + "]" * 10_000
+    art = article_reader.parse(
+        "u",
+        '<html><head><title>Too deep</title><script type="application/ld+json">'
+        f"{too_deep}</script></head><body><article>"
+        f"<p>{LONG}</p><p>{LONG} More.</p></article></body></html>",
+    )
+    assert art.author is None
+    assert art.title == "Too deep"
+    assert art.paragraphs == [LONG, f"{LONG} More."]
+
+
+def test_malformed_deep_json_ld_does_not_hide_normal_metadata_or_text() -> None:
+    malformed = "[" * 10_000 + "]" * 9_999
+    normal = _ld_script({"@type": "NewsArticle", "author": {"name": "Normal Author"}})
+    art = article_reader.parse(
+        "u",
+        "<html><head><title>Normal title</title>"
+        '<script type="application/ld+json">'
+        f"{malformed}</script>"
+        f"{normal}</head><body><article>"
+        f"<p>{LONG}</p><p>{LONG} More.</p></article></body></html>",
+    )
+    assert art.author == "Normal Author"
+    assert art.title == "Normal title"
+    assert art.paragraphs == [LONG, f"{LONG} More."]
 
 
 def test_meta_author_wins_over_json_ld_and_title_tag_is_the_fallback() -> None:
