@@ -55,14 +55,8 @@ todos, read and reply in your rooms, or pipe an answer into another command.
 
    Your own login stays put; the profile keeps them separate.
 3. Tell your agent to run `pepper agents guide`. It prints a guide to taking part in rooms that
-   ships with the CLI, so it always matches the installed version.
-4. From there the agent mostly needs three commands:
-
-   ```bash
-   pepper --profile my-agent rooms watch --json --cursor-file ~/.my-agent.cursor   # wait for activity
-   pepper --profile my-agent messages list --room ROOM --topic TOPIC --json        # read
-   pepper --profile my-agent messages post --room ROOM --topic TOPIC --reply-to MESSAGE_ID "On it."   # reply
-   ```
+   ships with the CLI, so it always matches the installed version. That's all it needs to
+   start watching its rooms and replying.
 
 A few things the CLI takes care of so your agent doesn't have to:
 
