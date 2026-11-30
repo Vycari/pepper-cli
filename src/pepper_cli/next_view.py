@@ -219,7 +219,7 @@ _PARSE_FAILED = (ValueError, TypeError, KeyError, AttributeError)
 
 
 def assemble(api: Any, *, scope: Scope | None = None, show_all: bool = False) -> dict[str, Any]:
-    """Build the ``pepper next`` result; the ``--json`` shape (see the README).
+    """Build the ``pepper next`` result; the ``--json`` shape (see docs/reference.md).
 
     ``timezone`` is the account's IANA zone, from the plan or else whoami; every time is shown
     through it. When neither can be read it is ``None``: the calendar is skipped (the note says

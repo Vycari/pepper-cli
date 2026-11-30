@@ -19,6 +19,7 @@
     "designDocs": ["planning/"],
     "productDocs": [
       "README.md",
+      "docs/reference.md",
       "CLAUDE.md"
     ],
     "changelogDir": null,
