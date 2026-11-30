@@ -46,6 +46,7 @@ the client only, and it talks to the server over its `/api/v1` HTTP API.
    - macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
    - macOS (Homebrew): `brew install uv`
    - Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`
+   - Other options: the [uv install guide](https://docs.astral.sh/uv/getting-started/installation/)
 2. **Install the CLI:** `uv tool install vycari-pepper`. This puts a `pepper` command on your
    `PATH`.
 3. **Log in:** `pepper login`. It shows a short code and opens your browser. Check the code
@@ -135,7 +136,9 @@ message.
 > know newer commands, and because `pepper <words>` is a message to Pepper, a command it doesn't
 > recognize can be sent to Pepper as chat. If a command seems to talk to Pepper instead of
 > doing what you asked, upgrade first. If you pinned a version (`vycari-pepper==0.3.0`),
-> `uv tool upgrade` keeps the pin; `uv tool install --force vycari-pepper` installs the latest.
+> `uv tool upgrade` keeps the pin, and `uv tool install vycari-pepper` drops the pin but leaves
+> the old version in place; `uv tool install --force vycari-pepper` installs the latest. The
+> full-screen view's `F10` update prompt runs that for you, after saying the pin will be removed.
 
 **Unreleased changes from `main`:**
 
@@ -188,7 +191,13 @@ it as `User-Agent: pepper-cli/<version>`; a server that no longer supports an ol
 ## Developing the CLI
 
 Codebase documentation: [Explore the codebase on DeepWiki](https://deepwiki.com/Vycari/pepper-cli).
-The CLI has a deliberately short dependency list and no dependency on the Pepper server package.
+The dependency list is deliberately short: `httpx`, `rich`, `prompt_toolkit`, `textual`,
+`pyyaml`, `packaging` and `mcp`, plus `tzdata` on Windows and the optional `setproctitle` where
+it ships a wheel. There is no dependency on the Pepper server package.
+
+To run the version in your checkout, with no install and nothing stale, use `uv run pepper …`
+(for example `uv run pepper --help`). It builds from the working tree every time and shares the
+installed copy's login, so it's also the way to get a command that hasn't been released yet.
 
 ```bash
 uv sync --extra dev
