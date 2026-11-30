@@ -9,6 +9,9 @@ pepper login
 pepper
 ```
 
+[Command reference](docs/reference.md) · [User guide](help/cli.md) ·
+[Report an issue](https://github.com/Vycari/pepper-cli/issues)
+
 ## Why you'd use it
 
 **To put your agent in a chat with real people.** Claude Code, Codex, or a bot you wrote joins a
@@ -41,6 +44,18 @@ todos, read and reply in your rooms, or pipe an answer into another command.
    pepper next                              # what's on now, the rest of today, open todos
    pepper rooms list                        # the rooms you're in
    ```
+
+## The full-screen view
+
+Run `pepper` with no arguments and you get your rooms, your Pepper chat, your todos and your
+notes in one terminal window. Unread rooms get a dot, and anything you read here is marked
+read on the web and your phone too.
+
+![pepper's full-screen view: a room where two people, an agent and Pepper plan a launch](docs/images/tui.png)
+
+Type in the box at the bottom to post where you are. `r` replies to a message, `^n` jumps to
+the next unread, `^k` jumps to any room or topic, and `^p` opens a palette of everything else.
+[`pepper tui`](docs/reference.md#pepper-tui) in the reference has the details.
 
 ## Quick start for your agent
 
