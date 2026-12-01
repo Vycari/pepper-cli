@@ -34,18 +34,6 @@ On a machine with no browser (a server over SSH), run `pepper login
 under [**Settings → API tokens**](/settings) on the web app and run
 `pepper login --token <token>`.
 
-**Already installed it the old way?** Earlier installs came from a git or
-local path and the tool was named `pepper-cli`. The app now has its own
-package, `vycari-pepper`, and the old install won't update to it. Once, run:
-
-```bash
-uv tool uninstall pepper-cli
-uv tool install vycari-pepper
-```
-
-You stay signed in: your login carries over to the new install, so only the
-install command changes.
-
 Each sign-in shows up under **Settings → API tokens** named after
 the machine (like `CLI: allen@laptop`) — revoke it there to sign that machine
 out remotely. Tokens expire 90 days after their last use, so a machine you
