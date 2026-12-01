@@ -6865,6 +6865,136 @@
         },
         "type": "object"
       },
+      "ProfileFriendsPage": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "url"
+        ],
+        "type": "object"
+      },
+      "ProfilePublicPage": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "offered": {
+            "type": "boolean"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "offered",
+          "enabled",
+          "url"
+        ],
+        "type": "object"
+      },
+      "ProfileResponse": {
+        "properties": {
+          "friends": {
+            "$ref": "#/components/schemas/ProfileFriendsPage"
+          },
+          "public": {
+            "$ref": "#/components/schemas/ProfilePublicPage"
+          },
+          "vanity": {
+            "$ref": "#/components/schemas/ProfileVanityNames"
+          }
+        },
+        "required": [
+          "friends",
+          "public",
+          "vanity"
+        ],
+        "type": "object"
+      },
+      "ProfileVanityName": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "primary": {
+            "type": "boolean"
+          },
+          "short_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "url",
+          "short_url",
+          "primary"
+        ],
+        "type": "object"
+      },
+      "ProfileVanityNames": {
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "max": {
+            "type": "integer"
+          },
+          "names": {
+            "items": {
+              "$ref": "#/components/schemas/ProfileVanityName"
+            },
+            "type": "array"
+          },
+          "offered": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "offered",
+          "allowed",
+          "max",
+          "names"
+        ],
+        "type": "object"
+      },
       "ProviderOut": {
         "properties": {
           "provider": {
@@ -35007,6 +35137,52 @@
         },
         "tags": [
           "client-api-people"
+        ]
+      }
+    },
+    "/api/v1/profile": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-profile"
         ]
       }
     },
