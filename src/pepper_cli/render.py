@@ -566,7 +566,8 @@ def _ask_suffix(row: TodoEntry) -> str:
     return f"  [dim]{' '.join(parts)}[/dim]" if parts else ""
 
 
-_IMPUTED = {"followed": "followed", "email": "suggested - from email"}
+#: Event kinds Pepper imputes (the retired Planning layer); the calendar view leaves them out.
+_IMPUTED = frozenset({"followed", "email"})
 
 
 _EVENT_TYPES = {"outOfOffice": "out of office", "focusTime": "focus time"}
@@ -598,8 +599,6 @@ def _calendar_event_line(ev: dict[str, Any]) -> str:
     if isinstance(zone, dict) and zone.get("range"):
         own = f"{zone['range']} ({zone.get('label') or zone.get('name')} time)"
         line += f"  [dim]{_s(own)}[/dim]"
-    if ev.get("kind") in _IMPUTED:
-        line += f"  [dim]({_IMPUTED[ev['kind']]})[/dim]"
     return f"[bold]{line}[/bold]" if ev.get("is_next") else line
 
 
@@ -611,12 +610,12 @@ def _day_rows(day: dict[str, Any], mode: str) -> list[tuple[tuple[bool, datetime
     """A day's lines for one view, as (sort key, markup) pairs.
 
     ``calendar`` is what is on the user's calendars; ``schedule`` adds timed
-    todo deadlines and planned meals; ``planning`` adds what Pepper imputes
-    (followed events, email suggestions, meal windows), marked as such.
+    todo deadlines and planned meals. Followed events and email suggestions
+    (``_IMPUTED`` kinds) are never listed.
     """
     rows = []
     for ev in day.get("events") or []:
-        if ev.get("kind") in _IMPUTED and mode != "planning":
+        if ev.get("kind") in _IMPUTED:
             continue
         if ev.get("event_type") == "workingLocation":
             rows.append((_sort_key(True, ev.get("start")), _working_location_line(ev)))
@@ -631,13 +630,6 @@ def _day_rows(day: dict[str, Any], mode: str) -> list[tuple[tuple[bool, datetime
             if meal.get("name"):
                 slot = _s(str(meal.get("slot") or "meal"))
                 rows.append((_sort_key(False, None), f"  {slot:<16} {_s(meal['name'])}"))
-    if mode == "planning":
-        for win in day.get("meal_windows") or []:
-            when = f"{win.get('start_label') or ''}-{win.get('end_label') or ''}"
-            dish = f" - {_s(win['dish'])}" if win.get("dish") else ""
-            name = _s(win.get("label") or "Meal")
-            line = f"  {_s(when):<16} {name} [dim](meal window){dish}[/dim]"
-            rows.append((_sort_key(False, win.get("start")), line))
     for leg in day.get("travel") or []:
         facts = leg.get("facts") or {}
         if facts.get("ok"):
@@ -689,15 +681,13 @@ def _conditions_line(env: dict[str, Any], date: str) -> str | None:
     return f"  [dim]{_s(' | '.join(parts))}[/dim]" if parts else None
 
 
-def render_calendar(
-    payload: dict[str, Any], *, mode: str = "calendar", cards: list[dict[str, Any]] | None = None
-) -> None:
+def render_calendar(payload: dict[str, Any], *, mode: str = "calendar") -> None:
     """Print a calendar range payload as a per-day agenda.
 
     Uses the server's preformatted labels. Every ``window`` day prints,
     quiet ones included; ``days`` entries outside it don't. Multi-day
     ``spanning`` items come first. ``mode`` picks the layer (see
-    ``_day_rows``); Planning's detector ``cards`` print after the days.
+    ``_day_rows``).
     Plain text, grep-able, like the other list renderers.
     """
     # ``window`` names every requested date; ``days`` only those with activity. A connected
@@ -709,12 +699,8 @@ def render_calendar(
     days = [{**w, **by_date.get(w["date"], {})} for w in window_rows if connected] or [
         d for d in by_date.values() if not window or d.get("date") in window
     ]
-    # Followed and email suggestions can span days too: same layer rule as day events.
-    spanning = [
-        ev
-        for ev in payload.get("spanning") or []
-        if ev.get("kind") not in _IMPUTED or mode == "planning"
-    ]
+    # Followed and email suggestions can span days too: left out like day events.
+    spanning = [ev for ev in payload.get("spanning") or [] if ev.get("kind") not in _IMPUTED]
 
     def out(text: str = "") -> None:
         # Piped output is read by agents and scripts: never hard-wrap it at 80 columns.
@@ -724,8 +710,6 @@ def render_calendar(
         out("[bold]Multi-day[/bold]")
         for ev in spanning:
             tag = " (ongoing)" if ev.get("ongoing") else ""
-            if ev.get("kind") in _IMPUTED:
-                tag += f"  [dim]({_IMPUTED[ev['kind']]})[/dim]"
             out(f"  {_s(ev.get('range_label') or '')}  {_s(ev.get('summary') or '')}{tag}")
         out()
     for day in days:
@@ -757,12 +741,6 @@ def render_calendar(
                 out(line)
     if not days and payload.get("state") not in (None, "connected"):
         out("[dim](calendar not connected)[/dim]")
-    if cards:
-        out("\n[bold]Suggestions[/bold] [dim](not on your calendar)[/dim]")
-        for card in cards:
-            why = f" - {_s(card['rationale'])}" if card.get("rationale") else ""
-            kind = _s(f"[{card.get('kind')}]")
-            out(f"  {kind} {_s(card.get('title') or '')}{why}")
     if payload.get("truncated"):
         out("[dim](more events than shown; try fewer days)[/dim]")
 

@@ -34,7 +34,7 @@ on every command, and nouns that match what the product calls things. Concretely
 | 12 | `next --room` is a client-side prefix filter on room *or source*, not room scoping | `next` | §4 |
 | 13 | `scheduled-tasks add/destinations --topic` names a delivery target, not a scope — it collides with `--topic` as the topic selector | `scheduled-tasks` | §4 |
 | 14 | `--since` is an int event cursor (`watch`), a message cursor (`read`), an ISO timestamp (`activity`) | `groups watch/read/activity` | §5.3 |
-| 15 | `calendar` has no `--room` although `GET /api/v1/calendars/planning?principal=` exists | `calendar` | §6 |
+| 15 | `calendar` has no `--room` although the calendar routes take `?principal=` | `calendar` | §6 |
 
 ## 2. Nomenclature
 
@@ -68,7 +68,7 @@ picks one and names the evidence on both sides. Paths are in the pepper server r
 | (new) research ledger items | "a ledger of what Pepper found", "a per-item ledger" (`reference/skills.md`); the tool's `item` ("the rejected item", "the delivered item the person says they had"), `mark_taken`, `reconsider` ("it goes back on the list to be considered again") | as cited | **`research-items`**, scoped by the container flag `--project` (§3 rule 2): `list`, `show`, `take` (state `taken`), `reconsider`. Prefixed because "items" alone is too generic for a top-level noun, as `scheduled-tasks` is qualified |
 | (new) `drafts` (what Pepper staged in a chat turn) | "draft"; the chat card's buttons are "Send" and "Save to drafts" | `web/templates/_email_draft_card.html`, `features/help/skills/pepper-guide/reference/email.md` ("Working on a draft in the chat") | **`drafts`** with `send DRAFT_ID` (`POST /api/v1/chat/drafts/send`). Drafts arrive with the chat reply, so there is no `list`. It covers email drafts and calendar change suggestions, which share the card |
 | `todos` | "Todos", "Add a todo"; "to-do" in prose | `reference/todos.md`, iOS | `todos` |
-| `calendar`, `--planning` | "Calendar", "Planning" | `_sidebar.html` | unchanged |
+| `calendar` | "Calendar" | `_sidebar.html` | unchanged. (`--planning` was removed with the server's Planning rail and `/calendars/planning` route.) |
 | `agent-skill` | "agent member" | cli: `SKILL.md` §1 | **`agents guide`** — frees `skill` for the `skills` noun; leaves room for sponsored-agent commands |
 | `notes rm`, `delete-message` | "Delete" | `_room_fragment.html` | `delete` |
 
@@ -243,7 +243,7 @@ deliberate break, made once, in 0.2.0, alongside the renames (§10 D).
 | J1 | Every leaf except `chat` with no message (the REPL) accepts `--json`, and every one of those except `login` honours `PEPPER_JSON` (J10). `login` takes `--json` as an explicit flag only (#216). `logout` emits `{"ok": true}`; `agents guide` without `--write` emits `{"markdown": "..."}`. |
 | J2 | In JSON mode (`--json` or `PEPPER_JSON=1`), stdout carries exactly one JSON document (or JSON lines for a stream, J6) and nothing else: no colour, no prose, no progress. Prompts never happen (destructive verbs need `--yes`, else exit 2). |
 | J3 | **One list envelope, everywhere.** Every `list`, `search` and `activity` leaf, plus `scheduled-tasks runs/thread` and `research-projects runs`, emits `{"items": [...], "next_before": str\|null}`. `next_before` is always present: `null` on the last page and on unpaged lists. List-level metadata the server returns sits beside them as extra top-level keys, never instead of them: `rooms list` adds `enabled`, `degraded`, `total`, `archived_total`; `notes list/search` add `truncated`. This replaces every 0.1.0 list shape: `groups list` (`groups` key), `groups read` (`messages` key), and the bare arrays of `todos list`, `groups topics/roster/apps/activity/search`. |
-| J4 | Views are not lists: `next` and `calendar` emit objects shaped as in 0.1.0 (`calendar --planning` keeps `{"range", "planning"}`). |
+| J4 | Views are not lists: `next` and `calendar` emit objects shaped as in 0.1.0 (`calendar` emits the range payload). |
 | J5 | `show` emits the object. Mutations emit the resulting object as the server returns it; for a 204 route, `{"ok": true, "id": "<id acted on>"}`. `takeout` emits `{"path", "bytes"}`. `agents guide --write` emits `{"path"}`. |
 | J6 | Streams emit JSON lines: `rooms watch` (unchanged, incl. `{"kind":"cursor","cursor":N}` frames) and one-shot `chat MESSAGE --json` (one line per streamed event, final line the reply). |
 | J7 | Field names are the server's, passed through. Unknown server fields are kept, not dropped (the CLI already tolerates them). |
@@ -341,7 +341,6 @@ today); **S** needs a server change (or verification first); **N** a room is not
 | `notes *` | optional | R | `/artifacts…?principal=`, `/notes/{id}…?principal=` |
 | `comments list/create/resolve/reopen` | optional (scopes `--note` name resolution) | R | `/artifacts/{id}/comments[/{thread}/resolve\|reopen]`; `--note` is the required container flag (§3 rule 2); room notes only, a personal note answers 409 |
 | `trajectories list/show` | optional | S-verify | `/trajectories` has no `principal`; help claims room-shared ones list — verify, else add `?principal=` |
-| `calendar --planning` | optional | C | `/calendars/planning?principal=` |
 | `calendar` (range) | optional | S | `/calendars/range` has no `principal`; or defer to `apps show calendar --room` |
 | `next` | optional | C | strict resolve, filter by room id (§4) |
 | `brief` | — | N | your own brief; no room's brief is read here |
@@ -434,7 +433,7 @@ release is tagged between the first of them merging and phase 3.
 | 2a | Agent surface | `rooms`, `topics`, `messages`, `attachments`; `groups` stub; J3 envelope on their lists; SKILL.md + README for them | 1 |
 | 2b | Room admin | `members`, `sharing`, `apps list/install/uninstall` (#18 part 1), with envelope | 1 |
 | 2c | Personal nouns | `trajectories` (+ `trajectory` stub), `create`/`delete` everywhere, skills `--file`, `scheduled-tasks edit` absorbs `destinations`, `--deliver-topic`, `--to room`, `agents guide` (+ `agent-skill` stub), `next --room/--source`, `renew` (#17) | 1 |
-| 2d | `--json` fill | §5.4 list, envelope on `todos`/`notes`/`runs`/`thread`, §5.3 pagination, `apps show/run` (#18 part 2), `calendar --planning --room` | 1 (rebases after 2a–2c) |
+| 2d | `--json` fill | §5.4 list, envelope on `todos`/`notes`/`runs`/`thread`, §5.3 pagination, `apps show/run` (#18 part 2), `calendar --room` | 1 (rebases after 2a–2c) |
 | 3 | Release 0.2.0 | version bump, release notes with the §4 table; `JSON_PENDING` empty. Same day: merge the workspace skills PR and server `cli.md` PR, update running agents (§7) | 2a–2d |
 | 4 | Server-dependent rooms | `scheduled-tasks delete` and one PR per other §6.1 row, as each server change and snapshot refresh lands; additive 0.2.x/0.3.x | server |
 

@@ -3026,14 +3026,6 @@ class ApiClient:
             "range", start=start, days=days, principal=principal, view=view
         )
 
-    def calendar_planning(
-        self, *, start: str, days: int, principal: str | None = None
-    ) -> dict[str, Any]:
-        """``GET /api/v1/calendars/planning?start=&days=[&principal=]`` (1-7 days).
-
-        ``{"cards": [...], "acted_on": [...]}``: Planning's detector cards."""
-        return self._calendar_object("planning", start=start, days=days, principal=principal)
-
     def _calendar_object(
         self, route: str, *, start: str, days: int, principal: str | None, view: str | None = None
     ) -> dict[str, Any]:

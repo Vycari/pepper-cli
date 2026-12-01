@@ -22,7 +22,7 @@ Subcommands:
   file does not reference are appended as context (``prompt_file``).
 - ``pepper trajectories show <id> | list`` — inspect saved turns; ``--room`` scopes
   to one room's.
-- ``pepper calendar [today|week|schedule] [--planning]`` — read-only agenda.
+- ``pepper calendar [today|week|schedule]`` — read-only agenda.
 - ``pepper calendar publish [show] | on | off | rotate | set`` — publish your calendars at a
   private address another calendar app subscribes to (``GET/POST/PATCH /api/v1/calendars/feed``).
 - ``pepper next [--room R] [--source PREFIX] [--all] [--json]`` — Now / today's calendar /
@@ -1111,12 +1111,6 @@ def _build_parser(
     )
     p_cal.add_argument("--start", help="First day, YYYY-MM-DD (default: today).")
     p_cal.add_argument("--days", type=int, help="Number of days, 1-31 (default: 1; week = 7).")
-    p_cal.add_argument(
-        "--planning",
-        action="store_true",
-        help="Add Planning: followed events, email suggestions, meal windows, suggestion cards "
-        "(max 7 days).",
-    )
     p_cal.set_defaults(handler=cmd_calendar)
 
     p_next = sub.add_parser(
@@ -4419,7 +4413,7 @@ _MAX_COMMUTE_LEGS = 12
 
 
 def cmd_calendar(args: argparse.Namespace) -> int:
-    """``pepper calendar [today|week|schedule] [--start D] [--days N] [--planning] [--room R]
+    """``pepper calendar [today|week|schedule] [--start D] [--days N] [--room R]
     [--json]``.
 
     ``--room`` reads the room's calendar view (``principal=<room id>`` on the range and
@@ -4437,11 +4431,6 @@ def cmd_calendar(args: argparse.Namespace) -> int:
             dt.date.fromisoformat(args.start)
     except ValueError:
         _emit_error(args, "usage", "--start must be YYYY-MM-DD")
-        return 2
-    if args.planning and (days > 7 or args.window == "schedule"):
-        _emit_error(
-            args, "usage", "--planning covers at most 7 days and replaces the schedule view"
-        )
         return 2
     if args.room and args.window == "schedule":
         _emit_error(args, "usage", "the schedule view is your own; --room does not apply to it")
@@ -4467,25 +4456,16 @@ def cmd_calendar(args: argparse.Namespace) -> int:
             start = dates[0]
             span = (dt.date.fromisoformat(dates[-1]) - dt.date.fromisoformat(start)).days + 1
             today_left_out = today.isoformat() not in dates
-        planning = (
-            api.calendar_planning(start=start, days=span, principal=principal)
-            if args.planning
-            else None
-        )
         if principal is None:
             _add_calendar_extras(api, payload, schedule=args.window == "schedule")
-        mode = (
-            "planning" if args.planning else "schedule" if args.window == "schedule" else "calendar"
-        )
+        mode = "schedule" if args.window == "schedule" else "calendar"
 
         def show() -> None:
-            render.render_calendar(
-                payload, mode=mode, cards=planning["cards"] if planning else None
-            )
+            render.render_calendar(payload, mode=mode)
             if today_left_out:
                 render.info("Today isn't in this view. Run pepper calendar to see it.")
 
-        _emit({"range": payload, "planning": planning} if args.planning else payload, args, show)
+        _emit(payload, args, show)
         return 0
 
     return _run_personal(args, run)
