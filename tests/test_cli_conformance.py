@@ -80,6 +80,8 @@ NOUNS = frozenset(
         "graph",
         # `stickers` is the product's own word: the sticker book the weekly Wrapped fills.
         "stickers",
+        # `profile` is the person's own profile links (friends page, public page, vanity names).
+        "profile",
         # `hubs` is the product's own word: several rooms and your own items in one view.
         "hubs",
         "chat",
@@ -269,6 +271,7 @@ ROOM_NA = {
     },
     "brief": "your own morning brief; the server exposes no room's brief to a PAT here",
     "stickers": "your own sticker book; stickers are a person's, never a room's",
+    "profile": "your own profile links; a profile is a person's, never a room's",
     "hubs list": "your own hubs; a hub is a person's view over rooms, never inside one",
     "hubs show": "a hub's id or name says which; it spans rooms",
     "hubs create": "a hub is made empty and is a person's own",
@@ -863,6 +866,11 @@ ROUTES: dict[str, object] = {
     "/api/v1/calendars/environment": {},
     "/api/v1/graph/people": {"status": "ok", "people": []},
     "/api/v1/achievements": {"earned": 0, "total": 0, "stickers": []},
+    "/api/v1/profile": {
+        "friends": {"enabled": False, "url": None},
+        "public": {"offered": False, "enabled": False, "url": None},
+        "vanity": {"offered": False, "allowed": False, "max": 0, "names": []},
+    },
     "/api/v1/graph/meetings/brief": {
         "status": "ok",
         "found": False,
@@ -1353,6 +1361,7 @@ JSON_CASES: dict[str, list[str]] = {
     "trajectories list": ["trajectories", "list"],
     "brief": ["brief"],
     "stickers": ["stickers"],
+    "profile": ["profile"],
     "hubs list": ["hubs", "list"],
     "hubs show": ["hubs", "show", _HUB],
     "hubs create": ["hubs", "create", "Trip"],

@@ -151,6 +151,7 @@ from pepper_cli import (
     numbered_view,
     preferences_view,
     proctitle,
+    profile_view,
     prompt_file,
     render,
     research_view,
@@ -732,7 +733,11 @@ def _register_account_commands(sub: Any) -> None:
 
 
 #: Top-level commands hidden from help until the server lists their rollout key.
-_GATED_COMMANDS = {"graph": "entity-graph", "stickers": "achievements"}
+_GATED_COMMANDS = {
+    "graph": "entity-graph",
+    "stickers": "achievements",
+    "profile": "profiles",
+}
 
 #: Absolute deadline for the help-time rollout read. httpx timeouts are per step,
 #: so the read runs on a daemon worker that help waits for at most this long.
@@ -1268,6 +1273,20 @@ def _build_parser(
         "--all", action="store_true", help="Also list the stickers you have not earned yet."
     )
     p.set_defaults(handler=cmd_stickers)
+
+    p = _add_gated_subparser(
+        sub,
+        "profile",
+        hidden=hidden,
+        help_text="Your profile links: friends page, public page and vanity names.",
+        description=(
+            "Show your friends-and-family page, your public page and your vanity /@name "
+            "addresses, with their links. Read-only. Only available once profiles are turned on "
+            "for your account."
+        ),
+        parents=[_json_parent],
+    )
+    p.set_defaults(handler=cmd_profile)
 
     p_hubs = sub.add_parser(
         "hubs",
@@ -11792,6 +11811,31 @@ def cmd_stickers(args: argparse.Namespace) -> int:
         return 0
 
     return _run_personal(args, run, _report_stickers_error)
+
+
+def _report_profile_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
+    """A 404 means the ``profiles`` rollout does not reach this account (or an older server has
+    no such route); say so rather than printing a bare "Not Found"."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "Profile links are not available for your account yet (or this server is too old).",
+            status=404,
+        )
+        return 1
+    return _fail_api(args, exc)
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    """``pepper profile [--json]``: ``GET /api/v1/profile``."""
+
+    def run(api: api_client.ApiClient) -> int:
+        result = api.profile()
+        _emit(result, args, lambda: profile_view.show(result))
+        return 0
+
+    return _run_personal(args, run, _report_profile_error)
 
 
 def _report_graph_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:

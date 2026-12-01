@@ -432,6 +432,13 @@ ever want to look back at a specific conversation in detail.
   the ones you haven't earned yet and how to earn them. It is the same sticker
   book as the Stickers page in the app.
 <!-- /rollout -->
+<!-- rollout: profiles -->
+- **Your profile links:** `pepper profile` shows where your friends-and-family
+  page and your public page live and whether each one is on, and lists your
+  `/@name` addresses (with your main one marked) and how many you have used. It
+  only shows; turn pages on or off in the app. If your public page is off, or
+  your plan no longer includes names, the names are listed without links.
+<!-- /rollout -->
 - **Scripting:** add `--json` to a command (or set `PEPPER_JSON=1`) for JSON
   on stdout instead of the formatted view. A list comes back as an object with
   an `items` array and, when there is more, a `next_before` cursor to pass to
