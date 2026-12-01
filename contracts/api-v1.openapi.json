@@ -1749,6 +1749,16 @@
             },
             "type": "array"
           },
+          "shared": {
+            "items": {
+              "$ref": "#/components/schemas/ArtifactSharedItem"
+            },
+            "type": "array"
+          },
+          "shared_truncated": {
+            "default": false,
+            "type": "boolean"
+          },
           "truncated": {
             "type": "boolean"
           }
@@ -1790,6 +1800,44 @@
         "required": [
           "room_id",
           "room_name"
+        ],
+        "type": "object"
+      },
+      "ArtifactSharedItem": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "shared_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "updated_at",
+          "level"
         ],
         "type": "object"
       },
