@@ -203,9 +203,16 @@ async def test_leaving_mid_backlog_reopens_at_the_unread_half() -> None:
     async with app.run_test(size=(120, 20)) as pilot:
         await _open(pilot, app)
         scroller = app.thread.scroller
-        scroller.scroll_to(y=scroller.scroll_y + 10, animate=False)
-        await pilot.pause(0.4)
-        marked = max(_put_rows(server))
+        height = scroller.scrollable_content_region.height
+        target = scroller.scroll_y + 10
+        scroller.scroll_to(y=target, animate=False)
+        await until(pilot, lambda: scroller.scroll_y == target)
+        # The mark the screen calls for, not whatever had landed after a fixed pause: on a slow
+        # runner the scroll's PUT came later, and the reopen rightly sat below the row this
+        # test had read (pepper-cli#404).
+        marked = max(
+            _index(s) for s, start, end in _spans(app) if start >= target and end <= target + height
+        )
         await until(pilot, lambda: server.marks[ts.TOPIC_A1] == _stamp(marked))
         app.open_conversation(state.PEPPER)
         await pilot.pause(0.2)
