@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -81,6 +82,11 @@ def test_rollout_keys_raises_on_a_body_it_cannot_read(response: httpx.Response) 
         api.rollout_keys()
 
 
+def _lists(help_text: str, command: str) -> bool:
+    """Whether root help lists ``command`` as a command (not as a word, e.g. ``--profile``)."""
+    return re.search(rf"^\s+{re.escape(command)}\s{{2,}}", help_text, re.MULTILINE) is not None
+
+
 def test_root_help_hides_the_gated_nouns_the_server_does_not_list(rollout_server, capsys) -> None:
     rollout_server.body = {"rollouts": ["blog"]}
     out = _root_help(capsys)
@@ -103,10 +109,10 @@ def test_each_gated_noun_is_judged_by_its_own_key(
 ) -> None:
     rollout_server.body = {"rollouts": [key]}
     out = _root_help(capsys)
-    assert command in out
+    assert _lists(out, command)
     for other in cli._GATED_COMMANDS:
         if other != command:
-            assert other not in out
+            assert not _lists(out, other)
 
 
 def test_root_help_hides_both_when_an_older_server_has_no_rollout_route(

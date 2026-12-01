@@ -2334,6 +2334,93 @@ class SharedHub:
     owner_name: str
 
 
+# MIRROR: src/pepper/api/profile.py::ProfileFriendsPage
+@dataclass(frozen=True)
+class ProfileFriendsPage:
+    """The friends-and-family page: on or off, and where it opens (``None`` while off)."""
+
+    enabled: bool
+    url: str | None = None
+
+
+# MIRROR: src/pepper/api/profile.py::ProfilePublicPage
+@dataclass(frozen=True)
+class ProfilePublicPage:
+    """The public page. ``offered`` is ``False`` when the person's plan has none; ``url`` is
+    ``None`` while it is off."""
+
+    offered: bool
+    enabled: bool
+    url: str | None = None
+
+
+# MIRROR: src/pepper/api/profile.py::ProfileVanityName
+@dataclass(frozen=True)
+class ProfileVanityName:
+    """One ``/@name`` address. ``url`` and ``short_url`` are ``None`` while it is not live."""
+
+    name: str
+    url: str | None = None
+    short_url: str | None = None
+    primary: bool = False
+
+
+# MIRROR: src/pepper/api/profile.py::ProfileVanityNames
+@dataclass(frozen=True)
+class ProfileVanityNames:
+    """The vanity addresses: whether the plan offers and allows them, the cap, and the names
+    (primary first)."""
+
+    offered: bool
+    allowed: bool
+    max: int
+    names: list[ProfileVanityName] = field(default_factory=list)
+
+
+# MIRROR: src/pepper/api/profile.py::ProfileResponse
+@dataclass(frozen=True)
+class ProfileResponse:
+    """``GET /api/v1/profile``: the token owner's profile links."""
+
+    friends: ProfileFriendsPage
+    public: ProfilePublicPage
+    vanity: ProfileVanityNames
+
+
+def _profile_from_dict(raw: object) -> ProfileResponse:
+    what = "profile response"
+    body = _wire_row(raw, what)
+    friends = _wire_row(_wire_get(body, "friends", what, dict), what)
+    public = _wire_row(_wire_get(body, "public", what, dict), what)
+    vanity = _wire_row(_wire_get(body, "vanity", what, dict), what)
+
+    def name(row: dict[str, Any]) -> ProfileVanityName:
+        return ProfileVanityName(
+            name=str(_wire_get(row, "name", what, str)),
+            url=_wire_opt(row, "url", what, None, str),
+            short_url=_wire_opt(row, "short_url", what, None, str),
+            primary=bool(_wire_opt(row, "primary", what, False, bool)),
+        )
+
+    return ProfileResponse(
+        friends=ProfileFriendsPage(
+            enabled=bool(_wire_opt(friends, "enabled", what, False, bool)),
+            url=_wire_opt(friends, "url", what, None, str),
+        ),
+        public=ProfilePublicPage(
+            offered=bool(_wire_opt(public, "offered", what, False, bool)),
+            enabled=bool(_wire_opt(public, "enabled", what, False, bool)),
+            url=_wire_opt(public, "url", what, None, str),
+        ),
+        vanity=ProfileVanityNames(
+            offered=bool(_wire_opt(vanity, "offered", what, False, bool)),
+            allowed=bool(_wire_opt(vanity, "allowed", what, False, bool)),
+            max=int(_wire_opt(vanity, "max", what, 0, int)),
+            names=_wire_rows(_wire_opt(vanity, "names", what, [], list), what, name),
+        ),
+    )
+
+
 # MIRROR: src/pepper/api/hubs.py::HubsResponse
 @dataclass(frozen=True)
 class Hubs:
@@ -3104,6 +3191,13 @@ class ApiClient:
         404 when the ``achievements`` rollout does not reach the caller (or an older server).
         """
         return self._get_object("/api/v1/achievements")
+
+    def profile(self) -> ProfileResponse:
+        """``GET /api/v1/profile``: the token owner's profile links.
+
+        404 when the ``profiles`` rollout does not reach the caller (or an older server).
+        """
+        return _profile_from_dict(self._request("GET", "/api/v1/profile").json())
 
     def graph_people(self, query: str | None = None, *, limit: int = 10) -> dict[str, Any]:
         """``GET /api/v1/graph/people``: people matching ``query``, else the strongest ties.
