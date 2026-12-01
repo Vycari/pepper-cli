@@ -6504,6 +6504,18 @@
         ],
         "type": "object"
       },
+      "NoteTitlesResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "titles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "NotificationEmailRequest": {
         "properties": {
           "email": {
@@ -10502,6 +10514,10 @@
           },
           "owner_name": {
             "type": "string"
+          },
+          "pinned": {
+            "default": false,
+            "type": "boolean"
           }
         },
         "required": [
@@ -27041,6 +27057,61 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-groups"
+        ]
+      }
+    },
+    "/api/v1/groups/{group_id}/note-titles": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitlesResponse"
+                }
               }
             },
             "description": ""
