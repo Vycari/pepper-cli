@@ -5035,17 +5035,23 @@ class ApiClient:
                     )
                 except ApiError:
                     skipped += 1
-        shared = _wire_rows(
-            _optional_list(body, "shared", what),
-            "artifact shared item",
-            _artifact_shared_item_from_dict,
-        )
+        # The lent rows ride beside the room's own, and most callers never read them, so a
+        # badly formed one must never cost the listing itself: it is left out, and the list
+        # then says there is more than it shows.
+        raw_shared = body.get("shared")
+        shared: list[ArtifactSharedItem] = []
+        shared_dropped = raw_shared is not None and not isinstance(raw_shared, list)
+        for item in raw_shared if isinstance(raw_shared, list) else []:
+            try:
+                shared.append(_artifact_shared_item_from_dict(item))
+            except ApiError:
+                shared_dropped = True
         return ArtifactListResponse(
             truncated=_wire_get(body, "truncated", what, bool),
             items=items,
             skipped=skipped,
             shared=shared,
-            shared_truncated=bool(body.get("shared_truncated", False)),
+            shared_truncated=bool(body.get("shared_truncated", False)) or shared_dropped,
         )
 
     def get_artifact_detail(self, artifact_id: str) -> ArtifactDetail:

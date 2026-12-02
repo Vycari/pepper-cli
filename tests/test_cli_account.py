@@ -289,6 +289,23 @@ def test_artifacts_list_shows_what_was_lent_to_the_room_and_opens_it_by_number(
     assert server.to("GET", f"/api/v1/artifacts/{LENT}/detail")
 
 
+def test_a_badly_formed_lent_row_never_costs_the_rooms_own_listing(server, capsys) -> None:
+    good = _lent("Packing list", "comment", "Dana")
+    no_level = {k: v for k, v in good.items() if k != "level"}
+    server.listing.update(shared=[no_level, "not a row", good])
+    assert cli.main(["artifacts", "list", "--room", "trip", "--json"]) == 0
+    body = _json(capsys)
+    assert [i["n"] for i in body["items"]] == [1, 2]
+    assert [i["n"] for i in body["shared"]] == [3]
+    # Something was left out, so the list says it is not the whole of it.
+    assert body["shared_truncated"] is True
+
+    server.listing.update(shared="not a list")
+    assert cli.main(["artifacts", "list", "--room", "trip", "--json"]) == 0
+    body = _json(capsys)
+    assert (len(body["items"]), body["shared"], body["shared_truncated"]) == (2, [], True)
+
+
 def test_artifacts_list_copes_with_an_unknown_level_and_no_sharer(server, capsys) -> None:
     server.listing.update(shared=[_lent("Packing list", "annotate", None)])
     assert cli.main(["artifacts", "list", "--room", "trip"]) == 0
