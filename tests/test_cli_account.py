@@ -120,6 +120,17 @@ def server(monkeypatch, tmp_path):
                     "mime_type": "text/plain",
                 },
             )
+        if key == ("GET", f"/api/v1/artifacts/{LENT}/detail"):
+            return httpx.Response(
+                200,
+                json={
+                    **_item(LENT, "Packing list", "inline_text"),
+                    "shared": False,
+                    "body": "- socks",
+                    "body_html": "<ul><li>socks</li></ul>",
+                    "mime_type": "text/plain",
+                },
+            )
         if key == ("GET", f"/api/v1/artifacts/{FILE}/detail"):
             return httpx.Response(
                 200,
@@ -272,7 +283,9 @@ def test_artifacts_list_shows_what_was_lent_to_the_room_and_opens_it_by_number(
     ]
     assert body["shared_truncated"] is True
 
-    cli.main(["artifacts", "show", "3", "--json"])
+    assert cli.main(["artifacts", "show", "3", "--json"]) == 0
+    shown = _json(capsys)
+    assert (shown["id"], shown["name"], shown["body"]) == (LENT, "Packing list", "- socks")
     assert server.to("GET", f"/api/v1/artifacts/{LENT}/detail")
 
 
