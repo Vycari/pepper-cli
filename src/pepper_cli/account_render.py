@@ -20,6 +20,9 @@ from pepper_cli.render import out_text
 _SHARE_LEVELS = {"read": "can read", "comment": "can comment", "write": "can edit"}
 
 
+_SHARED_NOT_ALL_SHOWN = "[dim](more shared with this room than shown)[/dim]"
+
+
 def artifacts_list(
     rows: list[dict[str, Any]],
     *,
@@ -34,6 +37,8 @@ def artifacts_list(
     shared = shared or []
     if not rows and not shared:
         _line("(no artifacts)")
+        if shared_truncated:
+            _line(_SHARED_NOT_ALL_SHOWN)
         return
     width = len(str(len(rows) + len(shared)))
     for row in rows:
@@ -50,6 +55,9 @@ def artifacts_list(
             "or --room)[/dim]"
         )
     if not shared:
+        # Every lent row can be dropped (cut short, or badly formed): still say some are missing.
+        if shared_truncated:
+            _line(_SHARED_NOT_ALL_SHOWN)
         return
     if rows:
         _line()
@@ -68,7 +76,7 @@ def artifacts_list(
             f"[dim]{_s(_stamp(row.get('updated_at')))}  {_s(row.get('id'))}[/dim]"
         )
     if shared_truncated:
-        _line("[dim](more shared with this room than shown)[/dim]")
+        _line(_SHARED_NOT_ALL_SHOWN)
 
 
 def artifact_detail(detail: dict[str, Any]) -> None:

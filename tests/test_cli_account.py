@@ -306,6 +306,21 @@ def test_a_badly_formed_lent_row_never_costs_the_rooms_own_listing(server, capsy
     assert (len(body["items"]), body["shared"], body["shared_truncated"]) == (2, [], True)
 
 
+def test_lent_rows_that_were_all_dropped_are_still_reported_as_missing(server, capsys) -> None:
+    server.listing.update(shared=["not a row"])
+    assert cli.main(["artifacts", "list", "--room", "trip"]) == 0
+    out = capsys.readouterr().out
+    assert "Shared with this room" not in out
+    assert "more shared with this room than shown" in out
+
+    # A room with nothing of its own says so, and still says lent rows are missing.
+    server.listing.update(items=[], truncated=False)
+    assert cli.main(["artifacts", "list", "--room", "trip"]) == 0
+    out = capsys.readouterr().out
+    assert "(no artifacts)" in out
+    assert "more shared with this room than shown" in out
+
+
 def test_artifacts_list_copes_with_an_unknown_level_and_no_sharer(server, capsys) -> None:
     server.listing.update(shared=[_lent("Packing list", "annotate", None)])
     assert cli.main(["artifacts", "list", "--room", "trip"]) == 0
