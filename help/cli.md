@@ -34,18 +34,6 @@ On a machine with no browser (a server over SSH), run `pepper login
 under [**Settings → API tokens**](/settings) on the web app and run
 `pepper login --token <token>`.
 
-**Already installed it the old way?** Earlier installs came from a git or
-local path and the tool was named `pepper-cli`. The app now has its own
-package, `vycari-pepper`, and the old install won't update to it. Once, run:
-
-```bash
-uv tool uninstall pepper-cli
-uv tool install vycari-pepper
-```
-
-You stay signed in: your login carries over to the new install, so only the
-install command changes.
-
 Each sign-in shows up under **Settings → API tokens** named after
 the machine (like `CLI: allen@laptop`) — revoke it there to sign that machine
 out remotely. Tokens expire 90 days after their last use, so a machine you
@@ -234,7 +222,10 @@ ever want to look back at a specific conversation in detail.
   --room <room>` lets a room you're in read one of your notes or files. It
   stays yours, and there is still only one of it. `pepper artifacts shares
   <number>` shows which rooms have it, and `pepper artifacts revoke <number>
-  --room <room>` stops sharing. Nothing is deleted.
+  --room <room>` stops sharing. Nothing is deleted. What others have shared
+  with a room shows in `pepper artifacts list --room <room>`, under **Shared
+  with this room**, with who shared it and whether the room can read, comment
+  on or edit it. `pepper artifacts show <number>` opens one of those too.
 <!-- /rollout -->
 <!-- rollout: artifact-grant-levels -->
 - **Letting a room comment on or edit a shared note:** add `--level comment`
@@ -415,7 +406,9 @@ ever want to look back at a specific conversation in detail.
   already in, and never your notes or files. Add `--level edit` to let them
   rename the hub and add or remove rooms they are in. `pepper hubs revoke HUB`
   stops sharing. A hub someone offered you appears in `pepper hubs list`: take
-  it with `pepper hubs take HUB`, and `pepper hubs leave HUB` gives it up.
+  it with `pepper hubs take HUB`, and `pepper hubs leave HUB` gives it up. You
+  can pin a hub you took, the same way as one of your own; the pin is yours
+  alone, and the list marks it.
 <!-- /rollout -->
 <!-- rollout: hub-notifications -->
 - **Notifications for a hub's rooms:**
@@ -429,6 +422,13 @@ ever want to look back at a specific conversation in detail.
   you earned it and a line about the latest one. `pepper stickers --all` adds
   the ones you haven't earned yet and how to earn them. It is the same sticker
   book as the Stickers page in the app.
+<!-- /rollout -->
+<!-- rollout: profiles -->
+- **Your profile links:** `pepper profile` shows where your friends-and-family
+  page and your public page live and whether each one is on, and lists your
+  `/@name` addresses (with your main one marked) and how many you have used. It
+  only shows; turn pages on or off in the app. If your public page is off, or
+  your plan no longer includes names, the names are listed without links.
 <!-- /rollout -->
 - **Scripting:** add `--json` to a command (or set `PEPPER_JSON=1`) for JSON
   on stdout instead of the formatted view. A list comes back as an object with

@@ -1749,6 +1749,16 @@
             },
             "type": "array"
           },
+          "shared": {
+            "items": {
+              "$ref": "#/components/schemas/ArtifactSharedItem"
+            },
+            "type": "array"
+          },
+          "shared_truncated": {
+            "default": false,
+            "type": "boolean"
+          },
           "truncated": {
             "type": "boolean"
           }
@@ -1790,6 +1800,44 @@
         "required": [
           "room_id",
           "room_name"
+        ],
+        "type": "object"
+      },
+      "ArtifactSharedItem": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "shared_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "updated_at",
+          "level"
         ],
         "type": "object"
       },
@@ -6456,6 +6504,18 @@
         ],
         "type": "object"
       },
+      "NoteTitlesResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "titles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "NotificationEmailRequest": {
         "properties": {
           "email": {
@@ -10454,6 +10514,10 @@
           },
           "owner_name": {
             "type": "string"
+          },
+          "pinned": {
+            "default": false,
+            "type": "boolean"
           }
         },
         "required": [
@@ -26993,6 +27057,61 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-groups"
+        ]
+      }
+    },
+    "/api/v1/groups/{group_id}/note-titles": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitlesResponse"
+                }
               }
             },
             "description": ""
