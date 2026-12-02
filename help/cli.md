@@ -405,7 +405,9 @@ ever want to look back at a specific conversation in detail.
   already in, and never your notes or files. Add `--level edit` to let them
   rename the hub and add or remove rooms they are in. `pepper hubs revoke HUB`
   stops sharing. A hub someone offered you appears in `pepper hubs list`: take
-  it with `pepper hubs take HUB`, and `pepper hubs leave HUB` gives it up.
+  it with `pepper hubs take HUB`, and `pepper hubs leave HUB` gives it up. You
+  can pin a hub you took, the same way as one of your own; the pin is yours
+  alone, and the list marks it.
 <!-- /rollout -->
 <!-- rollout: hub-notifications -->
 - **Notifications for a hub's rooms:**

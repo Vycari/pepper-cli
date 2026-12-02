@@ -45,7 +45,8 @@ def rows(result: Hubs) -> list[dict[str, Any]]:
             "name": hub.name,
             "standing": standing,
             "owner_name": hub.owner_name,
-            "pinned": False,
+            # Only a hub the caller took can carry their pin; an offer never does.
+            "pinned": standing == "taken" and hub.pinned,
             "shared_level": None,
         }
         for standing, hubs in (("taken", result.shared), ("offered", result.offers))
@@ -71,8 +72,10 @@ def listing(result: Hubs) -> None:
         _line("")
         _line(title)
         for hub in hubs:
+            pinned = "  [dim]pinned[/dim]" if hub.pinned and hubs is result.shared else ""
             _line(
-                f"[bold]{_s(hub.name)}[/bold]  from {_s(hub.owner_name)}  [dim]{_s(hub.id)}[/dim]"
+                f"[bold]{_s(hub.name)}[/bold]  from {_s(hub.owner_name)}{pinned}"
+                f"  [dim]{_s(hub.id)}[/dim]"
             )
     if result.offers:
         _line("[dim]Take one with 'pepper hubs take HUB'.[/dim]")
@@ -92,12 +95,12 @@ def detail(hub: HubDetail) -> None:
             _line(f"Yours. Shared with the people in its rooms: they {_share(hub.shared_level)}.")
         else:
             _line("Yours. Not shared.")
-        if hub.pinned:
-            _line("Pinned: your chat with Pepper is focused on this hub.")
     else:
         whose = f"{_s(hub.owner_name)}'s" if hub.owner_name else "Someone else's"
         # A role this client does not know is shown as the least it could mean.
         _line(f"{whose}. You {_share(hub.role if hub.role in SHARE_WORDS else 'view')}.")
+    if hub.pinned:
+        _line("Pinned: your chat with Pepper is focused on this hub.")
     _line("")
     _line("Rooms")
     if not hub.rooms:

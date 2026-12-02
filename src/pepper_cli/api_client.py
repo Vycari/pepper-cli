@@ -2327,11 +2327,16 @@ class HubSummary:
 # MIRROR: src/pepper/api/hubs.py::SharedHubSummary
 @dataclass(frozen=True)
 class SharedHub:
-    """Someone else's hub the caller was offered, or took."""
+    """Someone else's hub the caller was offered, or took.
+
+    ``pinned`` is the caller's own pin on a hub they took; a server that does not send it
+    (or an offer, which cannot be pinned) reads as not pinned.
+    """
 
     id: str
     name: str
     owner_name: str
+    pinned: bool = False
 
 
 # MIRROR: src/pepper/api/profile.py::ProfileFriendsPage
@@ -2495,6 +2500,7 @@ def _hubs_from_dict(raw: object) -> Hubs:
             id=str(_wire_get(row, "id", what, str)),
             name=str(_wire_get(row, "name", what, str)),
             owner_name=str(_wire_opt(row, "owner_name", what, "", str)),
+            pinned=bool(_wire_opt(row, "pinned", what, False, bool)),
         )
 
     return Hubs(

@@ -109,7 +109,7 @@ Every command except the interactive REPL takes `--json`, and also switches to J
 | `pepper hubs show HUB [--json]` | One hub: whose it is, what you may do, the rooms of it you are in and your own items. `HUB` is a name or an id everywhere. |
 | `pepper hubs create NAME` / `edit HUB --name NAME` / `delete HUB [--yes]` | Make, rename or delete a hub. Deleting touches no room, note or file. `create` prints the new id. |
 | `pepper hubs add HUB (--room ROOM \| --item ARTIFACT)` / `remove ... [--yes]` | Put a room you are in, or one of your own notes or files, into a hub, or take it out. |
-| `pepper hubs pin HUB` / `unpin HUB` | Focus your chat with Pepper on one of your hubs, or clear the focus. |
+| `pepper hubs pin HUB` / `unpin HUB` | Focus your chat with Pepper on a hub (yours, or one you took), or clear the focus. |
 | `pepper hubs share HUB [--level view\|edit]` / `revoke HUB [--yes]` | Offer a hub to the people in at least two of its rooms, or stop. No `--level` keeps the level already given (else `view`). Needs the `hub-sharing` rollout; `revoke` always works. |
 | `pepper hubs take HUB` / `leave HUB [--yes]` | Take a hub you were offered, or give one up (also turns down an offer). |
 | `pepper hubs notify HUB --level all\|mentions\|muted [--room ROOM]` | Set your own notification level on the hub's rooms once, or on one of them. Needs the `hub-notifications` rollout. |

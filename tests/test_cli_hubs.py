@@ -99,6 +99,44 @@ def test_list_json_is_the_envelope_with_a_standing_on_each_row(server, capsys) -
     assert (body["next_before"], body["rooms_complete"]) == (None, False)
 
 
+def test_a_taken_hub_shows_the_callers_own_pin_and_an_offer_never_does(server, capsys) -> None:
+    listed = {
+        **_LIST,
+        "shared": [{"id": OTHER, "name": "House", "owner_name": "Chris", "pinned": True}],
+        "offers": [{"id": OFFER, "name": "Garden", "owner_name": "Sam", "pinned": True}],
+    }
+    server.reply("GET", "/api/v1/hubs", listed)
+    assert cli.main(["hubs", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "pinned" in next(line for line in lines if "House" in line)
+    assert "pinned" not in next(line for line in lines if "Garden" in line)
+    assert cli.main(["hubs", "list", "--json"]) == 0
+    items = json.loads(capsys.readouterr().out)["items"]
+    assert [(r["name"], r["pinned"]) for r in items] == [
+        ("Trip", True),
+        ("House", True),
+        ("Garden", False),
+    ]
+
+
+def test_an_older_server_without_the_pin_reads_a_taken_hub_as_not_pinned(server, capsys) -> None:
+    server.reply("GET", "/api/v1/hubs", _LIST)
+    assert cli.main(["hubs", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["items"][1]["pinned"] is False
+
+
+def test_pinning_a_taken_hub_by_name_says_so_and_show_marks_it(server, capsys) -> None:
+    taken = _detail(id=OTHER, name="House", role="view", owner_name="Chris", pinned=True)
+    server.reply("GET", "/api/v1/hubs", _LIST)
+    server.reply("PUT", f"/api/v1/hubs/{OTHER}/pin", taken)
+    assert cli.main(["hubs", "pin", "house"]) == 0
+    assert "Pinned: your chat with Pepper is focused on 'House'." in capsys.readouterr().err
+    server.reply("GET", f"/api/v1/hubs/{OTHER}", taken)
+    assert cli.main(["hubs", "show", OTHER]) == 0
+    out = capsys.readouterr().out
+    assert "Chris's. You can view." in out and "Pinned:" in out
+
+
 def test_an_empty_list_says_how_to_make_one_and_flags_a_short_answer(server, capsys) -> None:
     server.reply("GET", "/api/v1/hubs", {"hubs": [], "rooms_complete": False})
     assert cli.main(["hubs", "list"]) == 0
