@@ -34268,6 +34268,19 @@
             }
           },
           {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "board",
+              "enum": [
+                "board",
+                "shared"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
