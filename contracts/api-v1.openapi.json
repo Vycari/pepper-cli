@@ -10666,6 +10666,7 @@
                 "enum": [
                   "medium",
                   "large",
+                  "xlarge",
                   "flash",
                   "pro"
                 ],
@@ -10764,6 +10765,7 @@
                 "enum": [
                   "medium",
                   "large",
+                  "xlarge",
                   "flash",
                   "pro"
                 ],
@@ -10850,6 +10852,7 @@
                 "enum": [
                   "medium",
                   "large",
+                  "xlarge",
                   "flash",
                   "pro"
                 ],
