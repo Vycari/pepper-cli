@@ -101,9 +101,7 @@ ever want to look back at a specific conversation in detail.
 - **Your calendar, read-only:** `pepper calendar` shows today's agenda with
   weather, daylight and commute; `pepper calendar week` shows the next seven
   days, and `pepper calendar schedule` adds timed to-do deadlines alongside
-  your events. Add `--start`/`--days` to pick any window up to 31 days, or
-  `--planning` for followed events, email suggestions and suggestion cards —
-  up to 7 days, and not together with `schedule`. It only reads — changing
+  your events. Add `--start`/`--days` to pick any window up to 31 days. It only reads — changing
   an event still happens in chat. Same calendar as everywhere else — see
   [Calendar](#calendar).
 <!-- rollout: calendar-publish -->

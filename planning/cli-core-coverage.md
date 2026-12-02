@@ -51,8 +51,8 @@ rooms). The table lists what each core area has on `main` and what is still miss
 | Area | On `main` | Missing | Server today |
 |---|---|---|---|
 | Undecided (Dash) | nothing dedicated | seeing and acting on Dash cards | web-only `/apps/dash/data`; no PAT view or action route |
-| Calendar | `calendar` (today, week, schedule, any window, `--planning`, `--room`), read-only | event show, create, edit, delete and RSVP | calendar app actions over the PAT action route |
-| What's new | followed events in `calendar --planning`; the Following document and actions through `apps show/run following` | a readable stream of recent items, and managing follows by name | Following app document and actions |
+| Calendar | `calendar` (today, week, schedule, any window, `--room`), read-only | event show, create, edit, delete and RSVP | calendar app actions over the PAT action route |
+| What's new | the Following document and actions through `apps show/run following` | a readable stream of recent items, and managing follows by name | Following app document and actions |
 | Todos | `todos list/create/done/dismiss/reopen`, personal or a room's (0.2.0) | `show` and `edit` only, plus asking someone else | no `GET`/`PATCH /api/v1/todos/{id}` |
 | Brief | `apps show brief` (the raw document) | a readable edition | Brief app document, `brief.run_now` |
 | Chat with Pepper | one-shot `chat` (a message and its reply), the REPL, `--root`, `--json`; `tui` reads the conversation | thumbs on a turn. Whether `chat` should take attachments or print history is §11 A | `/trajectories/{id}/feedback` |

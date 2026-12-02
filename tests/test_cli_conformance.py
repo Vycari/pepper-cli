@@ -907,7 +907,6 @@ ROUTES: dict[str, object] = {
         "plans": [],
         "more": {"count": 0, "items": []},
     },
-    "/api/v1/calendars/planning": {"cards": []},
     "/api/v1/trajectories": [],
     "/api/v1/todos": [_TODO_ROW],
     "/api/v1/skills": [_SKILL],

@@ -89,7 +89,7 @@ _PAYLOAD = {
 _ROOM = "11111111-1111-4111-8111-111111111111"
 
 
-def test_calendar_range_and_planning_send_the_room_principal() -> None:
+def test_calendar_range_sends_the_room_principal() -> None:
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -99,10 +99,8 @@ def test_calendar_range_and_planning_send_the_room_principal() -> None:
     client = httpx.Client(transport=httpx.MockTransport(handler))
     with api_client.ApiClient(server_url="http://x", token=SecretStr("t"), client=client) as api:
         api.calendar_range(start="2026-10-02", days=1, principal=_ROOM)
-        api.calendar_planning(start="2026-10-02", days=1, principal=_ROOM)
     assert seen == [
         f"http://x/api/v1/calendars/range?start=2026-10-02&days=1&principal={_ROOM}",
-        f"http://x/api/v1/calendars/planning?start=2026-10-02&days=1&principal={_ROOM}",
     ]
 
 
@@ -185,10 +183,6 @@ def fake_api(monkeypatch, tmp_path):
                 raise api_client.ApiError(status=404, body="", detail="nf")
             return plan[0]
 
-        def calendar_planning(self, *, start, days, principal=None):
-            calls.append(("planning", start, days, principal))
-            return {"cards": [{"kind": "setup", "title": "Add a home address"}], "acted_on": []}
-
     monkeypatch.setattr(api_client, "ApiClient", Fake)
     return SimpleNamespace(calls=calls, views=views, plan=plan, override=override)
 
@@ -238,25 +232,6 @@ def test_calendar_schedule_adds_todo_deadlines_and_meals(fake_api, capsys) -> No
     assert "Game" not in out
 
 
-def test_calendar_planning_marks_imputed_items_and_lists_cards(fake_api, capsys) -> None:
-    assert cli.main(["calendar", "week", "--planning"]) == 0
-    out = capsys.readouterr().out
-    assert "Game  (followed)" in out and "Fair  (followed)" in out
-    assert "Recital  (suggested - from email)" in out
-    assert "Lunch (meal window)" in out
-    assert "[setup] Add a home address" in out
-
-
-def test_calendar_planning_json_pairs_both_payloads_and_caps_days(fake_api, capsys) -> None:
-    assert cli.main(["calendar", "week", "--planning", "--json"]) == 0
-    out = json.loads(capsys.readouterr().out)
-    assert (
-        out["range"]["days"][0]["date"] == "2026-10-02"
-        and out["planning"]["cards"][0]["kind"] == "setup"
-    )
-    assert cli.main(["calendar", "--planning", "--days", "8"]) == 2
-
-
 def test_calendar_shows_conditions_and_commute_legs(fake_api, capsys) -> None:
     assert cli.main(["calendar", "week"]) == 0
     out = capsys.readouterr().out
@@ -304,16 +279,15 @@ def test_calendar_schedule_merges_proposed_blocks_and_degrades_on_404(fake_api, 
 
 
 def test_calendar_room_resolves_strictly_and_scopes_both_reads(fake_api, capsys) -> None:
-    argv = ["calendar", "--planning", "--room", "fam", "--start", "2026-10-02", "--json"]
+    argv = ["calendar", "--room", "fam", "--start", "2026-10-02", "--json"]
     assert cli.main(argv) == 0
     assert fake_api.calls == [
         ("2026-10-02", 1),
         ("principal", _ROOM),
-        ("planning", "2026-10-02", 1, _ROOM),
     ]
     out = json.loads(capsys.readouterr().out)
     # A room view carries none of the caller's own weather or drive layers.
-    assert "environment" not in out["range"]
+    assert "environment" not in out
 
 
 def test_calendar_unknown_room_is_a_json_error(fake_api, capsys) -> None:
@@ -343,14 +317,6 @@ def test_calendar_room_rejects_the_schedule_view(fake_api, capsys) -> None:
 def test_calendar_asks_the_server_for_the_saved_view(fake_api, argv, view) -> None:
     assert cli.main([*argv, "--json"]) == 0
     assert fake_api.views == [view]
-
-
-def test_calendar_week_planning_follows_the_dates_the_server_chose(fake_api) -> None:
-    fake_api.override.append(
-        {"window": [{"date": "2026-10-05"}, {"date": "2026-10-07"}], "days": []}
-    )
-    assert cli.main(["calendar", "week", "--planning", "--json"]) == 0
-    assert ("planning", "2026-10-05", 3, None) in fake_api.calls
 
 
 @pytest.mark.parametrize(("dates", "noted"), [(["2026-10-05"], True), (["2026-10-07"], False)])
