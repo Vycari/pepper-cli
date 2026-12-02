@@ -16,12 +16,26 @@ from pepper_cli.render import out_text
 # artifacts
 
 
-def artifacts_list(rows: list[dict[str, Any]], *, truncated: bool) -> None:
-    """``rows`` are numbered (``n``). One line each: number, kind, name, labels, updated."""
-    if not rows:
+#: What a room may do with something lent to it, in the words the web page uses.
+_SHARE_LEVELS = {"read": "can read", "comment": "can comment", "write": "can edit"}
+
+
+def artifacts_list(
+    rows: list[dict[str, Any]],
+    *,
+    truncated: bool,
+    shared: list[dict[str, Any]] | None = None,
+    shared_truncated: bool = False,
+) -> None:
+    """``rows`` are numbered (``n``). One line each: number, kind, name, labels, updated.
+
+    ``shared`` is what others lent the room, numbered on from ``rows``: the same line, with
+    what the room may do and who shared it in place of labels."""
+    shared = shared or []
+    if not rows and not shared:
         _line("(no artifacts)")
         return
-    width = len(str(len(rows)))
+    width = len(str(len(rows) + len(shared)))
     for row in rows:
         labels = "[" + ", ".join(row.get("labels") or []) + "]"
         tag = f"  [dim]{_s(labels)}[/dim]" if row.get("labels") else ""
@@ -35,6 +49,26 @@ def artifacts_list(rows: list[dict[str, Any]], *, truncated: bool) -> None:
             "[dim](more artifacts than shown: narrow with --kind, --label, --search "
             "or --room)[/dim]"
         )
+    if not shared:
+        return
+    if rows:
+        _line()
+    _line("[bold]Shared with this room[/bold]")
+    for row in shared:
+        level = str(row.get("level") or "")
+        note = _SHARE_LEVELS.get(level, level)
+        if row.get("shared_by"):
+            note = (
+                f"{note}, shared by {row['shared_by']}" if note else f"shared by {row['shared_by']}"
+            )
+        tag = f"  [dim]({_s(note)})[/dim]" if note else ""
+        kind = artifacts_view.kind_label(str(row.get("kind") or ""))
+        _line(
+            f"[bold]{row['n']:>{width}}[/bold]  {_s(kind):<5} {_s(row.get('name'))}{tag}  "
+            f"[dim]{_s(_stamp(row.get('updated_at')))}  {_s(row.get('id'))}[/dim]"
+        )
+    if shared_truncated:
+        _line("[dim](more shared with this room than shown)[/dim]")
 
 
 def artifact_detail(detail: dict[str, Any]) -> None:

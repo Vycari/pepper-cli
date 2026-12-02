@@ -25,6 +25,7 @@ from pepper_cli.secret import SecretStr
 
 NOTE = "00000000-0000-0000-0000-0000000000e1"
 FILE = "00000000-0000-0000-0000-0000000000e2"
+LENT = "00000000-0000-0000-0000-0000000000e3"
 ROOM = "00000000-0000-0000-0000-0000000000a1"
 
 
@@ -88,6 +89,7 @@ def server(monkeypatch, tmp_path):
     credentials.save(server_url="https://pepper.example.com", token=SecretStr("pep_pat_abc"))
     calls = _Calls()
     fail: dict[tuple[str, str], tuple[int, str]] = {}
+    listing: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
@@ -104,6 +106,7 @@ def server(monkeypatch, tmp_path):
                         _item(NOTE, "Trip plan", "inline_text", labels=["travel"]),
                         _item(FILE, "Receipt", "blob"),
                     ],
+                    **listing,
                 },
             )
         if key == ("GET", f"/api/v1/artifacts/{NOTE}/detail"):
@@ -205,6 +208,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(api_client, "ApiClient", factory)
     monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
     calls.fail = fail  # type: ignore[attr-defined]
+    calls.listing = listing  # type: ignore[attr-defined]
     return calls
 
 
@@ -235,6 +239,55 @@ def test_artifacts_list_human_and_room_scope(server, capsys) -> None:
     assert "1  Note  Trip plan" in out and "[travel]" in out and "2  File  Receipt" in out
     assert "more artifacts than shown" in out
     assert server.to("GET", "/api/v1/artifacts")[0].url.params["principal"] == ROOM
+
+
+def _lent(name: str, level: str, shared_by: str | None) -> dict:
+    return {
+        "id": LENT,
+        "name": name,
+        "kind": "inline_text",
+        "updated_at": "2026-11-30T10:00:00Z",
+        "level": level,
+        "shared_by": shared_by,
+        "a_field_from_a_newer_server": 1,
+    }
+
+
+def test_artifacts_list_shows_what_was_lent_to_the_room_and_opens_it_by_number(
+    server, capsys
+) -> None:
+    server.listing.update(shared=[_lent("Packing list", "comment", "Dana")], shared_truncated=True)
+    assert cli.main(["artifacts", "list", "--room", "trip"]) == 0
+    out = capsys.readouterr().out
+    assert "Shared with this room" in out
+    assert "3  Note  Packing list  (can comment, shared by Dana)" in out
+    assert "more shared with this room than shown" in out
+
+    assert cli.main(["artifacts", "list", "--room", "trip", "--json"]) == 0
+    body = _json(capsys)
+    # ``items`` stays the room's own; the lent rows ride beside it, numbered on.
+    assert [i["n"] for i in body["items"]] == [1, 2]
+    assert [(i["n"], i["level"], i["shared_by"]) for i in body["shared"]] == [
+        (3, "comment", "Dana")
+    ]
+    assert body["shared_truncated"] is True
+
+    cli.main(["artifacts", "show", "3", "--json"])
+    assert server.to("GET", f"/api/v1/artifacts/{LENT}/detail")
+
+
+def test_artifacts_list_copes_with_an_unknown_level_and_no_sharer(server, capsys) -> None:
+    server.listing.update(shared=[_lent("Packing list", "annotate", None)])
+    assert cli.main(["artifacts", "list", "--room", "trip"]) == 0
+    assert "3  Note  Packing list  (annotate)" in capsys.readouterr().out
+
+
+def test_artifacts_list_from_a_server_without_the_shared_list_is_unchanged(server, capsys) -> None:
+    assert cli.main(["artifacts", "list", "--room", "trip", "--json"]) == 0
+    body = _json(capsys)
+    assert body["shared"] == [] and body["shared_truncated"] is False
+    assert cli.main(["artifacts", "list", "--room", "trip"]) == 0
+    assert "Shared with this room" not in capsys.readouterr().out
 
 
 def test_artifacts_list_sends_every_filter_to_the_server(server, capsys) -> None:

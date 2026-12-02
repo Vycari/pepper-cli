@@ -2164,17 +2164,39 @@ class ArtifactListItem:
     summary: str | None = None
 
 
+# MIRROR: src/pepper/api/artifacts.py::ArtifactSharedItem
+@dataclass(frozen=True)
+class ArtifactSharedItem:
+    """A note or file lent to the room being listed: still its owner's, so no labels or etag.
+
+    ``level`` is what the room may do with it (``read``, ``comment`` or ``write``; a newer
+    server may send a word this build does not know). ``shared_by`` is the owner's name, or
+    ``None`` when the server has none to show.
+    """
+
+    id: str
+    name: str
+    kind: str
+    updated_at: str
+    level: str
+    shared_by: str | None = None
+
+
 @dataclass(frozen=True)
 class ArtifactListResponse:
     """The page, plus whether it's a page.
 
     ``truncated`` comes from the server fetching one row past ``limit`` — see
-    ``list_artifacts_route``'s own docstring — not from a separate count.
+    ``list_artifacts_route``'s own docstring — not from a separate count. ``shared`` is what
+    others lent the room (filled only on an unfiltered listing of a room, and empty from a
+    server that predates it); ``shared_truncated`` says that list was cut short.
     """
 
     truncated: bool
     items: list[ArtifactListItem] = field(default_factory=list)
     skipped: int = 0
+    shared: list[ArtifactSharedItem] = field(default_factory=list)
+    shared_truncated: bool = False
 
 
 # The note-comment routes answer untyped JSON the server has not published in the vendored
@@ -2648,6 +2670,21 @@ def _artifact_list_item_from_dict(row: dict[str, Any]) -> ArtifactListItem:
         etag=_wire_get(row, "etag", what, str),
         labels=_optional_list(row, "labels", what),
         summary=row.get("summary"),
+    )
+
+
+def _artifact_shared_item_from_dict(row: dict[str, Any]) -> ArtifactSharedItem:
+    what = "artifact shared item"
+    row = _wire_row(row, what)
+    return ArtifactSharedItem(
+        id=str(_wire_get(row, "id", what, str, int)),
+        name=_wire_get(row, "name", what, str),
+        kind=_wire_get(row, "kind", what, str),
+        updated_at=_wire_get(row, "updated_at", what, str),
+        level=_wire_get(row, "level", what, str),
+        shared_by=_wire_get(row, "shared_by", what, str, nullable=True)
+        if "shared_by" in row
+        else None,
     )
 
 
@@ -4998,10 +5035,17 @@ class ApiClient:
                     )
                 except ApiError:
                     skipped += 1
+        shared = _wire_rows(
+            _optional_list(body, "shared", what),
+            "artifact shared item",
+            _artifact_shared_item_from_dict,
+        )
         return ArtifactListResponse(
             truncated=_wire_get(body, "truncated", what, bool),
             items=items,
             skipped=skipped,
+            shared=shared,
+            shared_truncated=bool(body.get("shared_truncated", False)),
         )
 
     def get_artifact_detail(self, artifact_id: str) -> ArtifactDetail:

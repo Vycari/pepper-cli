@@ -10912,17 +10912,28 @@ def cmd_artifacts_list(args: argparse.Namespace) -> int:
             principal=principal, kind=kind, q=args.search, label=args.label, limit=args.limit
         )
         rows = [dataclasses.asdict(item) for item in result.items]
+        # What others lent the room is numbered on from the room's own rows, so ``show N``
+        # opens one too. ``items`` stays the room's own; the lent rows ride beside it.
+        lent = [dataclasses.asdict(item) for item in result.shared]
         problem = artifacts_view.VIEW.save(
-            [artifacts_view.listing_row(r) for r in rows], {"principal": principal}
+            [artifacts_view.listing_row(r) for r in [*rows, *lent]], {"principal": principal}
         )
         if _listing_unusable(args, problem):
             return 1
-        numbered = numbered_view.number(rows)
+        every = numbered_view.number([*rows, *lent])
+        numbered, shared = every[: len(rows)], every[len(rows) :]
         _emit_list(
             numbered,
             args,
-            lambda: account_render.artifacts_list(numbered, truncated=result.truncated),
+            lambda: account_render.artifacts_list(
+                numbered,
+                truncated=result.truncated,
+                shared=shared,
+                shared_truncated=result.shared_truncated,
+            ),
             truncated=result.truncated,
+            shared=shared,
+            shared_truncated=result.shared_truncated,
             **_unsaved_meta(problem),
         )
         _warn_unsaved(args, problem)

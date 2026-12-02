@@ -224,7 +224,10 @@ ever want to look back at a specific conversation in detail.
   --room <room>` lets a room you're in read one of your notes or files. It
   stays yours, and there is still only one of it. `pepper artifacts shares
   <number>` shows which rooms have it, and `pepper artifacts revoke <number>
-  --room <room>` stops sharing. Nothing is deleted.
+  --room <room>` stops sharing. Nothing is deleted. What others have shared
+  with a room shows in `pepper artifacts list --room <room>`, under **Shared
+  with this room**, with who shared it and whether the room can read, comment
+  on or edit it. `pepper artifacts show <number>` opens one of those too.
 <!-- /rollout -->
 <!-- rollout: artifact-grant-levels -->
 - **Letting a room comment on or edit a shared note:** add `--level comment`
