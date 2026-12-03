@@ -122,7 +122,11 @@ jobs:
             kicked_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$last" | head -1)
             n=$(sed -n 's/.* n=\([0-9]*\).*/\1/p' <<<"$last" | head -1)
             api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true
-            if [ -n "$kicked_sha" ] && [ "$kicked_sha" = "$head_sha" ]; then
+            # Two enqueue runs can both reach here for one requeue (a kick-out and requeue during the
+            # first run's sleep): warn once per kick-out.
+            warned=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+              | jq --arg m "$MARK requeue sha=$head_sha n=${n:-1} " '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | length') || warned=0
+            if [ -n "$kicked_sha" ] && [ "$kicked_sha" = "$head_sha" ] && [ "${warned:-0}" -eq 0 ]; then
               body="$MARK requeue sha=$head_sha n=${n:-1} -->
           @$AUTHOR this PR was put back in the merge queue **with no new commits** since it was kicked out (kick-out #${n:-1}, see the comment above). If that was a flake, nothing to do. If it was a real failure, it will fail again."
               api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
