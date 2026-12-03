@@ -136,9 +136,11 @@ jobs:
             exit 0
           fi
 
-          # dequeued: note when this run started (the removal that triggered it is at or before this),
-          # give a merge a moment to land, then ignore merges and closes.
-          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          # dequeued: the removal that triggered this run is at or before the run's creation time (set
+          # when the event fired, even if the job waited for a runner); fall back to now. Then give a
+          # merge a moment to land, and ignore merges and closes.
+          started=$(api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq '.created_at // empty' 2>/dev/null) || started=""
+          [ -n "$started" ] || started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           sleep 20
           # A failed lookup here must not stop the label and comment: on error, assume an open PR
           # and an empty timeline, which reads as a kick-out with no detail.
@@ -148,8 +150,8 @@ jobs:
           fi
           tl=$(timeline) || tl='[]'
           jq -e 'type == "array"' >/dev/null 2>&1 <<<"$tl" || tl='[]'
-          # The removal that triggered this run: the last one at or before the run started, not the
-          # last one now, since a requeue and a manual removal can land during the sleep.
+          # The removal that triggered this run: the last one at or before the run was created, not the
+          # last one now, since a requeue and another removal can land before the job reads the timeline.
           trig=$(jq -c --arg s "$started" '[.[] | select(.event=="removed_from_merge_queue")] as $r
             | ([$r[] | select((.created_at // "") <= $s)] | last) // ($r | last) // {}' <<<"$tl" 2>/dev/null) || trig='{}'
           by=$(jq -r '.actor.login // ""' <<<"$trig")
