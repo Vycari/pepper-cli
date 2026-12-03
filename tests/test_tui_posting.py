@@ -788,3 +788,15 @@ async def test_an_older_server_without_status_phrase_frames_shows_the_plain_stat
         gates[4].set()
         await until(pilot, lambda: not app.turns)
         assert app.query_one("#dm-status").has_class("empty")
+
+
+def test_a_thoughts_title_is_the_status_line_and_raw_markdown_never_is() -> None:
+    lines: list[str] = []
+    sink = tui_app._TurnStatus(lines.append, ts.standard_server().client(), None)
+    sink.thought_delta("**Checking the room**\n\n", first=True, title="Checking the room")
+    assert lines == ["Checking the room…"]
+    sink.thought_block("**Checking the room**\n\nbody", streamed="x", title="Checking the room")
+    assert lines[-1] == "Checking the room…"
+    # An older server sends no title; the tail still drops the marks.
+    sink.thought_block("**Old server**\n\nLooking at `read_group`", streamed="x")
+    assert lines[-1] == "Old server Looking at read_group"

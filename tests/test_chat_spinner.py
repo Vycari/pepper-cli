@@ -215,3 +215,15 @@ def test_a_one_shot_turn_with_a_malformed_draft_still_exits_as_a_success(capsys)
     api: Any = _Api([api_client.StreamEvent(kind="reply", payload=reply)])
     assert cli._stream_one_turn(api, "hi", trace=False) is True
     assert capsys.readouterr().out == "ok\n"
+
+
+def test_the_spinner_shows_a_thoughts_title_not_its_raw_markdown(tty) -> None:
+    spy = _Spy()
+    api: Any = object()
+    sink = cli._ReplTurnSink(api, provider=None, trace=False, wait=spy)
+    sink.thought_block("**Checking the room**\n\nbody", streamed="", title="Checking the room")
+    assert spy._text == "Checking the room…"
+    # An older server sends no title; the tail still drops the marks.
+    sink.thought_block("**Old server**\n\nLooking at `read_group`", streamed="")
+    assert spy._text == "Old server Looking at read_group"
+    spy.stop()

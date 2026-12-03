@@ -4128,15 +4128,19 @@ class _ReplTurnSink(turn.TurnSink):
         if self.wait is not None:
             self.wait.stop()
 
-    def thought_delta(self, text: str, *, first: bool) -> None:
+    def thought_delta(self, text: str, *, first: bool, title: str | None = None) -> None:
         if self.trace:
             render.render_thought_delta(text, first=first)
+        elif title:
+            self._status(f"{title}…")
 
-    def thought_block(self, text: str, *, streamed: str) -> None:
+    def thought_block(self, text: str, *, streamed: str, title: str | None = None) -> None:
         if self.trace:
             render.end_thought(text, streamed=streamed)
+        elif title:
+            self._status(f"{title}…")
         elif text.strip():
-            self._status(render.status_tail(text))
+            self._status(render.status_tail(render.plain_thought(text)))
 
     def retry(self, *, streamed: str) -> None:
         # The abandoned attempt's fragments stay on screen; end their line so the retry's

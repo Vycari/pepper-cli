@@ -47,6 +47,7 @@ from rich.text import Text
 
 from pepper_cli import credentials
 from pepper_cli.terminal_text import sanitize_line, sanitize_text
+from pepper_cli.turn import plain_thought
 
 if TYPE_CHECKING:
     from pepper_cli.api_client import (
@@ -337,7 +338,7 @@ def render_thought_delta(text: str, *, first: bool) -> None:
     ``markup=False`` matters here: a fragment is model text, and a stray
     ``[dim]``-shaped token in it must not be read as rich markup.
     """
-    text = sanitize_text(text)
+    text = sanitize_text(plain_thought(text))
     if not text:
         return
     if first:
