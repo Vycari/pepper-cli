@@ -162,10 +162,6 @@ jobs:
           repeat=""
           [ "$n" -gt 1 ] && repeat=" This is kick-out **#$n** for this PR."
 
-          api "repos/$REPO/labels" -f name="$LABEL" -f color=d93f0b \
-            -f description="Removed from the merge queue without merging; fix or requeue" >/dev/null 2>&1 || true
-          api "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" >/dev/null \
-            || echo "::warning::could not add the $LABEL label; posting the comment anyway"
           body="$MARK sha=$head_sha n=$n -->
           ### Kicked out of the merge queue
           @$AUTHOR the merge queue removed this PR without merging it.$repeat $reason_line
@@ -173,4 +169,10 @@ jobs:
           ${failed}
 
           Re-running a failed job does **not** put the PR back in the queue. Fix the failure and re-add it, or re-add it as is if this was a flake. The \`$LABEL\` label comes off when it is re-added."
-          api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
+          # Comment before label: the enqueued run takes the label as the sign that this
+          # marker comment (with the kicked sha) is already there.
+          api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null \
+            || echo "::warning::could not post the kick-out comment; adding the label anyway"
+          api "repos/$REPO/labels" -f name="$LABEL" -f color=d93f0b \
+            -f description="Removed from the merge queue without merging; fix or requeue" >/dev/null 2>&1 || true
+          api "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" >/dev/null
