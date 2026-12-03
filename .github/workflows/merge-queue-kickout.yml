@@ -96,7 +96,9 @@ jobs:
           removed_at=$(jq -r '[.[] | select(.event=="removed_from_merge_queue")] | last | .created_at // ""' <<<"$tl")
           added=$(jq -r --arg r "${removed_at:-9999}" '[.[] | select(.event=="added_to_merge_queue" and .created_at <= $r)] | last | .created_at // ""' <<<"$tl")
           t=$(date -u -d "$added" +%s 2>/dev/null) && [ -n "$added" ] || t=$(( $(date -u +%s) - 21600 ))
-          since=$(date -u -d "@$((t - 120))" +%Y-%m-%dT%H:%M:%SZ)
+          # From the last enqueue on (both times are GitHub's): a run from an earlier queue entry, such as
+          # the failure a requeued fix replaced, must not be reported for this one.
+          since=$(date -u -d "@$((t - 5))" +%Y-%m-%dT%H:%M:%SZ)
 
           # Everything from here to the label is best-effort detail: a failed lookup must never
           # stop the label and comment, which are the point of this workflow.
