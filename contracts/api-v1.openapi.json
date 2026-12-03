@@ -213,6 +213,123 @@
         ],
         "type": "object"
       },
+      "ActivityResponse": {
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/ActivityRowOut"
+            },
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          },
+          "titles_status": {
+            "type": "string"
+          },
+          "withheld": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "withheld",
+          "rows",
+          "next_cursor",
+          "titles_status"
+        ],
+        "type": "object"
+      },
+      "ActivityRowOut": {
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "source_kind": {
+            "type": "string"
+          },
+          "source_ref": {
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "source_kind",
+          "source_ref",
+          "channel",
+          "role",
+          "occurred_at",
+          "label",
+          "direction",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "AddressOut": {
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "value"
+        ],
+        "type": "object"
+      },
       "AgentSelf": {
         "properties": {
           "display_name": {
@@ -2738,6 +2855,16 @@
           },
           "name": {
             "type": "string"
+          },
+          "next_meeting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NextMeetingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "tie": {
             "anyOf": [
@@ -6438,6 +6565,22 @@
         ],
         "type": "object"
       },
+      "NextMeetingOut": {
+        "properties": {
+          "event_id": {
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "starts_at"
+        ],
+        "type": "object"
+      },
       "NoConsentResponse": {
         "properties": {
           "code": {
@@ -6501,6 +6644,27 @@
         "required": [
           "event",
           "body"
+        ],
+        "type": "object"
+      },
+      "NoteOut": {
+        "properties": {
+          "mentioned_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "note_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "note_id",
+          "title",
+          "mentioned_at"
         ],
         "type": "object"
       },
@@ -6592,6 +6756,16 @@
       },
       "PeopleOut": {
         "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "people": {
             "items": {
               "$ref": "#/components/schemas/CardOut"
@@ -6605,6 +6779,209 @@
         "required": [
           "status",
           "people"
+        ],
+        "type": "object"
+      },
+      "PersonMeetingOut": {
+        "properties": {
+          "event_id": {
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "event_id",
+          "starts_at",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "PersonOut": {
+        "properties": {
+          "addresses": {
+            "items": {
+              "$ref": "#/components/schemas/AddressOut"
+            },
+            "type": "array"
+          },
+          "band": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "band_label": {
+            "type": "string"
+          },
+          "entity_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "is_new": {
+            "type": "boolean"
+          },
+          "last_contact": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_contact_channel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mentioned_in": {
+            "items": {
+              "$ref": "#/components/schemas/NoteOut"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "organisation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectOut"
+            },
+            "type": "array"
+          },
+          "requested_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "rooms": {
+            "items": {
+              "$ref": "#/components/schemas/RoomOut"
+            },
+            "type": "array"
+          },
+          "rooms_status": {
+            "type": "string"
+          },
+          "sensitive": {
+            "type": "boolean"
+          },
+          "suggestion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SameQuestionOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upcoming": {
+            "items": {
+              "$ref": "#/components/schemas/PersonMeetingOut"
+            },
+            "type": "array"
+          },
+          "withheld": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entity_id",
+          "requested_id",
+          "name",
+          "sensitive",
+          "withheld",
+          "addresses",
+          "organisation",
+          "band",
+          "band_label",
+          "trend",
+          "is_new",
+          "last_contact",
+          "last_contact_channel",
+          "upcoming",
+          "projects",
+          "mentioned_in",
+          "suggestion",
+          "rooms",
+          "rooms_status"
+        ],
+        "type": "object"
+      },
+      "PersonResponse": {
+        "properties": {
+          "person": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "person"
         ],
         "type": "object"
       },
@@ -7052,6 +7429,22 @@
           "allowed",
           "max",
           "names"
+        ],
+        "type": "object"
+      },
+      "ProjectOut": {
+        "properties": {
+          "entity_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entity_id",
+          "name"
         ],
         "type": "object"
       },
@@ -9453,6 +9846,22 @@
         },
         "type": "object"
       },
+      "RoomOut": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "room_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "name"
+        ],
+        "type": "object"
+      },
       "RoomRailTopicRow": {
         "additionalProperties": true,
         "properties": {
@@ -10346,6 +10755,31 @@
           "delivered_channels",
           "trajectory_id",
           "reply_preview"
+        ],
+        "type": "object"
+      },
+      "SameQuestionOut": {
+        "properties": {
+          "confidence": {
+            "type": "number"
+          },
+          "other_entity_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "other_name": {
+            "type": "string"
+          },
+          "suggestion_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suggestion_id",
+          "other_entity_id",
+          "other_name",
+          "confidence"
         ],
         "type": "object"
       },
@@ -13170,6 +13604,15 @@
         ],
         "type": "object"
       },
+      "_Avatar": {
+        "properties": {
+          "hint": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "_Connect": {
         "properties": {
           "installation_id": {
@@ -13690,6 +14133,84 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/_Edit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "native"
+        ]
+      }
+    },
+    "/api/v1/account/agents/{agent_id}/avatar": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Pepper-Step-Up",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_Avatar"
               }
             }
           },
@@ -23255,6 +23776,22 @@
             }
           },
           {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 500,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -23276,6 +23813,150 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PeopleOut"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-graph"
+        ]
+      }
+    },
+    "/api/v1/graph/people/{entity_id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entity_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reveal",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-graph"
+        ]
+      }
+    },
+    "/api/v1/graph/people/{entity_id}/activity": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entity_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 500,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "reveal",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityResponse"
                 }
               }
             },
