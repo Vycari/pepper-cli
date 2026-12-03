@@ -38,6 +38,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
+      EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       BASE: ${{ github.event.pull_request.base.ref }}
       AUTHOR: ${{ github.event.pull_request.user.login }}
       ACTION: ${{ github.event.action }}
@@ -51,7 +52,9 @@ jobs:
           set -euo pipefail
           api() { gh api "$@"; }
           timeline() { api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" | jq -s 'add'; }
-          head_sha=$(api "repos/$REPO/pulls/$PR" --jq .head.sha)
+          # The head at the time of the event, not now: a fix pushed right after a kick-out must
+          # not be recorded as the kicked commit.
+          head_sha="$EVENT_HEAD_SHA"
 
           if [ "$ACTION" = "enqueued" ]; then
             has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length")
