@@ -12,10 +12,17 @@
 #   the author, so a repeat kick-out is visible before it costs another CI run.
 #
 # Uses only the preinstalled gh and jq with GITHUB_TOKEN; no third-party actions.
+#
+# Why pull_request_target: GitHub runs no `pull_request` workflow for a PR that has a merge
+# conflict, and a conflict with the new base is a common reason the queue removes a PR
+# (pepper-apple#399 was kicked that way and got no label or comment). pull_request_target runs
+# the base branch's copy of this file whatever the PR's state. It is safe here because the job
+# never checks out or runs PR code, passes every event value through env rather than ${{ }}
+# in a script, and skips PRs from forks.
 name: merge-queue-kickout
 
 on:
-  pull_request:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] no checkout, no PR code; see above
     types: [dequeued, enqueued]
 
 permissions: {}
