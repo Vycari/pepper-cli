@@ -82,10 +82,13 @@ jobs:
             if [ "$prev_by" = "github-merge-queue[bot]" ] && [ -n "$prev_at" ]; then
               # The dequeued run posts the comment, then adds the label: wait for both, so the
               # DELETE below cannot run before the label lands and leave it stale.
+              # The dequeued run adds the label right after the comment, or skips it when the PR is
+              # already back in the queue, so one more poll after the comment is enough.
               found=""
               for _ in $(seq 1 12); do
                 m=$(marker) || m='{}'
                 if [ "$(jq -r --arg t "$prev_at" '(.created_at // "") >= $t' <<<"$m" 2>/dev/null)" = "true" ]; then
+                  [ -n "$found" ] && break
                   found=1
                   has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
                   if [ "$has_label" -gt 0 ]; then break; fi
@@ -96,6 +99,10 @@ jobs:
                 # No kick-out comment after ~4 minutes (it failed to post, or that run is stuck).
                 # The PR is back in the queue, so the label is wrong now; the dequeued run checks
                 # the timeline before adding it, so a late run will not put it back.
+                last_q=$( { timeline || echo '[]'; } | jq -r '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue")] | last.event // ""' 2>/dev/null) || last_q=""
+                if [ "$last_q" = "removed_from_merge_queue" ]; then
+                  echo "out of the queue again; the dequeued run reports it"; exit 0
+                fi
                 echo "the last kick-out has no comment; removing the label without a requeue warning"
                 api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true
                 exit 0
@@ -123,7 +130,9 @@ jobs:
             exit 0
           fi
 
-          # dequeued: give a merge a moment to land, then ignore merges and closes.
+          # dequeued: note when this run started (the removal that triggered it is at or before this),
+          # give a merge a moment to land, then ignore merges and closes.
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           sleep 20
           # A failed lookup here must not stop the label and comment: on error, assume an open PR
           # and an empty timeline, which reads as a kick-out with no detail.
@@ -133,13 +142,17 @@ jobs:
           fi
           tl=$(timeline) || tl='[]'
           jq -e 'type == "array"' >/dev/null 2>&1 <<<"$tl" || tl='[]'
-          by=$(jq -r '[.[] | select(.event=="removed_from_merge_queue")] | last | .actor.login // ""' <<<"$tl")
+          # The removal that triggered this run: the last one at or before the run started, not the
+          # last one now, since a requeue and a manual removal can land during the sleep.
+          trig=$(jq -c --arg s "$started" '[.[] | select(.event=="removed_from_merge_queue")] as $r
+            | ([$r[] | select((.created_at // "") <= $s)] | last) // ($r | last) // {}' <<<"$tl" 2>/dev/null) || trig='{}'
+          by=$(jq -r '.actor.login // ""' <<<"$trig")
           if [ -n "$by" ] && [ "$by" != "github-merge-queue[bot]" ]; then
             echo "removed by $by (manual dequeue); not a kick-out"; exit 0
           fi
-          n=$(jq '[.[] | select(.event=="removed_from_merge_queue" and .actor.login=="github-merge-queue[bot]")] | length' <<<"$tl")
+          removed_at=$(jq -r '.created_at // ""' <<<"$trig")
+          n=$(jq --arg r "${removed_at:-9999}" '[.[] | select(.event=="removed_from_merge_queue" and .actor.login=="github-merge-queue[bot]" and .created_at <= $r)] | length' <<<"$tl")
           [ "$n" -gt 0 ] || n=1
-          removed_at=$(jq -r '[.[] | select(.event=="removed_from_merge_queue")] | last | .created_at // ""' <<<"$tl")
           added=$(jq -r --arg r "${removed_at:-9999}" '[.[] | select(.event=="added_to_merge_queue" and .created_at <= $r)] | last | .created_at // ""' <<<"$tl")
           t=$(date -u -d "$added" +%s 2>/dev/null) && [ -n "$added" ] || t=$(( $(date -u +%s) - 21600 ))
           # From the last enqueue on (both times are GitHub's): a run from an earlier queue entry, such as
