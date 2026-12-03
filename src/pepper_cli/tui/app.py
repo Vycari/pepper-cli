@@ -4016,18 +4016,24 @@ class _TurnStatus(turns.TurnSink):
         self._notice = notice
         self._status(text)
 
-    def thought_delta(self, text: str, *, first: bool) -> None:
+    def thought_delta(self, text: str, *, first: bool, title: str | None = None) -> None:
         # With loading phrases the line is the server's, so fragments are only accumulated (a
         # repaint per token would fight the phrase); the block that closes the thought paints
-        # its tail once. Without them the live tail is the only sign of progress.
+        # its tail once. Without them the live tail is the only sign of progress. A section
+        # title (``**Title**``, sent by the server) is short and says what Pepper is doing, so
+        # it shows whenever one arrives.
         self.thought = text if first else self.thought + text
-        if not self._phrases and self.thought.strip():
-            self._show(_tail(self.thought))
+        if title:
+            self._show(f"{title}…")
+        elif not self._phrases and (plain := turns.plain_thought(self.thought)).strip():
+            self._show(_tail(plain))
 
-    def thought_block(self, text: str, *, streamed: str) -> None:
+    def thought_block(self, text: str, *, streamed: str, title: str | None = None) -> None:
         self.thought = ""
-        if text.strip():
-            self._show(_tail(text))
+        if title:
+            self._show(f"{title}…")
+        elif (plain := turns.plain_thought(text)).strip():
+            self._show(_tail(plain))
 
     def retry(self, *, streamed: str) -> None:
         self.thought = ""

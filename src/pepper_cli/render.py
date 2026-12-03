@@ -47,6 +47,7 @@ from rich.text import Text
 
 from pepper_cli import credentials
 from pepper_cli.terminal_text import sanitize_line, sanitize_text
+from pepper_cli.turn import plain_thought
 
 if TYPE_CHECKING:
     from pepper_cli.api_client import (
@@ -337,12 +338,14 @@ def render_thought_delta(text: str, *, first: bool) -> None:
     ``markup=False`` matters here: a fragment is model text, and a stray
     ``[dim]``-shaped token in it must not be read as rich markup.
     """
-    text = sanitize_text(text)
     if not text:
         return
+    # The bullet goes on the opening fragment even when that fragment is only marks
+    # (``**``): ``first`` is True once per thought, so skipping it here loses the bullet.
     if first:
         _stderr.print("· ", style="dim", end="", markup=False, highlight=False, soft_wrap=True)
-    _stderr.print(text, style="dim", end="", markup=False, highlight=False, soft_wrap=True)
+    if plain := sanitize_text(plain_thought(text)):
+        _stderr.print(plain, style="dim", end="", markup=False, highlight=False, soft_wrap=True)
 
 
 def end_thought(text: str, *, streamed: str) -> None:

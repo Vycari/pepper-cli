@@ -18,11 +18,15 @@ class Recorder(turn.TurnSink):
     def frame(self, event: StreamEvent) -> None:
         self.calls.append(("frame", event.kind))
 
-    def thought_delta(self, text: str, *, first: bool) -> None:
+    def thought_delta(self, text: str, *, first: bool, title: str | None = None) -> None:
         self.calls.append(("delta", text, first))
+        if title:
+            self.calls.append(("delta_title", title))
 
-    def thought_block(self, text: str, *, streamed: str) -> None:
+    def thought_block(self, text: str, *, streamed: str, title: str | None = None) -> None:
         self.calls.append(("block", text, streamed))
+        if title:
+            self.calls.append(("block_title", title))
 
     def retry(self, *, streamed: str) -> None:
         self.calls.append(("retry", streamed))
@@ -179,3 +183,50 @@ def test_a_failed_post_is_returned_not_raised() -> None:
 )
 def test_tool_call_status_prefers_the_servers_label(payload, line) -> None:
     assert turn.tool_call_status(payload) == line
+
+
+def test_dispatch_passes_the_servers_thought_title() -> None:
+    """A server that sends ``title`` on thought frames hands it to the sink with the text."""
+    rec = Recorder()
+    turn.dispatch(
+        [
+            ev("model_thought", text="**Checking**\n\n", title="Checking"),
+            ev("model_thought_block", text="**Checking**\n\nbody", title="Checking"),
+        ],
+        rec,
+    )
+    assert ("delta_title", "Checking") in rec.calls
+    assert ("block_title", "Checking") in rec.calls
+
+
+@pytest.mark.parametrize(
+    ("payload", "title"),
+    [
+        ({"title": "Defining  Family Hubs"}, "Defining Family Hubs"),
+        ({"title": "  "}, None),
+        ({"title": 3}, None),
+        ({}, None),
+    ],
+)
+def test_thought_title(payload, title) -> None:
+    assert turn.thought_title(payload) == title
+
+
+def test_plain_thought_drops_markdown_marks() -> None:
+    text = "**Pinpointing the Venue**\n\nPassing it to `record_email_events`."
+    assert turn.plain_thought(text) == (
+        "Pinpointing the Venue\n\nPassing it to record_email_events."
+    )
+
+
+def test_a_trace_thought_opening_with_only_marks_keeps_its_bullet(monkeypatch) -> None:
+    import io
+
+    from pepper_cli import render
+
+    buf = io.StringIO()
+    monkeypatch.setattr(render, "_stderr", render._make_console(file=buf))
+    render.render_thought_delta("*", first=True)
+    render.render_thought_delta("*", first=False)
+    render.render_thought_delta("Checking**", first=False)
+    assert buf.getvalue() == "· Checking"

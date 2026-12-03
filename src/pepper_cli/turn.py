@@ -13,6 +13,7 @@ and must never write to stdout or stderr.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -60,6 +61,30 @@ def tool_result_status(payload: dict[str, Any]) -> str:
     return f"{payload.get('name') or 'tool'} → {payload.get('status') or 'ok'}"
 
 
+#: The Markdown marks a thought carries (``**Title**``, ``__x__``, backticked ids), dropped
+#: before a thought reaches the terminal, which would otherwise show them raw. Every
+#: asterisk goes, since the trace prints fragment by fragment and one can split a pair.
+_THOUGHT_MARKS = re.compile(r"\*+|__|`")
+
+
+def plain_thought(text: str) -> str:
+    """``text`` without the Markdown marks a model's thought carries."""
+    return _THOUGHT_MARKS.sub("", text)
+
+
+def thought_title(payload: dict[str, Any]) -> str | None:
+    """The server's short title for a thought frame (``title``), or ``None``.
+
+    A thought is a small Markdown document, ``**Title**`` then a paragraph, often a few of
+    those; the server sends the latest title so a status line can say what Pepper is doing in
+    a few words. An older server sends none, and a blank or non-string value counts as none.
+    """
+    title = payload.get("title")
+    if isinstance(title, str) and title.strip():
+        return " ".join(title.split())
+    return None
+
+
 class TurnSink:
     """Receives a turn's events. Every method is a no-op here; override what you draw.
 
@@ -71,11 +96,15 @@ class TurnSink:
     def frame(self, event: StreamEvent) -> None:
         """Every frame, known kind or not, before its kind is dispatched."""
 
-    def thought_delta(self, text: str, *, first: bool) -> None:
-        """A non-empty fragment of the thought that is open (``first``: none came before)."""
+    def thought_delta(self, text: str, *, first: bool, title: str | None = None) -> None:
+        """A non-empty fragment of the thought that is open (``first``: none came before).
 
-    def thought_block(self, text: str, *, streamed: str) -> None:
-        """The assembled thought; it closes the open one."""
+        ``title`` is the server's title for the section this fragment holds, when it holds one
+        (:func:`thought_title`).
+        """
+
+    def thought_block(self, text: str, *, streamed: str, title: str | None = None) -> None:
+        """The assembled thought; it closes the open one. ``title``: its latest section's."""
 
     def retry(self, *, streamed: str) -> None:
         """The attempt was abandoned and is being re-run; ``streamed`` is what it left."""
@@ -128,10 +157,14 @@ def dispatch(
         if kind == "model_thought":
             text = event.payload.get("text") or ""
             if text:
-                sink.thought_delta(text, first=not streamed)
+                sink.thought_delta(text, first=not streamed, title=thought_title(event.payload))
                 streamed += text
         elif kind == "model_thought_block":
-            sink.thought_block(event.payload.get("text") or "", streamed=streamed)
+            sink.thought_block(
+                event.payload.get("text") or "",
+                streamed=streamed,
+                title=thought_title(event.payload),
+            )
             streamed = ""
         elif kind == "retry_attempt":
             sink.retry(streamed=streamed)
