@@ -84,10 +84,12 @@ jobs:
               # DELETE below cannot run before the label lands and leave it stale.
               # The dequeued run adds the label right after the comment, or skips it when the PR is
               # already back in the queue, so one more poll after the comment is enough.
-              found=""
+              found=""; m='{}'
               for _ in $(seq 1 12); do
-                m=$(marker) || m='{}'
-                if [ "$(jq -r --arg t "$prev_at" '(.created_at // "") >= $t' <<<"$m" 2>/dev/null)" = "true" ]; then
+                # Keep the last marker found: a failed request on a later poll must not erase it.
+                cur=$(marker) || cur='{}'
+                if [ "$(jq -r --arg t "$prev_at" '(.created_at // "") >= $t' <<<"$cur" 2>/dev/null)" = "true" ]; then
+                  m="$cur"
                   [ -n "$found" ] && break
                   found=1
                   has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
