@@ -30,7 +30,7 @@ jobs:
   flag:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       actions: read
       checks: read
@@ -65,11 +65,20 @@ jobs:
             # If the queue has already evicted this enqueue, the PR is out again: the dequeued run
             # for that eviction reports it, so leave the label alone. The timeline is
             # chronological; read after the sleep so this enqueue's own event is in it.
-            latest=$( { timeline || echo '[]'; } | jq -r '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue") | .event] | last // ""' 2>/dev/null) || latest=""
-            if [ "$latest" = "removed_from_merge_queue" ]; then
+            q=$( { timeline || echo '[]'; } | jq -c '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue") | {event, by: (.actor.login // "")}]' 2>/dev/null) || q='[]'
+            if [ "$(jq -r 'last.event // ""' <<<"$q")" = "removed_from_merge_queue" ]; then
               echo "out of the queue again; the dequeued run reports it"; exit 0
             fi
-            has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
+            # If the queue itself removed the PR just before this enqueue, that kick-out's run may
+            # still be slow (runner queueing, API pagination): keep checking for its label for a
+            # few minutes rather than reading it once.
+            prev_by=$(jq -r 'if length >= 2 and .[-2].event == "removed_from_merge_queue" then .[-2].by else "" end' <<<"$q" 2>/dev/null) || prev_by=""
+            for _ in $(seq 1 12); do
+              has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
+              [ "$has_label" -gt 0 ] && break
+              [ "$prev_by" = "github-merge-queue[bot]" ] || break
+              sleep 15
+            done
             [ "$has_label" -gt 0 ] || { echo "not flagged; nothing to do"; exit 0; }
             last=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
               | jq -r --arg m "$MARK" '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last | .body // ""')
