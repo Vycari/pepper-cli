@@ -59,13 +59,23 @@ jobs:
           head_sha="$EVENT_HEAD_SHA"
 
           if [ "$ACTION" = "enqueued" ]; then
+            # When this enqueue happened: the latest added_to_merge_queue event, read before the
+            # sleep so a later requeue cannot move it; job start time if the timeline is unreadable.
+            enq_at=$( { timeline || echo '[]'; } | jq -r '[.[]? | select(.event == "added_to_merge_queue") | .created_at] | max // empty' 2>/dev/null) || enq_at=""
+            [ -n "$enq_at" ] || enq_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             # The dequeued run for the previous kick-out may still be working (it sleeps 20s);
             # give it time to post its label and comment before reading them.
             sleep 45
             has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
             [ "$has_label" -gt 0 ] || { echo "not flagged; nothing to do"; exit 0; }
-            last=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
-              | jq -r --arg m "$MARK" '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last | .body // ""')
+            marker=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+              | jq -c --arg m "$MARK" '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last // {}')
+            # A marker posted after this enqueue is a kick-out *of* this enqueue (the queue can
+            # evict within seconds), not an earlier one being requeued: leave its label alone.
+            if [ "$(jq -r --arg t "$enq_at" '(.created_at // "") > $t' <<<"$marker")" = "true" ]; then
+              echo "kicked out after this enqueue; nothing to do"; exit 0
+            fi
+            last=$(jq -r '.body // ""' <<<"$marker")
             kicked_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$last" | head -1)
             n=$(sed -n 's/.* n=\([0-9]*\).*/\1/p' <<<"$last" | head -1)
             api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true
