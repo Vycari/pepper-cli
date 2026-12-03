@@ -128,7 +128,11 @@ jobs:
             # first run's sleep): warn once per kick-out.
             warned=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
               | jq --arg m "$MARK requeue sha=$head_sha n=${n:-1} " '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | length') || warned=0
-            if [ -n "$kicked_sha" ] && [ "$kicked_sha" = "$head_sha" ] && [ "${warned:-0}" -eq 0 ]; then
+            # The PR is in the queue now, so its current head is the commit queued last. A run for an
+            # older enqueue (a fix pushed and requeued during its sleep) must not compare its own stale
+            # head: only warn when the current head is both this event's head and the kicked commit.
+            now_sha=$(api "repos/$REPO/pulls/$PR" --jq '.head.sha // empty' 2>/dev/null) || now_sha=""
+            if [ -n "$kicked_sha" ] && [ "$kicked_sha" = "$head_sha" ] && [ "$now_sha" = "$head_sha" ] && [ "${warned:-0}" -eq 0 ]; then
               body="$MARK requeue sha=$head_sha n=${n:-1} -->
           @$AUTHOR this PR was put back in the merge queue **with no new commits** since it was kicked out (kick-out #${n:-1}, see the comment above). If that was a flake, nothing to do. If it was a real failure, it will fail again."
               api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
