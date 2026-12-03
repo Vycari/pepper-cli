@@ -6,10 +6,91 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ## Unreleased
 
-- `pepper calendar --planning` is removed, along with its followed-event, email-suggestion, meal-window and suggestion-card output, because the server is retiring `GET /api/v1/calendars/planning` (the web Planning rail has been gone since 2026-11-17). Scripts that pass `--planning` now get an unknown-option error; `pepper calendar` is otherwise unchanged.
-- `pepper blog list --room ROOM` lists a room's blog posts and the notes not yet published, `pepper blog withdraw --room ROOM POST [--yes]` takes a post down (it asks first), and `pepper blog publish --published-at ISO` backdates an imported post (sent as typed; the server refuses a future time or a republish).
-- `pepper blog stage --room ROOM NOTE [--slug NAME] [--summary TEXT] [--at TIME] [--yes]` shows what publishing a room note to the room's blog would do and its saved stage, or saves a slug, summary or scheduled time (`--at` goes to the server as typed); `pepper blog unschedule` and `pepper blog unstage` undo it. `pepper blog publish --room ROOM NOTE [--slug NAME] [--summary TEXT] [--yes]` shows the check, asks, and publishes exactly what it showed, using the saved stage unless a flag overrides it. Needs a person's own token and a server with the blog routes.
-- `pepper members invite` no longer retries an agent add with a profile; it sends the handle once and answers an `agent_pick` reply with an actionable error, dropping the compatibility path for servers that still returned a picker (Vycari/pepper#6886; fixes Vycari/pepper-cli#361).
+## 0.11.0 — 2026-12-03
+
+Run a room's blog from the terminal (`pepper blog`), gather rooms in hubs (`pepper hubs`), put pictures
+in notes, share artifacts with rooms, and read room topics as conversation cards in the TUI. Login,
+streams and the `--root` file tools are stricter about bad input. Every PR merged since 0.10.0 is
+listed below.
+
+Upgrade notes:
+
+- `pepper calendar --planning` is gone, with its followed-event, email-suggestion, meal-window and
+  suggestion-card output; the server has retired `GET /api/v1/calendars/planning`. Scripts that pass
+  `--planning` now get an unknown-option error. `pepper calendar` is otherwise unchanged (#400).
+- A server URL over plain `http://` to anything but this machine is refused, at login and for a saved
+  login (exit 2), unless `PEPPER_ALLOW_INSECURE_HTTP=1` is set. Loopback needs no opt-in (#346).
+- `pepper hubs`, `pepper blog`, `pepper profile`, `pepper stickers` and `pepper graph` need their
+  server rollouts. Help leaves `graph` and `stickers` out until theirs is on for the selected login
+  (#395), and `profile` too (#401).
+- `pepper members invite` sends an agent's handle once; a server that still answers with an
+  `agent_pick` reply is an actionable error instead of a retry (#370, fixes #361, Vycari/pepper#6886).
+
+### Added
+
+- `pepper blog list | stage | publish | unschedule | unstage | withdraw --room ROOM` (#339, #337): run a
+  room's blog with your own token. `stage` shows what publishing a note would do and saves a slug, summary
+  or time (`--at` goes to the server as typed); `publish` shows the check, asks, and publishes exactly what
+  it showed, using the saved stage unless a flag overrides it; `--published-at ISO` backdates an imported
+  post (the server refuses a future time or a republish). `withdraw` asks first; `--yes` skips the prompts.
+- `pepper hubs list | show | create | edit | delete | add | remove | pin | unpin | share | revoke | take |
+  leave | notify`: a hub gathers rooms you are in and your own notes and files (#393). `list` and `show`
+  include your own pin on a hub someone else shared (#409, fixes #398).
+- `pepper artifacts share ARTIFACT --room R [--level read|comment|write]`, `shares` and `revoke` (#391), and
+  `pepper artifacts list --room R` shows what others shared with the room (#408).
+- `pepper notes create | edit --image FILE` uploads pictures with a note and points the draft's references at
+  the uploads (#321, closes #317); both warn about pictures other readers won't see, with a `warnings` list in
+  `--json` (#322, closes #318).
+- `pepper notes image | image-set | image-suggest`: a picture's alt text, title, caption and description
+  (#323, closes #319). `pepper artifacts create` prints the line that shows an uploaded picture in a note,
+  and `--json` carries it as `markdown` (#320, closes #315, #316).
+- `pepper graph suggestions` and `pepper graph decide ID same|different|not-sure` answer Pepper's "same
+  thing?" questions; `graph entity` lists an entity's open ones (#378).
+- `pepper profile`: your pages and `/@name` addresses, read-only (#401).
+- `pepper stickers [--all]`: the stickers you have earned (#376).
+- `pepper agents claude-channel` serves the remaining agent-token tools (unreact, members, rooms, attachment
+  download), takes `--room` more than once, and `--kinds` can add edits, deletions and link-card updates
+  (#342). One `--room` with the default kinds behaves as before.
+- The TUI draws a room topic's replies as conversation cards, with `r` to reply into one (#368), and Enter
+  opens one conversation on its own (#369).
+- `pepper chat` shows the day's seasonal mark under its banner when the server sends one (#362).
+
+### Changed
+
+- The TUI opens a topic where you stopped reading, under a "new messages" divider, and marks messages read as
+  you scroll past them (#343, fixes #132).
+- The status line shows the server's friendly label for a tool call (#351) and a thought's title, never its
+  raw Markdown; `--trace` drops the marks too (#435).
+- `pepper rooms show`, the `notes` help, the agent guide and `pepper apps run` point at the commands that
+  drive the Notes and Blog apps (#331, closes #330). The agent guide says an agent member can create a room
+  note (#334).
+- The README is a front page; the command reference moved to `docs/reference.md` (#396).
+
+### Fixed
+
+- A failed credentials write keeps the last good login, a malformed server URL is refused before a token is
+  sent, and device login stops when its code expires (#346, fixes #295, #296, #297, #299). A
+  `credentials.toml` that is not UTF-8 is a plain error, not a traceback (#338, closes #294).
+- Streams: frames are size-bounded, an unreadable feed frame fails the connection so the watcher reconnects
+  from its cursor (#348, fixes #304–#308), and a non-2xx feed response is an error (#327, fixes #303).
+- A malformed 200 from the server is an `ApiError` across the typed parsers (#348, #352, fixes #310). The TUI
+  skips malformed rows with a warning and a count (#371, fixes #353; #389, fixes #372).
+- `--root` file tools bind each open to the object that passed the containment check, validate their
+  arguments, and say when `fs_grep` could not search everything (#344, fixes #291, #292, #293, #298, #300).
+- Takeout downloads to the same destination no longer share a staging file (#328, fixes #311).
+- `pepper feed show N --read` renders a page whose JSON-LD is nested deeply (#394, fixes #388).
+- TUI: a late or stale scroll no longer marks unseen messages read (#279, #357; refs #274), and a result or cue
+  that lands during teardown no longer crashes it (#341, fixes #324; #356).
+
+### Maintenance
+
+- Dependency bumps: packaging 26.4, pyyaml 6.0.4, ruff 0.17.6, ty 0.0.112, setup-uv 10.4.0,
+  create-github-app-token 3.4.0 (#373, #374, #402, #403).
+- Thirty vendored `/api/v1` contract syncs from Vycari/pepper, and the groups and artifact-detail routes are
+  checked against it (#360).
+- Less timing-dependent tests (#355, #358, #386, #406). Docs and tooling: conversation cards design (#366),
+  docs-sync auto-merge (#340), foreman opt-in (#314), coverage scripts (#384), merge-queue kick-out
+  workflow (#434, #436).
 
 ## 0.10.0 — 2026-11-18
 
