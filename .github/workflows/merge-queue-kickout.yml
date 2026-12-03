@@ -20,8 +20,10 @@ on:
 
 permissions: {}
 
+# One group per PR *and action*: GitHub keeps one pending run per group and a newer pending run
+# replaces it, so a shared group would let a quick second kick-out cancel a pending requeue run.
 concurrency:
-  group: merge-queue-kickout-${{ github.event.pull_request.number }}
+  group: merge-queue-kickout-${{ github.event.pull_request.number }}-${{ github.event.action }}
   cancel-in-progress: false
 
 jobs:
@@ -57,7 +59,10 @@ jobs:
           head_sha="$EVENT_HEAD_SHA"
 
           if [ "$ACTION" = "enqueued" ]; then
-            has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length")
+            # The dequeued run for the previous kick-out may still be working (it sleeps 20s);
+            # give it time to post its label and comment before reading them.
+            sleep 45
+            has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
             [ "$has_label" -gt 0 ] || { echo "not flagged; nothing to do"; exit 0; }
             last=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
               | jq -r --arg m "$MARK" '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last | .body // ""')
@@ -74,11 +79,14 @@ jobs:
 
           # dequeued: give a merge a moment to land, then ignore merges and closes.
           sleep 20
-          pr=$(api "repos/$REPO/pulls/$PR")
-          if [ "$(jq -r .merged <<<"$pr")" = "true" ] || [ "$(jq -r .state <<<"$pr")" != "open" ]; then
+          # A failed lookup here must not stop the label and comment: on error, assume an open PR
+          # and an empty timeline, which reads as a kick-out with no detail.
+          pr=$(api "repos/$REPO/pulls/$PR") || pr='{}'
+          if [ "$(jq -r '.merged // false' <<<"$pr")" = "true" ] || [ "$(jq -r '.state // "open"' <<<"$pr")" != "open" ]; then
             echo "merged or closed; not a kick-out"; exit 0
           fi
-          tl=$(timeline)
+          tl=$(timeline) || tl='[]'
+          jq -e 'type == "array"' >/dev/null 2>&1 <<<"$tl" || tl='[]'
           by=$(jq -r '[.[] | select(.event=="removed_from_merge_queue")] | last | .actor.login // ""' <<<"$tl")
           if [ -n "$by" ] && [ "$by" != "github-merge-queue[bot]" ]; then
             echo "removed by $by (manual dequeue); not a kick-out"; exit 0
@@ -87,7 +95,7 @@ jobs:
           [ "$n" -gt 0 ] || n=1
           removed_at=$(jq -r '[.[] | select(.event=="removed_from_merge_queue")] | last | .created_at // ""' <<<"$tl")
           added=$(jq -r --arg r "${removed_at:-9999}" '[.[] | select(.event=="added_to_merge_queue" and .created_at <= $r)] | last | .created_at // ""' <<<"$tl")
-          if [ -n "$added" ]; then t=$(date -u -d "$added" +%s); else t=$(( $(date -u +%s) - 21600 )); fi
+          t=$(date -u -d "$added" +%s 2>/dev/null) && [ -n "$added" ] || t=$(( $(date -u +%s) - 21600 ))
           since=$(date -u -d "@$((t - 120))" +%Y-%m-%dT%H:%M:%SZ)
 
           # Everything from here to the label is best-effort detail: a failed lookup must never
