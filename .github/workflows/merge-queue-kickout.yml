@@ -60,7 +60,7 @@ jobs:
             has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length")
             [ "$has_label" -gt 0 ] || { echo "not flagged; nothing to do"; exit 0; }
             last=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
-              | jq -r --arg m "$MARK" '[.[] | select(.body | startswith($m))] | last | .body // ""')
+              | jq -r --arg m "$MARK" '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last | .body // ""')
             kicked_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$last" | head -1)
             n=$(sed -n 's/.* n=\([0-9]*\).*/\1/p' <<<"$last" | head -1)
             api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true
@@ -90,21 +90,31 @@ jobs:
           if [ -n "$added" ]; then t=$(date -u -d "$added" +%s); else t=$(( $(date -u +%s) - 21600 )); fi
           since=$(date -u -d "@$((t - 120))" +%Y-%m-%dT%H:%M:%SZ)
 
+          # Everything from here to the label is best-effort detail: a failed lookup must never
+          # stop the label and comment, which are the point of this workflow.
+          lookup_failed=0
           runs=$(api --paginate "repos/$REPO/actions/runs?event=merge_group&created=>=$since&per_page=100" \
-            | jq -s --arg p "gh-readonly-queue/$BASE/pr-$PR-" '[.[].workflow_runs[] | select(.head_branch | startswith($p))]')
+            | jq -s --arg p "gh-readonly-queue/$BASE/pr-$PR-" '[.[].workflow_runs[] | select(.head_branch | startswith($p))]') \
+            || { runs='[]'; lookup_failed=1; }
           failed=""
           for id in $(jq -r '.[].id' <<<"$runs"); do
-            failed+=$(api "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" --jq \
+            if out=$(api "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" --jq \
               '.jobs[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="startup_failure")
-               | "- [`\(.name)`](\(.html_url)) \(.conclusion)" + ([.steps[]? | select(.conclusion=="failure") | .name] | if length>0 then ": " + join(", ") else "" end)')$'\n'
+               | "- [`\(.name)`](\(.html_url)) \(.conclusion)" + ([.steps[]? | select(.conclusion=="failure") | .name] | if length>0 then ": " + join(", ") else "" end)'); then
+              failed+="$out"$'\n'
+            else lookup_failed=1; fi
           done
           for sha in $(jq -r '[.[].head_sha] | unique | .[]' <<<"$runs"); do
-            failed+=$(api "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq \
+            if out=$(api "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq \
               '.check_runs[] | select(.app.slug!="github-actions" and (.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="action_required"))
-               | "- `\(.name)` (\(.app.slug)) \(.conclusion)"')$'\n'
+               | "- `\(.name)` (\(.app.slug)) \(.conclusion)"'); then
+              failed+="$out"$'\n'
+            else lookup_failed=1; fi
           done
           failed=$(grep -v '^$' <<<"$failed" || true)
-          if [ -z "$failed" ]; then
+          if [ -z "$failed" ] && [ "$lookup_failed" = 1 ]; then
+            failed="- Could not read the queue's CI runs (GitHub API error); check the Actions tab."
+          elif [ -z "$failed" ]; then
             if [ "$(jq length <<<"$runs")" = 0 ]; then
               failed="- No merge_group CI run started for this entry: a conflict with the base branch, a dropped merge_group event, or the queue's check timeout."
             else
@@ -117,11 +127,13 @@ jobs:
 
           api "repos/$REPO/labels" -f name="$LABEL" -f color=d93f0b \
             -f description="Removed from the merge queue without merging; fix or requeue" >/dev/null 2>&1 || true
-          api "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" >/dev/null
+          api "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" >/dev/null \
+            || echo "::warning::could not add the $LABEL label; posting the comment anyway"
           body="$MARK sha=$head_sha n=$n -->
           ### Kicked out of the merge queue
           @$AUTHOR the merge queue removed this PR without merging it.$repeat $reason_line
 
           ${failed}
+
           Re-running a failed job does **not** put the PR back in the queue. Fix the failure and re-add it, or re-add it as is if this was a flake. The \`$LABEL\` label comes off when it is re-added."
           api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
