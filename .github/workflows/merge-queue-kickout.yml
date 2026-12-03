@@ -80,10 +80,16 @@ jobs:
             prev=$(jq -c 'if length >= 2 and .[-2].event == "removed_from_merge_queue" then .[-2] else {} end' <<<"$q" 2>/dev/null) || prev='{}'
             prev_by=$(jq -r '.by // ""' <<<"$prev"); prev_at=$(jq -r '.at // ""' <<<"$prev")
             if [ "$prev_by" = "github-merge-queue[bot]" ] && [ -n "$prev_at" ]; then
+              # The dequeued run posts the comment, then adds the label: wait for both, so the
+              # DELETE below cannot run before the label lands and leave it stale.
               found=""
               for _ in $(seq 1 12); do
                 m=$(marker) || m='{}'
-                if [ "$(jq -r --arg t "$prev_at" '(.created_at // "") >= $t' <<<"$m" 2>/dev/null)" = "true" ]; then found=1; break; fi
+                if [ "$(jq -r --arg t "$prev_at" '(.created_at // "") >= $t' <<<"$m" 2>/dev/null)" = "true" ]; then
+                  found=1
+                  has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
+                  if [ "$has_label" -gt 0 ]; then break; fi
+                fi
                 sleep 15
               done
               [ -n "$found" ] || { echo "the last kick-out has no comment yet; leaving the label to the scheduled scan"; exit 0; }
@@ -186,8 +192,8 @@ jobs:
           ${failed}
 
           Re-running a failed job does **not** put the PR back in the queue. Fix the failure and re-add it, or re-add it as is if this was a flake. The \`$LABEL\` label comes off when it is re-added."
-          # Comment before label: the enqueued run takes the label as the sign that this
-          # marker comment (with the kicked sha) is already there.
+          # Comment before label: the enqueued run waits for this marker comment (with the
+          # kicked sha) and then for the label, and only then removes the label.
           api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null \
             || echo "::warning::could not post the kick-out comment; adding the label anyway"
           api "repos/$REPO/labels" -f name="$LABEL" -f color=d93f0b \
