@@ -1,0 +1,252 @@
+# Canonical source: Vycari/vycari plugins/vycari-ops/references/workflows/merge-queue-kickout.yml
+# Copy this file unchanged into each repo's .github/workflows/. Change it here first.
+#
+# Flags a pull request the merge queue removed without merging, so nobody requeues it
+# without noticing it was kicked out.
+#
+# - dequeued: if the queue (not a person) removed the PR and it did not merge, add the
+#   `queue:kicked` label and comment with the merge_group jobs that failed. Re-running a
+#   failed merge_group job does not put the PR back in the queue; the comment says so.
+# - enqueued: if the PR carries `queue:kicked`, remove the label. If its head is the same
+#   commit that was kicked out, comment that it was requeued without changes and mention
+#   the author, so a repeat kick-out is visible before it costs another CI run.
+#
+# Uses only the preinstalled gh and jq with GITHUB_TOKEN; no third-party actions.
+name: merge-queue-kickout
+
+on:
+  pull_request:
+    types: [dequeued, enqueued]
+
+permissions: {}
+
+# One group per PR *and action*: GitHub keeps one pending run per group and a newer pending run
+# replaces it, so a shared group would let a quick second kick-out cancel a pending requeue run.
+concurrency:
+  group: merge-queue-kickout-${{ github.event.pull_request.number }}-${{ github.event.action }}
+  cancel-in-progress: false
+
+jobs:
+  flag:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE: ${{ github.event.pull_request.base.ref }}
+      AUTHOR: ${{ github.event.pull_request.user.login }}
+      ACTION: ${{ github.event.action }}
+      REASON: ${{ github.event.reason }}
+      LABEL: queue:kicked
+      MARK: "<!-- merge-queue-kickout"
+    steps:
+      - name: Flag a kick-out or a blind requeue
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() { gh api "$@"; }
+          timeline() { api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" | jq -s 'add'; }
+          # The head at the time of the event, not now: a fix pushed right after a kick-out must
+          # not be recorded as the kicked commit.
+          head_sha="$EVENT_HEAD_SHA"
+
+          if [ "$ACTION" = "enqueued" ]; then
+            # The dequeued run for the previous kick-out may still be working (it sleeps 20s);
+            # give it time to post its label and comment before reading them.
+            sleep 45
+            # If the queue has already evicted this enqueue, the PR is out again: the dequeued run
+            # for that eviction reports it, so leave the label alone. The timeline is
+            # chronological; read after the sleep so this enqueue's own event is in it.
+            q=$( { timeline || echo '[]'; } | jq -c '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue") | {event, by: (.actor.login // ""), at: (.created_at // "")}]' 2>/dev/null) || q='[]'
+            if [ "$(jq -r 'last.event // ""' <<<"$q")" = "removed_from_merge_queue" ]; then
+              echo "out of the queue again; the dequeued run reports it"; exit 0
+            fi
+            # The newest kick-out marker comment (posted by this workflow, before its label).
+            marker() {
+              api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+                | jq -c --arg m "$MARK sha=" '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last // {}'
+            }
+            # If the queue itself removed the PR just before this enqueue, wait for that kick-out's
+            # own marker comment (created at or after the removal), not just any label: a label
+            # left from an older kick-out says nothing about whether this one has been reported.
+            prev=$(jq -c 'if length >= 2 and .[-2].event == "removed_from_merge_queue" then .[-2] else {} end' <<<"$q" 2>/dev/null) || prev='{}'
+            prev_by=$(jq -r '.by // ""' <<<"$prev"); prev_at=$(jq -r '.at // ""' <<<"$prev")
+            if [ "$prev_by" = "github-merge-queue[bot]" ] && [ -n "$prev_at" ]; then
+              # The dequeued run posts the comment, then adds the label: wait for both, so the
+              # DELETE below cannot run before the label lands and leave it stale.
+              # The dequeued run adds the label right after the comment, or skips it when the PR is
+              # already back in the queue, so one more poll after the comment is enough.
+              found=""; m='{}'
+              for _ in $(seq 1 12); do
+                # Keep the last marker found: a failed request on a later poll must not erase it.
+                cur=$(marker) || cur='{}'
+                if [ "$(jq -r --arg t "$prev_at" '(.created_at // "") >= $t' <<<"$cur" 2>/dev/null)" = "true" ]; then
+                  m="$cur"
+                  [ -n "$found" ] && break
+                  found=1
+                  has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
+                  if [ "$has_label" -gt 0 ]; then break; fi
+                fi
+                sleep 15
+              done
+              if [ -z "$found" ]; then
+                # No kick-out comment after ~4 minutes (it failed to post, or that run is stuck).
+                # The PR is back in the queue, so the label is wrong now; the dequeued run checks
+                # the timeline before adding it, so a late run will not put it back.
+                last_q=$( { timeline || echo '[]'; } | jq -r '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue")] | last.event // ""' 2>/dev/null) || last_q=""
+                if [ "$last_q" = "removed_from_merge_queue" ]; then
+                  echo "out of the queue again; the dequeued run reports it"; exit 0
+                fi
+                echo "the last kick-out has no comment; removing the label without a requeue warning"
+                api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true
+                exit 0
+              fi
+            else
+              has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length") || has_label=0
+              [ "$has_label" -gt 0 ] || { echo "not flagged; nothing to do"; exit 0; }
+              m=$(marker) || m='{}'
+            fi
+            # The wait above can be minutes: if the queue evicted this enqueue meanwhile, the label
+            # may now be that new kick-out's, so leave it for its dequeued run.
+            last_q=$( { timeline || echo '[]'; } | jq -r '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue")] | last.event // ""' 2>/dev/null) || last_q=""
+            if [ "$last_q" = "removed_from_merge_queue" ]; then
+              echo "out of the queue again; the dequeued run reports it"; exit 0
+            fi
+            last=$(jq -r '.body // ""' <<<"$m" 2>/dev/null) || last=""
+            kicked_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$last" | head -1)
+            n=$(sed -n 's/.* n=\([0-9]*\).*/\1/p' <<<"$last" | head -1)
+            api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true
+            # Two enqueue runs can both reach here for one requeue (a kick-out and requeue during the
+            # first run's sleep): warn once per kick-out.
+            warned=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+              | jq --arg m "$MARK requeue sha=$head_sha n=${n:-1} " '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | length') || warned=0
+            # The PR is in the queue now, so its current head is the commit queued last. A run for an
+            # older enqueue (a fix pushed and requeued during its sleep) must not compare its own stale
+            # head: only warn when the current head is both this event's head and the kicked commit.
+            now_sha=$(api "repos/$REPO/pulls/$PR" --jq '.head.sha // empty' 2>/dev/null) || now_sha=""
+            if [ -n "$kicked_sha" ] && [ "$kicked_sha" = "$head_sha" ] && [ "$now_sha" = "$head_sha" ] && [ "${warned:-0}" -eq 0 ]; then
+              body="$MARK requeue sha=$head_sha n=${n:-1} -->
+          @$AUTHOR this PR was put back in the merge queue **with no new commits** since it was kicked out (kick-out #${n:-1}, see the comment above). If that was a flake, nothing to do. If it was a real failure, it will fail again."
+              api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
+            fi
+            exit 0
+          fi
+
+          # dequeued: the removal that triggered this run is at or before the run's creation time (set
+          # when the event fired, even if the job waited for a runner); fall back to now. Then give a
+          # merge a moment to land, and ignore merges and closes.
+          started=$(api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq '.created_at // empty' 2>/dev/null) || started=""
+          [ -n "$started" ] || started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          sleep 20
+          # A failed lookup here must not stop the label and comment: on error, assume an open PR
+          # and an empty timeline, which reads as a kick-out with no detail.
+          pr=$(api "repos/$REPO/pulls/$PR") || pr='{}'
+          if [ "$(jq -r '.merged // false' <<<"$pr")" = "true" ] || [ "$(jq -r '.state // "open"' <<<"$pr")" != "open" ]; then
+            echo "merged or closed; not a kick-out"; exit 0
+          fi
+          tl=$(timeline) || tl='[]'
+          jq -e 'type == "array"' >/dev/null 2>&1 <<<"$tl" || tl='[]'
+          # The removal that triggered this run: the last one at or before the run was created, not the
+          # last one now, since a requeue and another removal can land before the job reads the timeline.
+          trig=$(jq -c --arg s "$started" '[.[] | select(.event=="removed_from_merge_queue")] as $r
+            | ([$r[] | select((.created_at // "") <= $s)] | last) // ($r | last) // {}' <<<"$tl" 2>/dev/null) || trig='{}'
+          by=$(jq -r '.actor.login // ""' <<<"$trig")
+          if [ -n "$by" ] && [ "$by" != "github-merge-queue[bot]" ]; then
+            echo "removed by $by (manual dequeue); not a kick-out"; exit 0
+          fi
+          removed_at=$(jq -r '.created_at // ""' <<<"$trig")
+          n=$(jq --arg r "${removed_at:-9999}" '[.[] | select(.event=="removed_from_merge_queue" and .actor.login=="github-merge-queue[bot]" and .created_at <= $r)] | length' <<<"$tl")
+          [ "$n" -gt 0 ] || n=1
+          added=$(jq -r --arg r "${removed_at:-9999}" '[.[] | select(.event=="added_to_merge_queue" and .created_at <= $r)] | last | .created_at // ""' <<<"$tl")
+          t=$(date -u -d "$added" +%s 2>/dev/null) && [ -n "$added" ] || t=$(( $(date -u +%s) - 21600 ))
+          # From the last enqueue on (both times are GitHub's): a run from an earlier queue entry, such as
+          # the failure a requeued fix replaced, must not be reported for this one.
+          since=$(date -u -d "@$((t - 5))" +%Y-%m-%dT%H:%M:%SZ)
+
+          # Everything from here to the label is best-effort detail: a failed lookup must never
+          # stop the label and comment, which are the point of this workflow.
+          lookup_failed=0
+          runs=$(api --paginate "repos/$REPO/actions/runs?event=merge_group&created=>=$since&per_page=100" \
+            | jq -s --arg p "gh-readonly-queue/$BASE/pr-$PR-" '[.[].workflow_runs[] | select(.head_branch | startswith($p))]') \
+            || { runs='[]'; lookup_failed=1; }
+          # Only the latest queue attempt: the window can also catch an earlier attempt's runs, and
+          # its failures would send the author to an old cause. Each attempt is one queue commit.
+          # Runs of a re-add made after the removal (during the sleep) are not this attempt.
+          runs=$(jq --arg r "${removed_at:-9999}" 'map(select(.created_at <= $r)) | (max_by(.created_at) // {}).head_sha as $s | map(select(.head_sha == $s))' <<<"$runs" 2>/dev/null) || runs='[]'
+          failed=""
+          cancelled=""
+          for id in $(jq -r '.[].id' <<<"$runs"); do
+            # Every page: a big matrix or several attempts can put a failed job past the first 100.
+            if jobs=$(api --paginate "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" | jq -s '{jobs: map(.jobs[]?)}'); then
+              line='"- [`\(.name)`](\(.html_url)) \(.conclusion)" + ([.steps[]? | select(.conclusion=="failure") | .name] | if length>0 then ": " + join(", ") else "" end)'
+              failed+=$(jq -r ".jobs[] | select(.conclusion==\"failure\" or .conclusion==\"timed_out\" or .conclusion==\"startup_failure\") | $line" <<<"$jobs" || true)$'\n'
+              # A cancelled job evicts the entry too; report it only when nothing failed, since
+              # GitHub may cancel the rest of a run once one job has failed.
+              cancelled+=$(jq -r ".jobs[] | select(.conclusion==\"cancelled\") | $line" <<<"$jobs" || true)$'\n'
+            else lookup_failed=1; fi
+          done
+          for sha in $(jq -r '[.[].head_sha] | unique | .[]' <<<"$runs"); do
+            if out=$(api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq \
+              '.check_runs[] | select(.app.slug!="github-actions" and (.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="action_required"))
+               | "- `\(.name)` (\(.app.slug)) \(.conclusion)"'); then
+              failed+="$out"$'\n'
+            else lookup_failed=1; fi
+          done
+          failed=$(grep -v '^$' <<<"$failed" || true)
+          cancelled=$(grep -v '^$' <<<"$cancelled" || true)
+          if [ -z "$failed" ] && [ -n "$cancelled" ]; then
+            failed="- No job failed, but these were cancelled (a cancelled check also evicts the entry):"$'\n'"$cancelled"
+          elif [ -z "$failed" ] && [ "$lookup_failed" = 1 ]; then
+            failed="- Could not read the queue's CI runs (GitHub API error); check the Actions tab."
+          elif [ -z "$failed" ]; then
+            if [ "$(jq length <<<"$runs")" = 0 ]; then
+              failed="- No merge_group CI run started for this entry: a conflict with the base branch, a dropped merge_group event, or the queue's check timeout."
+            else
+              failed="- No failed job found yet: a conflict with the base branch or an entry ahead of it, or a check still finishing."
+            fi
+          fi
+          [ -n "$REASON" ] && reason_line="GitHub's reason: \`$REASON\`." || reason_line=""
+          repeat=""
+          [ "$n" -gt 1 ] && repeat=" This is kick-out **#$n** for this PR."
+          # A blind requeue kicked out again inside the enqueued run's wait gets no warning from that
+          # run (it sees this removal and leaves it to this one), so say it here, unless it already did.
+          blind=""
+          prev_m=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+            | jq -c --arg m "$MARK sha=" '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last // {}') || prev_m='{}'
+          prev_body=$(jq -r '.body // ""' <<<"$prev_m" 2>/dev/null) || prev_body=""
+          prev_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$prev_body" | head -1)
+          prev_n=$(sed -n 's/.* n=\([0-9]*\).*/\1/p' <<<"$prev_body" | head -1)
+          if [ -n "$prev_sha" ] && [ "$prev_sha" = "$head_sha" ] && [ -n "$prev_n" ] && [ "$prev_n" -lt "$n" ]; then
+            pw=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+              | jq --arg m "$MARK requeue sha=$head_sha n=$prev_n " '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | length') || pw=1
+            [ "${pw:-1}" -eq 0 ] && blind=$'\n\n'"It was put back in the queue **with no new commits** since kick-out #$prev_n, so this may be the same failure again."
+          fi
+
+          body="$MARK sha=$head_sha n=$n -->
+          ### Kicked out of the merge queue
+          @$AUTHOR the merge queue removed this PR without merging it.$repeat $reason_line$blind
+
+          ${failed}
+
+          Re-running a failed job does **not** put the PR back in the queue. Fix the failure and re-add it, or re-add it as is if this was a flake. The \`$LABEL\` label comes off when it is re-added."
+          # Comment before label: the enqueued run waits for this marker comment (with the
+          # kicked sha) and then for the label, and only then removes the label.
+          api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null \
+            || echo "::warning::could not post the kick-out comment; adding the label anyway"
+          # If the PR is already back in the queue, its enqueued run owns the label: adding it now
+          # could leave it on a queued or merged PR.
+          last_q=$( { timeline || echo '[]'; } | jq -r '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue")] | last.event // ""' 2>/dev/null) || last_q=""
+          if [ "$last_q" = "added_to_merge_queue" ]; then
+            echo "already back in the merge queue; not adding the label"; exit 0
+          fi
+          api "repos/$REPO/labels" -f name="$LABEL" -f color=d93f0b \
+            -f description="Removed from the merge queue without merging; fix or requeue" >/dev/null 2>&1 || true
+          api "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" >/dev/null
