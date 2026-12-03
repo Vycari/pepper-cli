@@ -80,6 +80,12 @@ jobs:
               sleep 15
             done
             [ "$has_label" -gt 0 ] || { echo "not flagged; nothing to do"; exit 0; }
+            # The wait above can be minutes: if the queue evicted this enqueue meanwhile, the label
+            # may now be that new kick-out's, so leave it for its dequeued run.
+            last_q=$( { timeline || echo '[]'; } | jq -r '[.[]? | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue")] | last.event // ""' 2>/dev/null) || last_q=""
+            if [ "$last_q" = "removed_from_merge_queue" ]; then
+              echo "out of the queue again; the dequeued run reports it"; exit 0
+            fi
             last=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
               | jq -r --arg m "$MARK" '[.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last | .body // ""')
             kicked_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$last" | head -1)
