@@ -226,6 +226,7 @@ def test_a_trace_thought_opening_with_only_marks_keeps_its_bullet(monkeypatch) -
 
     buf = io.StringIO()
     monkeypatch.setattr(render, "_stderr", render._make_console(file=buf))
-    render.render_thought_delta("**", first=True)
+    render.render_thought_delta("*", first=True)
+    render.render_thought_delta("*", first=False)
     render.render_thought_delta("Checking**", first=False)
     assert buf.getvalue() == "· Checking"

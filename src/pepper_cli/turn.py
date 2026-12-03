@@ -62,8 +62,9 @@ def tool_result_status(payload: dict[str, Any]) -> str:
 
 
 #: The Markdown marks a thought carries (``**Title**``, ``__x__``, backticked ids), dropped
-#: before a thought reaches the terminal, which would otherwise show them raw.
-_THOUGHT_MARKS = re.compile(r"\*\*|__|`")
+#: before a thought reaches the terminal, which would otherwise show them raw. Every
+#: asterisk goes, since the trace prints fragment by fragment and one can split a pair.
+_THOUGHT_MARKS = re.compile(r"\*+|__|`")
 
 
 def plain_thought(text: str) -> str:
