@@ -4025,15 +4025,15 @@ class _TurnStatus(turns.TurnSink):
         self.thought = text if first else self.thought + text
         if title:
             self._show(f"{title}…")
-        elif not self._phrases and self.thought.strip():
-            self._show(_tail(turns.plain_thought(self.thought)))
+        elif not self._phrases and (plain := turns.plain_thought(self.thought)).strip():
+            self._show(_tail(plain))
 
     def thought_block(self, text: str, *, streamed: str, title: str | None = None) -> None:
         self.thought = ""
         if title:
             self._show(f"{title}…")
-        elif text.strip():
-            self._show(_tail(turns.plain_thought(text)))
+        elif (plain := turns.plain_thought(text)).strip():
+            self._show(_tail(plain))
 
     def retry(self, *, streamed: str) -> None:
         self.thought = ""

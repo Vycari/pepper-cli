@@ -800,3 +800,13 @@ def test_a_thoughts_title_is_the_status_line_and_raw_markdown_never_is() -> None
     # An older server sends no title; the tail still drops the marks.
     sink.thought_block("**Old server**\n\nLooking at `read_group`", streamed="x")
     assert lines[-1] == "Old server Looking at read_group"
+
+
+def test_a_thought_of_only_marks_leaves_the_status_line_alone() -> None:
+    """A token-sized first fragment of ``**`` has no words to show, so the line keeps
+    what it had instead of flashing blank."""
+    lines: list[str] = []
+    sink = tui_app._TurnStatus(lines.append, ts.standard_server().client(), None)
+    sink.thought_delta("**", first=True)
+    sink.thought_block("**", streamed="**")
+    assert lines == []

@@ -217,3 +217,15 @@ def test_plain_thought_drops_markdown_marks() -> None:
     assert turn.plain_thought(text) == (
         "Pinpointing the Venue\n\nPassing it to record_email_events."
     )
+
+
+def test_a_trace_thought_opening_with_only_marks_keeps_its_bullet(monkeypatch) -> None:
+    import io
+
+    from pepper_cli import render
+
+    buf = io.StringIO()
+    monkeypatch.setattr(render, "_stderr", render._make_console(file=buf))
+    render.render_thought_delta("**", first=True)
+    render.render_thought_delta("Checking**", first=False)
+    assert buf.getvalue() == "· Checking"

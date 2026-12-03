@@ -4139,8 +4139,8 @@ class _ReplTurnSink(turn.TurnSink):
             render.end_thought(text, streamed=streamed)
         elif title:
             self._status(f"{title}…")
-        elif text.strip():
-            self._status(render.status_tail(render.plain_thought(text)))
+        elif (plain := render.plain_thought(text)).strip():
+            self._status(render.status_tail(plain))
 
     def retry(self, *, streamed: str) -> None:
         # The abandoned attempt's fragments stay on screen; end their line so the retry's
