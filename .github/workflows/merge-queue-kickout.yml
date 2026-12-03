@@ -1,0 +1,124 @@
+# Canonical source: Vycari/vycari plugins/vycari-ops/references/workflows/merge-queue-kickout.yml
+# Copy this file unchanged into each repo's .github/workflows/. Change it here first.
+#
+# Flags a pull request the merge queue removed without merging, so nobody requeues it
+# without noticing it was kicked out.
+#
+# - dequeued: if the queue (not a person) removed the PR and it did not merge, add the
+#   `queue:kicked` label and comment with the merge_group jobs that failed. Re-running a
+#   failed merge_group job does not put the PR back in the queue; the comment says so.
+# - enqueued: if the PR carries `queue:kicked`, remove the label. If its head is the same
+#   commit that was kicked out, comment that it was requeued without changes and mention
+#   the author, so a repeat kick-out is visible before it costs another CI run.
+#
+# Uses only the preinstalled gh and jq with GITHUB_TOKEN; no third-party actions.
+name: merge-queue-kickout
+
+on:
+  pull_request:
+    types: [dequeued, enqueued]
+
+permissions: {}
+
+concurrency:
+  group: merge-queue-kickout-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  flag:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      BASE: ${{ github.event.pull_request.base.ref }}
+      AUTHOR: ${{ github.event.pull_request.user.login }}
+      ACTION: ${{ github.event.action }}
+      REASON: ${{ github.event.reason }}
+      LABEL: queue:kicked
+      MARK: "<!-- merge-queue-kickout"
+    steps:
+      - name: Flag a kick-out or a blind requeue
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() { gh api "$@"; }
+          timeline() { api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" | jq -s 'add'; }
+          head_sha=$(api "repos/$REPO/pulls/$PR" --jq .head.sha)
+
+          if [ "$ACTION" = "enqueued" ]; then
+            has_label=$(api "repos/$REPO/issues/$PR/labels" --jq "map(select(.name==\"$LABEL\")) | length")
+            [ "$has_label" -gt 0 ] || { echo "not flagged; nothing to do"; exit 0; }
+            last=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+              | jq -r --arg m "$MARK" '[.[] | select(.body | startswith($m))] | last | .body // ""')
+            kicked_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$last" | head -1)
+            n=$(sed -n 's/.* n=\([0-9]*\).*/\1/p' <<<"$last" | head -1)
+            api -X DELETE "repos/$REPO/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true
+            if [ -n "$kicked_sha" ] && [ "$kicked_sha" = "$head_sha" ]; then
+              body="$MARK requeue sha=$head_sha n=${n:-1} -->
+          @$AUTHOR this PR was put back in the merge queue **with no new commits** since it was kicked out (kick-out #${n:-1}, see the comment above). If that was a flake, nothing to do. If it was a real failure, it will fail again."
+              api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
+            fi
+            exit 0
+          fi
+
+          # dequeued: give a merge a moment to land, then ignore merges and closes.
+          sleep 20
+          pr=$(api "repos/$REPO/pulls/$PR")
+          if [ "$(jq -r .merged <<<"$pr")" = "true" ] || [ "$(jq -r .state <<<"$pr")" != "open" ]; then
+            echo "merged or closed; not a kick-out"; exit 0
+          fi
+          tl=$(timeline)
+          by=$(jq -r '[.[] | select(.event=="removed_from_merge_queue")] | last | .actor.login // ""' <<<"$tl")
+          if [ -n "$by" ] && [ "$by" != "github-merge-queue[bot]" ]; then
+            echo "removed by $by (manual dequeue); not a kick-out"; exit 0
+          fi
+          n=$(jq '[.[] | select(.event=="removed_from_merge_queue" and .actor.login=="github-merge-queue[bot]")] | length' <<<"$tl")
+          [ "$n" -gt 0 ] || n=1
+          removed_at=$(jq -r '[.[] | select(.event=="removed_from_merge_queue")] | last | .created_at // ""' <<<"$tl")
+          added=$(jq -r --arg r "${removed_at:-9999}" '[.[] | select(.event=="added_to_merge_queue" and .created_at <= $r)] | last | .created_at // ""' <<<"$tl")
+          if [ -n "$added" ]; then t=$(date -u -d "$added" +%s); else t=$(( $(date -u +%s) - 21600 )); fi
+          since=$(date -u -d "@$((t - 120))" +%Y-%m-%dT%H:%M:%SZ)
+
+          runs=$(api --paginate "repos/$REPO/actions/runs?event=merge_group&created=>=$since&per_page=100" \
+            | jq -s --arg p "gh-readonly-queue/$BASE/pr-$PR-" '[.[].workflow_runs[] | select(.head_branch | startswith($p))]')
+          failed=""
+          for id in $(jq -r '.[].id' <<<"$runs"); do
+            failed+=$(api "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" --jq \
+              '.jobs[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="startup_failure")
+               | "- [`\(.name)`](\(.html_url)) \(.conclusion)" + ([.steps[]? | select(.conclusion=="failure") | .name] | if length>0 then ": " + join(", ") else "" end)')$'\n'
+          done
+          for sha in $(jq -r '[.[].head_sha] | unique | .[]' <<<"$runs"); do
+            failed+=$(api "repos/$REPO/commits/$sha/check-runs?per_page=100" --jq \
+              '.check_runs[] | select(.app.slug!="github-actions" and (.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="action_required"))
+               | "- `\(.name)` (\(.app.slug)) \(.conclusion)"')$'\n'
+          done
+          failed=$(grep -v '^$' <<<"$failed" || true)
+          if [ -z "$failed" ]; then
+            if [ "$(jq length <<<"$runs")" = 0 ]; then
+              failed="- No merge_group CI run started for this entry: a conflict with the base branch, a dropped merge_group event, or the queue's check timeout."
+            else
+              failed="- No failed job found yet: a conflict with the base branch or an entry ahead of it, or a check still finishing."
+            fi
+          fi
+          [ -n "$REASON" ] && reason_line="GitHub's reason: \`$REASON\`." || reason_line=""
+          repeat=""
+          [ "$n" -gt 1 ] && repeat=" This is kick-out **#$n** for this PR."
+
+          api "repos/$REPO/labels" -f name="$LABEL" -f color=d93f0b \
+            -f description="Removed from the merge queue without merging; fix or requeue" >/dev/null 2>&1 || true
+          api "repos/$REPO/issues/$PR/labels" -f "labels[]=$LABEL" >/dev/null
+          body="$MARK sha=$head_sha n=$n -->
+          ### Kicked out of the merge queue
+          @$AUTHOR the merge queue removed this PR without merging it.$repeat $reason_line
+
+          ${failed}
+          Re-running a failed job does **not** put the PR back in the queue. Fix the failure and re-add it, or re-add it as is if this was a flake. The \`$LABEL\` label comes off when it is re-added."
+          api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
