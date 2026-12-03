@@ -115,7 +115,8 @@ jobs:
             || { runs='[]'; lookup_failed=1; }
           # Only the latest queue attempt: the window can also catch an earlier attempt's runs, and
           # its failures would send the author to an old cause. Each attempt is one queue commit.
-          runs=$(jq '(max_by(.created_at) // {}).head_sha as $s | map(select(.head_sha == $s))' <<<"$runs" 2>/dev/null) || runs='[]'
+          # Runs of a re-add made after the removal (during the sleep) are not this attempt.
+          runs=$(jq --arg r "${removed_at:-9999}" 'map(select(.created_at <= $r)) | (max_by(.created_at) // {}).head_sha as $s | map(select(.head_sha == $s))' <<<"$runs" 2>/dev/null) || runs='[]'
           failed=""
           cancelled=""
           for id in $(jq -r '.[].id' <<<"$runs"); do
