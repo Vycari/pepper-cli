@@ -216,10 +216,23 @@ jobs:
           [ -n "$REASON" ] && reason_line="GitHub's reason: \`$REASON\`." || reason_line=""
           repeat=""
           [ "$n" -gt 1 ] && repeat=" This is kick-out **#$n** for this PR."
+          # A blind requeue kicked out again inside the enqueued run's wait gets no warning from that
+          # run (it sees this removal and leaves it to this one), so say it here, unless it already did.
+          blind=""
+          prev_m=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+            | jq -c --arg m "$MARK sha=" '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | last // {}') || prev_m='{}'
+          prev_body=$(jq -r '.body // ""' <<<"$prev_m" 2>/dev/null) || prev_body=""
+          prev_sha=$(sed -n 's/.*sha=\([0-9a-f]*\).*/\1/p' <<<"$prev_body" | head -1)
+          prev_n=$(sed -n 's/.* n=\([0-9]*\).*/\1/p' <<<"$prev_body" | head -1)
+          if [ -n "$prev_sha" ] && [ "$prev_sha" = "$head_sha" ] && [ -n "$prev_n" ] && [ "$prev_n" -lt "$n" ]; then
+            pw=$(api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" | jq -s 'add' \
+              | jq --arg m "$MARK requeue sha=$head_sha n=$prev_n " '[.[]? | select(.user.login == "github-actions[bot]" and (.body | startswith($m)))] | length') || pw=1
+            [ "${pw:-1}" -eq 0 ] && blind=$'\n\n'"It was put back in the queue **with no new commits** since kick-out #$prev_n, so this may be the same failure again."
+          fi
 
           body="$MARK sha=$head_sha n=$n -->
           ### Kicked out of the merge queue
-          @$AUTHOR the merge queue removed this PR without merging it.$repeat $reason_line
+          @$AUTHOR the merge queue removed this PR without merging it.$repeat $reason_line$blind
 
           ${failed}
 
