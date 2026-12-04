@@ -353,7 +353,14 @@ def test_a_redirect_with_an_empty_location_header_is_an_error(
 @pytest.mark.parametrize("status", [301, 302, 307])
 @pytest.mark.parametrize(
     "location",
-    ["http://", "file:///etc/passwd", "mailto:someone@example.com", "https://a:b/x"],
+    [
+        "http://",
+        "https:///other",
+        "https://",
+        "file:///etc/passwd",
+        "mailto:someone@example.com",
+        "https://a:b/x",
+    ],
 )
 def test_a_redirect_to_an_invalid_target_is_an_error(web, status: int, location: str) -> None:
     web.state["handler"] = lambda req: httpx.Response(
