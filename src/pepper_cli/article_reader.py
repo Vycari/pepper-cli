@@ -92,11 +92,23 @@ def _refuse_non_public(request: httpx.Request) -> None:
 def _redirect_target(base: httpx.URL, location: str) -> str | None:
     """The absolute http(s) address ``location`` names from ``base``, or ``None``.
 
-    A relative reference is legal and resolves against the redirecting page. A target
-    that is not http or https, or has no host, cannot be fetched.
+    A relative reference is legal and resolves against the redirecting page. An explicit
+    http(s) target without a host is refused before joining, because joining would give
+    it the redirecting page's host and fetch a different page than the header names. A
+    target that is not http or https, or still has no host, cannot be fetched.
     """
+    # Reject explicit http(s) URLs with no host (e.g., "https://", "https:///other")
+    # before joining, as joining would inherit the base host on some platforms.
+    if re.match(r"^https?://(?:/|$)", location):
+        return None
     try:
-        target = base.join(location)
+        reference = httpx.URL(location)
+    except (httpx.InvalidURL, ValueError):
+        return None
+    if reference.scheme in {"http", "https"} and not reference.host:
+        return None
+    try:
+        target = base.join(reference)
     except (httpx.InvalidURL, ValueError):
         return None
     if target.scheme not in {"http", "https"} or not target.host:
