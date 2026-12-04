@@ -27,6 +27,10 @@ import httpx
 MAX_BYTES = 2_000_000
 MAX_REDIRECTS = 5
 TIMEOUT_SECONDS = 15.0
+#: Statuses followed by hand. ``httpx.Response.is_redirect`` is not used because it also
+#: requires a ``Location`` header: a redirect without one must become an article error,
+#: not fall through and have its body parsed as the page.
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 #: The whole fetch, body included: the per-read timeout alone lets a page that sends a byte
 #: every few seconds run on indefinitely.
 DEADLINE_SECONDS = 45.0
@@ -83,6 +87,37 @@ def _refuse_non_public(request: httpx.Request) -> None:
         raise httpx.ConnectError(f"could not resolve {host}", request=request) from exc
     if not addresses or not all(_is_public(a) for a in addresses):
         raise _NotPublic(host)
+
+
+def _redirect_target(base: httpx.URL, location: str) -> str | None:
+    """The absolute http(s) address ``location`` names from ``base``, or ``None``.
+
+    A relative reference is legal and resolves against the redirecting page. A target
+    that is not http or https, or has no host, cannot be fetched.
+    """
+    try:
+        target = base.join(location)
+    except (httpx.InvalidURL, ValueError):
+        return None
+    if target.scheme not in {"http", "https"} or not target.host:
+        return None
+    return str(target)
+
+
+def _stash_redirect_location(response: httpx.Response) -> None:
+    """Keep ``Location`` for :func:`fetch`, out of httpx's own redirect handling.
+
+    httpx validates and builds a redirect request even with ``follow_redirects=False``,
+    so a malformed target raises a transport error before ``fetch`` can turn it into an
+    article error. Redirects are followed by hand, so hiding the header only stops that
+    unused build; the value stays on the response for the loop.
+    """
+    if response.status_code not in _REDIRECT_STATUSES:
+        return
+    location = response.headers.get("location")
+    if location is not None:
+        response.extensions["pepper_redirect_location"] = location
+        del response.headers["location"]
 
 
 _SKIP = frozenset(
@@ -296,7 +331,10 @@ def fetch(url: str) -> Article:
             timeout=TIMEOUT_SECONDS,
             headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.5"},
             transport=_transport,
-            event_hooks={"request": [_refuse_non_public]},
+            event_hooks={
+                "request": [_refuse_non_public],
+                "response": [_stash_redirect_location],
+            },
         ) as client:
             current = url
             # Redirects are followed here, not by httpx: httpx reads every redirect response's
@@ -308,11 +346,18 @@ def fetch(url: str) -> Article:
                     raise _TooSlow
                 cut_short = remaining < TIMEOUT_SECONDS
                 with client.stream("GET", current, timeout=min(TIMEOUT_SECONDS, remaining)) as resp:
-                    location = resp.headers.get("location")
-                    if resp.is_redirect and location:
+                    if resp.status_code in _REDIRECT_STATUSES:
+                        location = resp.extensions.get("pepper_redirect_location", "").strip()
+                        target = _redirect_target(resp.url, location) if location else None
+                        if target is None:
+                            art.error = (
+                                "the site redirected without a usable Location header; "
+                                "open the link in a browser"
+                            )
+                            return art
                         if hop == MAX_REDIRECTS:
                             raise httpx.TooManyRedirects("too many redirects", request=resp.request)
-                        current = str(resp.url.join(location))
+                        current = target
                         continue
                     art.final_url = str(resp.url)
                     if resp.status_code >= 400:

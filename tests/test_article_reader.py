@@ -325,6 +325,56 @@ def test_a_redirect_body_is_never_read(web) -> None:
     assert art.error is None and art.final_url == "https://news.example/new"
 
 
+@pytest.mark.parametrize("status", [301, 302, 307])
+def test_a_redirect_without_a_location_header_is_an_error(web, status: int) -> None:
+    web.state["handler"] = lambda req: httpx.Response(status, content=_unread())
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error and "Location header" in art.error
+    assert art.final_url is None
+    assert art.paragraphs == []
+    assert len(web.seen) == 1
+
+
+@pytest.mark.parametrize("status", [301, 302, 307])
+@pytest.mark.parametrize("location", ["", "   "])
+def test_a_redirect_with_an_empty_location_header_is_an_error(
+    web, status: int, location: str
+) -> None:
+    web.state["handler"] = lambda req: httpx.Response(
+        status, headers={"location": location}, content=_unread()
+    )
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error and "Location header" in art.error
+    assert art.final_url is None
+    assert art.paragraphs == []
+    assert len(web.seen) == 1
+
+
+@pytest.mark.parametrize("status", [301, 302, 307])
+@pytest.mark.parametrize(
+    "location",
+    ["http://", "file:///etc/passwd", "mailto:someone@example.com", "https://a:b/x"],
+)
+def test_a_redirect_to_an_invalid_target_is_an_error(web, status: int, location: str) -> None:
+    web.state["handler"] = lambda req: httpx.Response(
+        status, headers={"location": location}, content=_unread()
+    )
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error and "Location header" in art.error
+    assert art.final_url is None
+    assert art.paragraphs == []
+    assert len(web.seen) == 1
+
+
+def test_a_redirect_body_is_not_parsed_as_the_article(web) -> None:
+    web.state["handler"] = lambda req: httpx.Response(302, text=PAGE)
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error and "Location header" in art.error
+    assert art.title is None
+    assert art.paragraphs == []
+    assert art.final_url is None
+
+
 def test_five_hops_are_followed_and_a_sixth_is_refused(web) -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         n = int(req.url.path.strip("/") or 0)
