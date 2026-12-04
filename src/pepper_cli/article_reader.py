@@ -312,6 +312,10 @@ def fetch(url: str) -> Article:
                     if resp.is_redirect and location:
                         if hop == MAX_REDIRECTS:
                             raise httpx.TooManyRedirects("too many redirects", request=resp.request)
+                        redirect_url = httpx.URL(location)
+                        if redirect_url.scheme in ("http", "https") and not redirect_url.host:
+                            msg = f"redirect target has no host: {location}"
+                            raise httpx.InvalidURL(msg)
                         current = str(resp.url.join(location))
                         continue
                     art.final_url = str(resp.url)
