@@ -215,12 +215,7 @@ class _Page(HTMLParser):
         if tag == "p" and not self._skipping():
             self._flush()
             self._para = []
-        elif (
-            tag != "br"
-            and tag not in _SKIP
-            and self._para is not None
-            and not self._skipping()
-        ):
+        elif tag != "br" and tag not in _SKIP and self._para is not None and not self._skipping():
             self._para.append("\x00")
         if tag == "br" and self._para is not None:
             self._para.append(" ")
