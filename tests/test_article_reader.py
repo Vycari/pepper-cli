@@ -82,6 +82,38 @@ def test_reads_title_meta_author_date_and_article_body(web) -> None:
     ]
 
 
+def test_inline_elements_preserve_literal_whitespace_and_punctuation() -> None:
+    art = article_reader.parse(
+        "u",
+        "<article><p>Hello<strong>world</strong> and <a>linked</a>, "
+        "<em>emphasised</em> text.</p>"
+        "<p>Read <strong><em>this</em></strong> carefully: "
+        "<code>value</code>!</p></article>",
+    )
+    assert art.paragraphs == [
+        "Helloworld and linked, emphasised text.",
+        "Read this carefully: value!",
+    ]
+
+
+def test_inline_markup_does_not_split_words_or_add_wbr_whitespace() -> None:
+    art = article_reader.parse(
+        "u",
+        "<article>"
+        "<p><span>T</span>he quick brown fox jumps over the lazy dog.</p>"
+        "<p>un<strong>believable</strong> words remain together here.</p>"
+        "<p>中文<b>字</b>中文中文中文中文中文中文中文中文中文中文中文中文</p>"
+        "<p>foo<wbr>bar is a token that remains joined here.</p>"
+        "</article>",
+    )
+    assert art.paragraphs == [
+        "The quick brown fox jumps over the lazy dog.",
+        "unbelievable words remain together here.",
+        "中文字中文中文中文中文中文中文中文中文中文中文中文中文",
+        "foobar is a token that remains joined here.",
+    ]
+
+
 def test_without_an_article_element_every_paragraph_counts() -> None:
     art = article_reader.parse(
         "u", f"<html><body><nav><p>{LONG}</p></nav><div><p>{LONG}</p><p>{LONG} more</p></div>"
