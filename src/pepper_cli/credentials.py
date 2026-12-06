@@ -1,7 +1,8 @@
 """Read / write the on-disk credentials file.
 
-Stored at ``$XDG_CONFIG_HOME/pepper/credentials.toml`` (defaulting to
-``~/.config/pepper/credentials.toml`` per the XDG Base Directory spec).
+Stored at ``$XDG_CONFIG_HOME/pepper/credentials.toml`` when that variable is a
+non-empty absolute path (defaulting to ``~/.config/pepper/credentials.toml`` per
+the XDG Base Directory spec).
 Single user-scope file holding the server URL and the bearer token from
 ``pepper login``.
 
@@ -201,13 +202,15 @@ def _config_dir() -> Path:
     With a profile selected this is ``<config>/pepper/profiles/<name>``;
     otherwise ``<config>/pepper``, exactly as before profiles existed.
 
-    Honors ``$XDG_CONFIG_HOME`` for users who relocate their config
-    tree (mine, for one); falls back to ``~/.config`` per XDG. Uses
-    ``Path.home()`` rather than ``$HOME`` so a shell-level ``HOME``
-    override (used by tests) is picked up.
+    Honors ``$XDG_CONFIG_HOME`` for users who relocate their config tree, but
+    only when it is a non-empty absolute path as the XDG Base Directory spec
+    requires. A relative or empty value is ignored, so a stray value cannot put
+    the token under the working directory. Falls back to ``~/.config`` per XDG.
+    Uses ``Path.home()`` rather than ``$HOME`` so a shell-level ``HOME`` override
+    (used by tests) is picked up.
     """
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".config"
     root = base / "pepper"
     return root if _profile is None else root / "profiles" / _profile
 

@@ -135,6 +135,43 @@ def test_xdg_config_home_honored(tmp_path, monkeypatch) -> None:
     assert credentials.credentials_path().exists()
 
 
+@pytest.mark.parametrize("value", ["relative/config", "", "   "])
+def test_invalid_xdg_config_home_is_ignored_for_reads_writes_logout_and_profiles(
+    tmp_path, monkeypatch, tmp_home, value: str
+) -> None:
+    """An empty or relative ``$XDG_CONFIG_HOME`` must not move credentials
+    under the working directory for any credentials operation."""
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("XDG_CONFIG_HOME", value)
+    config = tmp_home / ".config" / "pepper"
+    expected = config / "credentials.toml"
+
+    assert credentials.credentials_path() == expected
+    saved = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert saved == expected
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+
+    credentials.set_profile("agent")
+    profile = config / "profiles" / "agent" / "credentials.toml"
+    assert credentials.credentials_path() == profile
+    profile_saved = credentials.save(
+        server_url="https://agent.example", token=SecretStr("pep_agt_abc")
+    )
+    assert profile_saved == profile
+    assert credentials.load().token.get_secret_value() == "pep_agt_abc"
+    assert credentials.delete() is True
+    assert not profile.exists()
+
+    credentials.set_profile(None)
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+    assert credentials.delete() is True
+    assert not expected.exists()
+    assert not (work / "pepper").exists()
+    assert not (work / "relative").exists()
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only perms check")
 def test_save_special_chars_in_token_round_trip(tmp_home: Path) -> None:
     """Backslash and quote escape paths in the hand-written TOML
