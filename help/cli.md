@@ -344,7 +344,12 @@ ever want to look back at a specific conversation in detail.
   picture to the room and points the draft's references to it at the upload,
   whether they're written `![description](chart.svg)` or as an Obsidian embed
   like `![[chart.svg]]` or `![[chart.svg|description]]`. A picture the draft
-  never mentions is added at the end. `notes edit` takes `--image` the same
+  never mentions is added at the end. Two pictures can share a file name when
+  they live in different folders: the path written in the draft picks the right
+  one, so `charts/summary.png` and `exports/summary.png` each get their own
+  upload. If the draft writes only `summary.png` and both were uploaded, the
+  command refuses it and asks for the folder instead of guessing.
+  `notes edit` takes `--image` the same
   way; for a room's note, give it `--room <room>` too. Each run uploads the pictures again, so the older copies stay in the
   room's files until you delete them.
 <!-- rollout: blog -->

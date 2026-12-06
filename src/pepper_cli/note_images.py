@@ -9,6 +9,11 @@ elsewhere refers to the same picture by its file: a markdown image whose target 
 path (``![alt](attachments/chart.svg)``), or an Obsidian embed (``![[chart.svg]]``,
 ``![[chart.svg|alt]]``, ``![[chart.svg|300]]``). :func:`rewrite` replaces every reference
 whose file name matches an uploaded file, and leaves everything else exactly as written.
+
+Two uploads can share a file name (``charts/summary.png`` and ``exports/summary.png``).
+A reference with a directory resolves against the uploads' own paths; a bare name that
+matches more than one upload is ambiguous, so it is left alone and reported in
+:attr:`Rewrite.ambiguous` rather than silently pointed at the wrong picture.
 """
 
 from __future__ import annotations
@@ -46,10 +51,15 @@ _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 @dataclass(frozen=True)
 class Uploaded:
-    """One local picture after upload: its file name and the link that shows it."""
+    """One local picture after upload: its file name and the link that shows it.
+
+    ``path`` is the local file the user named, when the caller knows it. It lets a
+    reference that carries a directory pick between uploads sharing a file name.
+    """
 
     filename: str
     artifact_id: str
+    path: str | None = None
 
     @property
     def link(self) -> str:
@@ -58,33 +68,77 @@ class Uploaded:
 
 @dataclass(frozen=True)
 class Rewrite:
-    """What :func:`rewrite` did: the new body, and the uploads no reference named."""
+    """What :func:`rewrite` did: the new body, the uploads no reference named, and the
+    references left alone because more than one upload could be meant."""
 
     body: str
     replaced: int
     unreferenced: tuple[Uploaded, ...]
+    ambiguous: tuple[str, ...] = ()
 
 
 def _escape_alt(alt: str) -> str:
     return alt.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
 
 
-def _local_name(target: str) -> str | None:
-    """The file name a local image target points at, or ``None`` for a URL or a site path."""
+def _reference_parts(target: str) -> tuple[str, ...] | None:
+    """The path parts a local note reference names, or ``None`` for a URL or a site path.
+
+    This parses a note target, not a file path: a URL query or fragment is dropped and
+    percent escapes are decoded, because that is how a note writes a link. A raw upload
+    path is parsed by :func:`_upload_parts` instead.
+    """
     target = target.strip()
     if target.startswith("<") and target.endswith(">"):
         target = target[1:-1]
     if not target or target.startswith(("/", "#")) or _SCHEME.match(target):
         return None
     path = unquote(target.split("#", 1)[0].split("?", 1)[0])
-    name = PurePosixPath(path.replace("\\", "/")).name
-    return name or None
+    parts = tuple(
+        part for part in PurePosixPath(path.replace("\\", "/")).parts if part and part != "."
+    )
+    return parts or None
 
 
 def _key(name: str) -> str:
     # Obsidian resolves an embed by file name, case-insensitively on the platforms most
     # vaults live on; match the same way so ``![[Chart.SVG]]`` finds ``chart.svg``.
     return name.casefold()
+
+
+def _upload_parts(path: str) -> tuple[str, ...]:
+    """The parts of a raw upload path, case-folded.
+
+    This is a local file path, not a URL: nothing is percent-decoded and ``#`` and
+    ``?`` are ordinary name characters. A leading ``/`` adds no part and a Windows
+    drive stays one, so a relative reference still matches the tail of an absolute
+    path.
+    """
+    return tuple(_key(part) for part in path.replace("\\", "/").split("/") if part and part != ".")
+
+
+def _resolve(
+    by_name: dict[str, list[Uploaded]], parts: tuple[str, ...]
+) -> tuple[Uploaded | None, bool]:
+    """The upload ``parts`` names, and whether it could mean more than one.
+
+    A name shared by several uploads is decided by path: the reference's parts must be
+    the tail of exactly one upload's own path (``charts/summary.png`` picks the upload
+    from ``charts/``). With no such single match the reference is ambiguous.
+    """
+    candidates = by_name.get(_key(parts[-1]))
+    if not candidates:
+        return None, False
+    if len(candidates) == 1:
+        return candidates[0], False
+    wanted = tuple(_key(part) for part in parts)
+    if len(wanted) > 1:
+        matches = [
+            u for u in candidates if _upload_parts(u.path or u.filename)[-len(wanted) :] == wanted
+        ]
+        if len(matches) == 1:
+            return matches[0], False
+    return None, True
 
 
 def _escaped(text: str, position: int) -> bool:
@@ -125,9 +179,12 @@ def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
     unless it is a size (``|300``), which is dropped. A reference to a file that was not
     uploaded is left as it is.
     """
-    by_name = {_key(u.filename): u for u in uploads}
+    by_name: dict[str, list[Uploaded]] = {}
+    for upload in uploads:
+        by_name.setdefault(_key(upload.filename), []).append(upload)
     code = _code_spans(body)
-    used: set[str] = set()
+    used: set[Uploaded] = set()
+    ambiguous: list[str] = []
     count = 0
 
     def embed(match: re.Match[str]) -> str:
@@ -135,12 +192,15 @@ def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
         if _skip(match, code):
             return match.group(0)
         target, label = match.group(1), match.group(2)
-        name = _local_name(target.split("#", 1)[0])
-        upload = by_name.get(_key(name)) if name else None
+        parts = _reference_parts(target.split("#", 1)[0])
+        upload, unclear = _resolve(by_name, parts) if parts else (None, False)
+        if unclear:
+            ambiguous.append(target)
+            return match.group(0)
         if upload is None:
             return match.group(0)
         alt = "" if label is None or _SIZE.fullmatch(label.strip()) else label.strip()
-        used.add(_key(upload.filename))
+        used.add(upload)
         count += 1
         return f"![{_escape_alt(alt)}]({upload.link})"
 
@@ -148,11 +208,15 @@ def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
         nonlocal count
         if _skip(match, code):
             return match.group(0)
-        name = _local_name(match.group("target"))
-        upload = by_name.get(_key(name)) if name else None
+        target = match.group("target")
+        parts = _reference_parts(target)
+        upload, unclear = _resolve(by_name, parts) if parts else (None, False)
+        if unclear:
+            ambiguous.append(target)
+            return match.group(0)
         if upload is None:
             return match.group(0)
-        used.add(_key(upload.filename))
+        used.add(upload)
         count += 1
         return f"![{match.group('alt')}]({upload.link}{match.group('title') or ''})"
 
@@ -161,8 +225,8 @@ def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
     out = _EMBED.sub(embed, body)
     code = _code_spans(out)
     out = _IMAGE.sub(image, out)
-    missing = tuple(u for u in uploads if _key(u.filename) not in used)
-    return Rewrite(body=out, replaced=count, unreferenced=missing)
+    missing = tuple(u for u in uploads if u not in used)
+    return Rewrite(body=out, replaced=count, unreferenced=missing, ambiguous=tuple(ambiguous))
 
 
 def append_unreferenced(body: str, uploads: tuple[Uploaded, ...]) -> str:

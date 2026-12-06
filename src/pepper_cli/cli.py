@@ -9347,17 +9347,18 @@ def _emit_saved_note(
         render.warning(warning.message)
 
 
-def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] | None:
-    """Read every ``--image`` file before any network call: ``(filename, bytes, mime)``.
+def _read_note_images(args: argparse.Namespace) -> list[tuple[str, str, bytes, str]] | None:
+    """Read every ``--image`` file before any network call: ``(path, filename, bytes, mime)``.
 
-    Refuses (``None``, exit 2) a file that can't be read, is empty, is far over the upload
-    limit, or isn't a picture a note can show, so a typo never leaves half the pictures
-    uploaded and the note unwritten.
+    Refuses (``None``, exit 2) a file that is given twice, can't be read, is empty, is far
+    over the upload limit, or isn't a picture a note can show, so a typo never leaves half
+    the pictures uploaded and the note unwritten. Two files may share a name when they
+    live in different folders; their paths keep them apart.
     """
     from pathlib import Path
 
-    out: list[tuple[str, bytes, str]] = []
-    seen: set[str] = set()
+    out: list[tuple[str, str, bytes, str]] = []
+    seen: dict[Path, str] = {}
     for raw in getattr(args, "image", None) or []:
         path = Path(raw)
         mime = artifacts_view.guess_mime(path.name)
@@ -9368,8 +9369,17 @@ def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] 
                 f"{raw!r} isn't a picture a note can show (PNG, JPEG, GIF, WebP, AVIF, BMP or SVG)",
             )
             return None
-        if path.name.casefold() in seen:
-            _emit_error(args, "usage", f"two --image files are named {path.name!r}")
+        try:
+            resolved = path.resolve()
+        except OSError:
+            # A path the OS cannot resolve is reported by the read below, not here.
+            resolved = path.absolute()
+        if resolved in seen:
+            _emit_error(
+                args,
+                "usage",
+                f"{raw!r} is the same file as {seen[resolved]!r}; give each --image once",
+            )
             return None
         try:
             if path.stat().st_size > _UPLOAD_READ_LIMIT:
@@ -9382,21 +9392,21 @@ def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] 
         if not content:
             _emit_error(args, "usage", f"{raw!r} is empty")
             return None
-        seen.add(path.name.casefold())
-        out.append((path.name, content, mime))
+        seen[resolved] = raw
+        out.append((str(path), path.name, content, mime))
     return out
 
 
 def _upload_note_images(
     api: api_client.ApiClient,
-    images: list[tuple[str, bytes, str]],
+    images: list[tuple[str, str, bytes, str]],
     *,
     principal: str | None,
     args: argparse.Namespace,
 ) -> list[note_images.Uploaded]:
     """Upload each ``--image`` file to the note's own place (the room, with ``--room``)."""
     uploads: list[note_images.Uploaded] = []
-    for filename, content, mime in images:
+    for path, filename, content, mime in images:
         try:
             result = api.upload_artifact(
                 filename=filename, content=content, content_type=mime, principal=principal
@@ -9405,7 +9415,9 @@ def _upload_note_images(
             # The ones already uploaded would otherwise be left with no word of them.
             _report_orphaned_uploads(uploads, args)
             raise
-        uploads.append(note_images.Uploaded(filename=filename, artifact_id=str(result["id"])))
+        uploads.append(
+            note_images.Uploaded(filename=filename, artifact_id=str(result["id"]), path=path)
+        )
     return uploads
 
 
@@ -9431,11 +9443,25 @@ def _report_orphaned_uploads(uploads: list[note_images.Uploaded], args: argparse
 
 def _apply_note_images(
     body: str, uploads: list[note_images.Uploaded], args: argparse.Namespace
-) -> str:
-    """``body`` with its references to ``uploads`` rewritten, and any unnamed one appended."""
+) -> str | None:
+    """``body`` with its references to ``uploads`` rewritten, and any unnamed one appended.
+
+    ``None`` when a reference could mean more than one upload: the uploads are reported
+    as orphaned, the error names the references, and the caller only returns the code.
+    """
     if not uploads:
         return body
     done = note_images.rewrite(body, uploads)
+    if done.ambiguous:
+        _report_orphaned_uploads(uploads, args)
+        targets = ", ".join(repr(target) for target in done.ambiguous)
+        _emit_error(
+            args,
+            "usage",
+            f"the note names {targets}, which matches more than one uploaded picture; "
+            "write the folder in the note or rename one",
+        )
+        return None
     if not _json_mode(args):
         for upload in uploads:
             if upload not in done.unreferenced:
@@ -9502,6 +9528,8 @@ def cmd_notes_create(args: argparse.Namespace) -> int:
             return 2
         uploads = _upload_note_images(api, images, principal=room_principal, args=args)
         body = _apply_note_images(body, uploads, args)
+        if body is None:
+            return 2
         try:
             result = api.create_artifact(name=args.name, body=body, principal=room_principal)
         except (api_client.ApiError, httpx.RequestError):
@@ -9615,6 +9643,8 @@ def cmd_notes_edit(args: argparse.Namespace) -> int:
             new_body = edited
         uploads = _upload_note_images(api, images, principal=room_principal, args=args)
         new_body = _apply_note_images(new_body, uploads, args)
+        if new_body is None:
+            return 2
 
         # The trailing-newline tolerance is for editors that append one
         # on save; ``--file``/stdin is byte-exact (the ``show > f.md``

@@ -2190,3 +2190,121 @@ def test_notes_create_failed_second_upload_names_the_first(
     assert rc == 1
     assert "a.svg was uploaded before the save failed" in capsys.readouterr().err
     assert not any(c[0] == "create_artifact" for c in _FakeNotesApi.instances[-1].calls)
+
+
+def _two_same_named_pictures(tmp_path) -> None:
+    (tmp_path / "charts").mkdir()
+    (tmp_path / "exports").mkdir()
+    (tmp_path / "charts" / "summary.png").write_bytes(b"\x89PNG")
+    (tmp_path / "exports" / "summary.png").write_bytes(b"\x89PNG")
+
+
+def test_notes_create_image_same_name_in_two_folders_maps_by_path(
+    tmp_home, patch_api, tmp_path, monkeypatch
+) -> None:
+    _login(tmp_home)
+    monkeypatch.chdir(tmp_path)
+    _two_same_named_pictures(tmp_path)
+    (tmp_path / "draft.md").write_text(
+        "![](charts/summary.png)\n\n![[exports/summary.png]]\n", encoding="utf-8"
+    )
+    patch_api(create=_create_result())
+    ids = iter(["img-charts", "img-exports"])
+    real = _FakeNotesApi.upload_artifact
+
+    def distinct_ids(self, *, filename, **kw):
+        return {**real(self, filename=filename, **kw), "id": next(ids)}
+
+    monkeypatch.setattr(_FakeNotesApi, "upload_artifact", distinct_ids)
+    argv = [
+        "notes",
+        "create",
+        "Post",
+        "--file",
+        "draft.md",
+        "--image",
+        "charts/summary.png",
+        "--image",
+        "exports/summary.png",
+    ]
+    assert cli.main(argv) == 0
+    create = next(c for c in _FakeNotesApi.instances[-1].calls if c[0] == "create_artifact")
+    assert create[2] == "![](/artifacts/img-charts/raw)\n\n![](/artifacts/img-exports/raw)\n"
+
+
+def test_notes_create_image_bare_name_shared_by_two_uploads_is_refused(
+    tmp_home, patch_api, capsys, tmp_path, monkeypatch
+) -> None:
+    _login(tmp_home)
+    monkeypatch.chdir(tmp_path)
+    _two_same_named_pictures(tmp_path)
+    (tmp_path / "draft.md").write_text("![[summary.png]]\n", encoding="utf-8")
+    patch_api(create=_create_result())
+    argv = [
+        "notes",
+        "create",
+        "Post",
+        "--file",
+        "draft.md",
+        "--image",
+        "charts/summary.png",
+        "--image",
+        "exports/summary.png",
+    ]
+    assert cli.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "matches more than one uploaded picture" in err
+    assert "summary.png was uploaded before the save failed" in err
+    assert not any(c[0] == "create_artifact" for c in _FakeNotesApi.instances[-1].calls)
+
+
+def test_notes_create_json_ambiguity_carries_the_uploads_in_the_error(
+    tmp_home, patch_api, capsys, tmp_path, monkeypatch
+) -> None:
+    _login(tmp_home)
+    monkeypatch.chdir(tmp_path)
+    _two_same_named_pictures(tmp_path)
+    (tmp_path / "draft.md").write_text("![](summary.png)\n", encoding="utf-8")
+    patch_api(create=_create_result())
+    argv = [
+        "notes",
+        "create",
+        "Post",
+        "--file",
+        "draft.md",
+        "--image",
+        "charts/summary.png",
+        "--image",
+        "exports/summary.png",
+        "--json",
+    ]
+    assert cli.main(argv) == 2
+    lines = capsys.readouterr().err.strip().splitlines()
+    assert len(lines) == 1
+    error = json.loads(lines[0])["error"]
+    assert error["code"] == "usage"
+    assert [item["file"] for item in error["uploaded"]] == ["summary.png", "summary.png"]
+
+
+def test_notes_image_refuses_the_same_file_twice(
+    tmp_home, patch_api, capsys, tmp_path, monkeypatch
+) -> None:
+    _login(tmp_home)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "chart.svg").write_bytes(b"<svg/>")
+    (tmp_path / "draft.md").write_text("x\n", encoding="utf-8")
+    patch_api(create=_create_result())
+    argv = [
+        "notes",
+        "create",
+        "Post",
+        "--file",
+        "draft.md",
+        "--image",
+        "chart.svg",
+        "--image",
+        "./chart.svg",
+    ]
+    assert cli.main(argv) == 2
+    assert "is the same file as" in capsys.readouterr().err
+    assert not _FakeNotesApi.instances
