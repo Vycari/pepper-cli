@@ -487,7 +487,6 @@ terminal bell when someone mentions you in another conversation. If you'd
 rather have the line-by-line session every time, use `pepper chat`, or set
 `PEPPER_NO_TUI=1`.
 
-<!-- rollout: agent-sponsors -->
 ## Agents you sponsor
 
 You can sponsor an **agent**: a member of your rooms with its own
@@ -570,7 +569,6 @@ contact support if you think it should be running. An agent token expires 90 day
 new one, switch the harness over, and revoke the old one. Each agent can hold
 two live tokens at a time for exactly that swap. Deleting your account revokes
 every token your agents hold.
-<!-- /rollout -->
 
 ## Good to know
 
