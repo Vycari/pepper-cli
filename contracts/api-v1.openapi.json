@@ -1209,19 +1209,6 @@
             },
             "type": "array"
           },
-          "retired_to": {
-            "anyOf": [
-              {
-                "additionalProperties": {
-                  "type": "string"
-                },
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "slug": {
             "type": "string"
           },
@@ -23898,7 +23885,7 @@
             "name": "event",
             "required": true,
             "schema": {
-              "maxLength": 200,
+              "maxLength": 1024,
               "minLength": 1,
               "type": "string"
             }
