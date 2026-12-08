@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.parse import unquote
@@ -22,14 +23,6 @@ from urllib.parse import unquote
 #: ``![[target]]`` or ``![[target|label]]``. ``target`` may carry a ``#heading`` part,
 #: which never applies to a picture and is dropped with it.
 _EMBED = re.compile(r"!\[\[([^\]|\n]+?)(?:\|([^\]\n]*))?\]\]")
-
-#: ``![alt](target)`` or ``![alt](target "title")``, with an optional ``<...>`` around a
-#: target holding spaces. Only a target with no scheme and no leading ``/`` is local.
-_IMAGE = re.compile(
-    r"!\[(?P<alt>(?:\\.|[^\]\\\n])*)\]"
-    r"\(\s*(?P<target><[^>\n]+>|(?:[^\s()\\]|\\.|\([^\s()]*\))+)"
-    r"(?P<title>\s+\"[^\"\n]*\")?\s*\)"
-)
 
 #: Fenced blocks (closed by the same fence, or running to the end) and inline code spans.
 #: A reference inside code is an example, so :func:`rewrite` leaves it alone.
@@ -43,6 +36,147 @@ _INLINE_CODE = re.compile(r"(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)", re.DOT
 _SIZE = re.compile(r"\d+(?:x\d+)?")
 
 _SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+@dataclass(frozen=True)
+class _ImageRef:
+    """One Markdown image: its span, alt text, destination and title."""
+
+    start: int
+    end: int
+    alt: str
+    target: str
+    title: str
+
+
+def _skip_space(text: str, position: int) -> int:
+    while position < len(text) and text[position].isspace():
+        position += 1
+    return position
+
+
+def _after_escape(text: str, position: int) -> int | None:
+    """The position after a backslash escape, or ``None`` when the backslash escapes nothing."""
+    if position + 1 >= len(text) or text[position + 1] == "\n":
+        return None
+    return position + 2
+
+
+def _parse_image(text: str, start: int) -> _ImageRef | None:
+    """The Markdown image starting at ``start``, or ``None`` when it is not one.
+
+    The destination is scanned, not matched by a regular expression, so it may hold balanced
+    parentheses at any depth and backslash escapes. An angle-bracketed destination may also
+    hold spaces. A title may use double quotes, single quotes or parentheses.
+    """
+    position = start + 2
+    alt_start = position
+    while position < len(text):
+        char = text[position]
+        if char == "\\":
+            after = _after_escape(text, position)
+            if after is None:
+                return None
+            position = after
+            continue
+        if char == "\n":
+            return None
+        if char == "]":
+            break
+        position += 1
+    if position >= len(text) or text[position] != "]":
+        return None
+    alt = text[alt_start:position]
+    position += 1
+    if position >= len(text) or text[position] != "(":
+        return None
+    position = _skip_space(text, position + 1)
+    dest_start = position
+    if position < len(text) and text[position] == "<":
+        position += 1
+        dest_start = position
+        while position < len(text):
+            char = text[position]
+            if char == "\\":
+                after = _after_escape(text, position)
+                if after is None:
+                    return None
+                position = after
+                continue
+            if char in "\n>":
+                break
+            position += 1
+        if position >= len(text) or text[position] != ">":
+            return None
+        target = text[dest_start:position]
+        position += 1
+    else:
+        depth = 0
+        while position < len(text):
+            char = text[position]
+            if char == "\\":
+                after = _after_escape(text, position)
+                if after is None:
+                    return None
+                position = after
+                continue
+            if char.isspace():
+                break
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            position += 1
+        if depth or position == dest_start:
+            return None
+        target = text[dest_start:position]
+    title_start = position
+    position = _skip_space(text, position)
+    title = ""
+    if position < len(text) and text[position] in "\"'(":
+        quote = text[position]
+        close = ")" if quote == "(" else quote
+        position += 1
+        depth = 0
+        while position < len(text):
+            char = text[position]
+            if char == "\\":
+                after = _after_escape(text, position)
+                if after is None:
+                    return None
+                position = after
+                continue
+            if char == "\n":
+                return None
+            if quote == "(" and char == "(":
+                depth += 1
+            elif char == close:
+                if depth == 0:
+                    break
+                depth -= 1
+            position += 1
+        if position >= len(text) or text[position] != close:
+            return None
+        position += 1
+        title = text[title_start:position]
+        position = _skip_space(text, position)
+    if position >= len(text) or text[position] != ")":
+        return None
+    return _ImageRef(start=start, end=position + 1, alt=alt, target=target, title=title)
+
+
+def _image_refs(text: str) -> Iterator[_ImageRef]:
+    """Every Markdown image in ``text``, in order."""
+    position = 0
+    while (start := text.find("![", position)) != -1:
+        ref = _parse_image(text, start)
+        if ref is None:
+            position = start + 2
+            continue
+        yield ref
+        position = ref.end
 
 
 @dataclass(frozen=True)
@@ -78,6 +212,7 @@ def _local_name(target: str) -> str | None:
     if not target or target.startswith(("/", "#")) or _SCHEME.match(target):
         return None
     path = unquote(target.split("#", 1)[0].split("?", 1)[0])
+    path = path.replace("\\(", "(").replace("\\)", ")")
     name = PurePosixPath(path.replace("\\", "/")).name
     return name or None
 
@@ -165,23 +300,30 @@ def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
         count += 1
         return f"![{_escape_alt(alt)}]({upload.link})"
 
-    def image(match: re.Match[str]) -> str:
+    def images(text: str) -> str:
         nonlocal count
-        if _skip(match, code):
-            return match.group(0)
-        name = _local_name(match.group("target"))
-        upload = by_name.get(_key(name)) if name else None
-        if upload is None:
-            return match.group(0)
-        used.add(_key(upload.filename))
-        count += 1
-        return f"![{match.group('alt')}]({upload.link}{match.group('title') or ''})"
+        pieces: list[str] = []
+        last = 0
+        for ref in _image_refs(text):
+            if _escaped(text, ref.start) or code.contains(ref.start):
+                continue
+            name = _local_name(ref.target)
+            upload = by_name.get(_key(name)) if name else None
+            if upload is None:
+                continue
+            used.add(_key(upload.filename))
+            count += 1
+            pieces.append(text[last : ref.start])
+            pieces.append(f"![{ref.alt}]({upload.link}{ref.title})")
+            last = ref.end
+        pieces.append(text[last:])
+        return "".join(pieces)
 
     # Embeds first, then images over the result, each against its own text's code
     # spans: an embed's replacement is a different length, so offsets move.
     out = _EMBED.sub(embed, body)
     code = _CodeSpans(_code_spans(out))
-    out = _IMAGE.sub(image, out)
+    out = images(out)
     missing = tuple(u for u in uploads if _key(u.filename) not in used)
     return Rewrite(body=out, replaced=count, unreferenced=missing)
 
