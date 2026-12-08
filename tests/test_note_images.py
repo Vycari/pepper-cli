@@ -130,4 +130,4 @@ def test_many_code_spans_and_references_do_not_rescan_every_span(monkeypatch) ->
 
     assert done.replaced == count
     assert done.unreferenced == ()
-    assert calls <= 4 * count
+    assert 0 < calls <= 4 * count
