@@ -177,6 +177,15 @@ def test_list_groups_asks_for_the_archived_fold() -> None:
         assert api.list_groups(archived=True).groups == []
 
 
+def test_list_groups_conditional_accepts_a_bodyless_304() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["if-none-match"] == '"v1"'
+        return httpx.Response(304, headers={"etag": '"v1"'})
+
+    with _client(handler) as api:
+        assert api.list_groups_conditional(if_none_match='"v1"') == (None, '"v1"')
+
+
 def test_a_disabled_deployment_parses_rather_than_erroring() -> None:
     """``enabled: false`` is an answer, not a failure — it is how a client
     decides whether to offer the surface at all."""

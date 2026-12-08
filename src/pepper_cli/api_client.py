@@ -4207,10 +4207,10 @@ class ApiClient:
                 pool=_within(base_timeout.pool, read_timeout),
             ),
         ) as resp:
-            # Strict 2xx here, not the >=400 the JSON paths use: httpx does not
-            # follow redirects by default, so a 3xx body would otherwise parse
-            # as an empty feed and look like a clean close. A redirect must fail
-            # loudly instead, and the bearer token must never follow a Location.
+            # Strict 2xx, like the JSON paths: httpx does not follow redirects
+            # by default, so a 3xx body would otherwise parse as an empty feed
+            # and look like a clean close. A redirect must fail loudly instead,
+            # and the bearer token must never follow a Location.
             if not resp.is_success:
                 resp.read()
                 _raise_for_error(resp)
@@ -4839,7 +4839,13 @@ class ApiClient:
         ``ETag`` the server sent, or ``if_none_match`` back on a 304.
         """
         headers = {"If-None-Match": if_none_match} if if_none_match else None
-        resp = self._request("GET", "/api/v1/groups", params={"archived": 0}, extra_headers=headers)
+        resp = self._request(
+            "GET",
+            "/api/v1/groups",
+            params={"archived": 0},
+            extra_headers=headers,
+            allow_not_modified=True,
+        )
         if resp.status_code == 304:
             return None, if_none_match
         return _group_list_from_dict(resp.json(), skip_bad_rows=skip_bad_rows), resp.headers.get(
@@ -5690,11 +5696,9 @@ class ApiClient:
             "User-Agent": USER_AGENT,
         }
         with self._client.stream("GET", url, headers=headers) as resp:
-            # Strict 2xx here, not the >=400 the JSON paths use: httpx
-            # doesn't follow redirects by default, and a 3xx body written
-            # to disk would masquerade as a complete backup. The JSON
-            # paths already fail loudly on 3xx (body doesn't parse); the
-            # streamed paths check success themselves for the same reason.
+            # Strict 2xx, like the JSON paths: httpx doesn't follow redirects
+            # by default, and a 3xx body written to disk would masquerade as a
+            # complete backup.
             if not resp.is_success:
                 # Materialize the body so the ApiError can carry a detail
                 # message — same dance as the other error paths.
@@ -5739,11 +5743,13 @@ class ApiClient:
         extra_headers: dict[str, str] | None = None,
         files: dict[str, Any] | None = None,
         timeout: float | None = None,
+        allow_not_modified: bool = False,
     ) -> httpx.Response:
         """Issue one request with the bearer header. Raises
-        :class:`ApiError` on a non-2xx response; lets transport-level
-        errors (``httpx.RequestError`` subclasses) bubble up since
-        those are caller-handled at the CLI boundary.
+        :class:`ApiError` on any response outside 2xx, since httpx does not
+        follow redirects and a 3xx body must not be parsed as success; lets
+        transport-level errors (``httpx.RequestError`` subclasses) bubble up
+        since those are caller-handled at the CLI boundary.
 
         ``params`` are query parameters, ``extra_headers`` merges over the
         bearer (``Idempotency-Key`` is the only caller today), and ``files``
@@ -5751,6 +5757,8 @@ class ApiClient:
         because ``/api/v1/groups`` needs them; they default to ``None`` so
         every caller written before them is untouched. ``timeout`` overrides the client's
         timeout for this request only; ``None`` keeps the client's (never "no timeout").
+        ``allow_not_modified`` lets the one ETag-conditional poll accept a
+        bodyless 304, which is a successful "nothing changed" for that caller.
         """
         url = f"{self._server_url}{path}"
         # Build the Authorization header from the wrapped token on
@@ -5771,7 +5779,7 @@ class ApiClient:
             headers=headers,
             timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
         )
-        if resp.status_code >= 400:
+        if not resp.is_success and not (allow_not_modified and resp.status_code == 304):
             _raise_for_error(resp)
         orig_json = resp.json
 
