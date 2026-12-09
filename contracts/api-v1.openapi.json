@@ -2526,6 +2526,16 @@
                 "type": "null"
               }
             ]
+          },
+          "year_recap_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2599,6 +2609,16 @@
             "type": "boolean"
           },
           "wrapped_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "year_recap_enabled": {
             "anyOf": [
               {
                 "type": "boolean"
