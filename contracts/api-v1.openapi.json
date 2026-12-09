@@ -9323,6 +9323,10 @@
           "group_id": {
             "type": "string"
           },
+          "inactive": {
+            "default": false,
+            "type": "boolean"
+          },
           "kind": {
             "anyOf": [
               {
