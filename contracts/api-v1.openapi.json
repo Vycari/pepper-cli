@@ -7594,6 +7594,19 @@
           },
           "url": {
             "type": "string"
+          },
+          "x_share": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -14085,6 +14098,16 @@
           "post_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "x_post_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
