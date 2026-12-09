@@ -4234,6 +4234,12 @@
           "draft_id": {
             "type": "string"
           },
+          "refused_recipients": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "sent": {
             "default": false,
             "type": "boolean"
