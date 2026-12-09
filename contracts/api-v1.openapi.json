@@ -3245,6 +3245,12 @@
           "role": {
             "type": "string"
           },
+          "room_posts": {
+            "items": {
+              "$ref": "#/components/schemas/RoomPostEntry"
+            },
+            "type": "array"
+          },
           "schedule_proposals": {
             "items": {
               "additionalProperties": true,
@@ -3468,6 +3474,12 @@
           },
           "reply": {
             "type": "string"
+          },
+          "room_posts": {
+            "items": {
+              "$ref": "#/components/schemas/RoomPostEntry"
+            },
+            "type": "array"
           },
           "steps": {
             "items": {
@@ -5153,7 +5165,8 @@
           "client": {
             "enum": [
               "ios",
-              "mac"
+              "mac",
+              "android"
             ],
             "type": "string"
           },
@@ -9199,7 +9212,8 @@
             "enum": [
               "ios",
               "cli",
-              "mac"
+              "mac",
+              "android"
             ],
             "type": "string"
           }
@@ -9879,6 +9893,53 @@
         "required": [
           "room_id",
           "name"
+        ],
+        "type": "object"
+      },
+      "RoomPostEntry": {
+        "properties": {
+          "draft_id": {
+            "type": "string"
+          },
+          "group_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "room": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "topic_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "draft_id",
+          "status",
+          "group_id",
+          "room",
+          "topic"
         ],
         "type": "object"
       },
