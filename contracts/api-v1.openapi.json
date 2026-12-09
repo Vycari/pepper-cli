@@ -3118,6 +3118,12 @@
           },
           "draft_id": {
             "type": "string"
+          },
+          "refused_recipients": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
