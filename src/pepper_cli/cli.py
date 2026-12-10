@@ -11921,12 +11921,14 @@ def _report_graph_person_error(args: argparse.Namespace, exc: api_client.ApiErro
         )
         return 1
     if exc.status == 422:
-        _emit_error(
-            args,
-            "usage",
-            "The server rejected that cursor; pass a next_before value an earlier call printed.",
-            status=422,
-        )
+        if getattr(args, "before", None):
+            message = (
+                "The server rejected that ID or cursor: an ID is a person's id from 'graph list', "
+                "and --before takes a next_before value an earlier call printed."
+            )
+        else:
+            message = "That is not a person's id; see 'graph list' or 'graph search'."
+        _emit_error(args, "usage", message, status=422)
         return 2
     return _fail_api(args, exc)
 
@@ -11957,7 +11959,12 @@ def cmd_graph_activity(args: argparse.Namespace) -> int:
     ``GET /api/v1/graph/people/{id}/activity``."""
     if (entity_id := _graph_person_id(args)) is None:
         return 2
-    cursor = (args.before or "").strip() or None
+    cursor: str | None = None
+    if args.before is not None:
+        cursor = args.before.strip()
+        if not cursor:
+            _emit_error(args, "usage", "--before must not be blank.")
+            return 2
 
     def run(api: api_client.ApiClient) -> int:
         body = api.graph_person_activity(entity_id, cursor=cursor, reveal=args.reveal)

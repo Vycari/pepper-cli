@@ -231,4 +231,17 @@ def test_activity_withheld_says_how_to_reveal(server, capsys) -> None:
 def test_activity_bad_cursor_is_usage(server, capsys) -> None:
     server.reply(_ACTIVITY, {"detail": "Invalid cursor"}, status=422)
     assert cli.main(["graph", "activity", _ID, "--before", "junk"]) == 2
-    assert "cursor" in capsys.readouterr().err
+    assert "ID or cursor" in capsys.readouterr().err
+
+
+def test_activity_blank_before_is_usage(server, capsys) -> None:
+    for blank in ("", "   "):
+        assert cli.main(["graph", "activity", _ID, "--before", blank]) == 2
+    assert not server.seen
+
+
+def test_person_bad_id_is_not_called_a_cursor(server, capsys) -> None:
+    server.reply("/api/v1/graph/people/casey", {"detail": [{"msg": "bad uuid"}]}, status=422)
+    assert cli.main(["graph", "person", "casey"]) == 2
+    err = capsys.readouterr().err
+    assert "not a person's id" in err and "cursor" not in err
