@@ -371,7 +371,7 @@ def _interest(rows: object) -> str:
 
 
 def _story_line(row: dict[str, Any]) -> str:
-    label = _s(row.get("label")) or "(untitled)"
+    label = _s(row.get("label")) if row.get("label") else "(untitled)"
     counts = f"{row.get('item_count', 0)} items, {row.get('feed_count', 0)} feeds"
     last = _stamp(row.get("last_item_at"))
     when = f", last {last}" if last else ""
@@ -394,8 +394,10 @@ def stories(body: dict[str, Any]) -> None:
         _line(f"  [dim]{_s(row.get('story_id'))}[/dim]")
 
 
-def story_page(body: dict[str, Any]) -> None:
-    """One story: its header, the caller's interest, the names it carries, then its items."""
+def story_page(body: dict[str, Any], *, room: bool = False) -> None:
+    """One story: its header, the owner's interest, the names it carries, then its items.
+
+    ``room`` is a room's page: the matched entities are the room's, never the caller's."""
     page = body.get("story") or {}
     _line(_story_line(page))
     _line(f"  [dim]{_s(page.get('story_id'))}[/dim]")
@@ -410,7 +412,8 @@ def story_page(body: dict[str, Any]) -> None:
         _line("[bold]Names[/bold]")
         for e in names:
             own = e.get("entity") if isinstance(e.get("entity"), dict) else None
-            yours = f"  [green]yours: {_ref(own)}[/green]" if own else ""
+            whose = "the room's" if room else "yours"
+            yours = f"  [green]{whose}: {_ref(own)}[/green]" if own else ""
             _line(f"  {_s(e.get('kind'))}: {_s(e.get('name'))}{yours}")
     items = page.get("items") or []
     _line("[bold]Items[/bold]")
@@ -418,8 +421,9 @@ def story_page(body: dict[str, Any]) -> None:
         _line("  [dim](no items)[/dim]")
     for item in items:
         when = _stamp(item.get("published_at"))
-        source = _s(item.get("feed_title"))
+        source = _s(item.get("feed_title")) if item.get("feed_title") else ""
         meta = " · ".join(x for x in (source, when) if x)
-        _line(f"  {_s(item.get('title')) or '(untitled)'}  [dim]{meta}[/dim]")
+        title = _s(item.get("title")) if item.get("title") else "(untitled)"
+        _line(f"  {title}  [dim]{meta}[/dim]")
         if item.get("url"):
             _line(f"    [dim]{_s(item.get('url'))}[/dim]")

@@ -12076,7 +12076,9 @@ def cmd_graph_story(args: argparse.Namespace) -> int:
                 return resolved
             room_id = resolved
         body = api.graph_story(story_id, room_id=room_id)
-        return _graph_page(args, body, "story", lambda: graph_view.story_page(body))
+        return _graph_page(
+            args, body, "story", lambda: graph_view.story_page(body, room=bool(room_id))
+        )
 
     return _run_personal(args, run, _report_graph_story_error)
 

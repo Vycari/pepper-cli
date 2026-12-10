@@ -176,3 +176,19 @@ def test_story_404_says_what_to_check(server, capsys) -> None:
 def test_a_fail_soft_story_read_exits_non_zero(server, capsys) -> None:
     server.reply(f"/api/v1/graph/stories/{_STORY}", {"status": "timeout", "story": None})
     assert cli.main(["graph", "story", _STORY]) == 1
+
+
+def test_a_room_story_page_names_the_rooms_entities_not_yours(server, capsys) -> None:
+    server.reply(f"/api/v1/graph/rooms/{_ROOM}/stories/{_STORY}", _PAGE)
+    assert cli.main(["graph", "story", "--room", _ROOM, _STORY]) == 0
+    out = capsys.readouterr().out
+    assert "the room's: Federal Reserve" in out and "yours:" not in out
+
+
+def test_null_labels_and_titles_fall_back_rather_than_print_none(server, capsys) -> None:
+    item = {**_PAGE["story"]["items"][0], "title": None, "feed_title": None}
+    page = {"status": "ok", "story": {**_PAGE["story"], "label": None, "items": [item]}}
+    server.reply(f"/api/v1/graph/stories/{_STORY}", page)
+    assert cli.main(["graph", "story", _STORY]) == 0
+    out = capsys.readouterr().out
+    assert "None" not in out and out.count("(untitled)") == 2
