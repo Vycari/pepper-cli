@@ -152,6 +152,20 @@ ever want to look back at a specific conversation in detail.
   is not in the room's graph.
 <!-- /rollout -->
 <!-- rollout: entity-graph -->
+- **News stories:** Pepper groups the articles and episodes your feeds publish
+  about one event into a story. `pepper graph stories` lists the stories you
+  opened, the ones you care about most first, then active stories in your feeds
+  you have not opened yet. `--mine` shows only the ones you opened, and
+  `--limit` sets how many. `pepper graph story <id>` shows one story: every
+  item in it from your feeds, the people and organisations it is about, and
+  whether you follow them. When two stories turn out to be one, the old id
+  still works and shows the story it became.
+<!-- /rollout -->
+<!-- rollout: entity-graph-rooms -->
+- **A room's stories:** add `--room <room>` to either command to see the
+  stories from the room's feeds instead of yours.
+<!-- /rollout -->
+<!-- rollout: entity-graph -->
 - **Joining the same person twice:** `pepper graph duplicates` lists people who
   look like one person. `pepper graph merge <from id> <into id>` joins two of
   your entities, and says which one kept its place and gives the merge an id.

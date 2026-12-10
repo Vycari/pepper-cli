@@ -1524,6 +1524,51 @@ def _build_parser(
     p.set_defaults(handler=cmd_graph_entity)
     p = add_graph_verb(
         sub_graph,
+        "stories",
+        help="News stories: the ones you opened, then active ones in your feeds.",
+        description=(
+            "The news stories you opened, ranked by your interest in them, then the active "
+            "stories in your feeds you have not opened. A story collects the items different "
+            "feeds published about one event."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument(
+        "--room",
+        metavar="ROOM",
+        help=(
+            "Read the room's stories (from its feeds and its own graph) instead of yours. "
+            + _ROOM_ARG_HELP
+            + " Needs the room to be on the entity-graph-rooms rollout."
+        ),
+    )
+    p.add_argument("--mine", action="store_true", help="Only the stories you opened.")
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        metavar="N",
+        help="How many of each part (default 20, max 50).",
+    )
+    p.set_defaults(handler=cmd_graph_stories)
+    p = add_graph_verb(
+        sub_graph,
+        "story",
+        help="One news story: its items, the names it carries and your interest.",
+        description=(
+            "A story page by any id it had. A merged story's old id shows the story it became."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument(
+        "--room",
+        metavar="ROOM",
+        help="Read the room's page for the story. " + _ROOM_ARG_HELP,
+    )
+    p.add_argument("story_id", metavar="STORY_ID", help="A story id (see 'graph stories').")
+    p.set_defaults(handler=cmd_graph_story)
+    p = add_graph_verb(
+        sub_graph,
         "catalog",
         help="A catalog entry and the entities of yours that link to it.",
         description=(
@@ -11954,6 +11999,86 @@ def cmd_graph_entity(args: argparse.Namespace) -> int:
         )
 
     return _run_personal(args, run, _report_graph_room_error if room else _report_graph_error)
+
+
+def _report_graph_story_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
+    """A story read 404s for a story with no item you can see, the ``entity-graph`` rollout not
+    reaching the account (or, with ``--room``, not being a member or the room being off
+    ``entity-graph-rooms``), or an older server."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "Not found: no item of that story is in your feeds (or the room's), you are not a "
+            "member of that room, the entity graph is not available here, or this server is too "
+            "old.",
+            status=404,
+        )
+        return 1
+    return _fail_api(args, exc)
+
+
+def _graph_room_arg(args: argparse.Namespace) -> str | None:
+    """``--room`` stripped, or ``None`` after reporting a blank one (the caller exits 2)."""
+    room = (args.room or "").strip()
+    if args.room is not None and not room:
+        _emit_error(args, "usage", "--room must not be blank.")
+        return None
+    return room
+
+
+def _graph_room_id(api: api_client.ApiClient, args: argparse.Namespace, room: str) -> str | int:
+    """A room's id for a graph read, or an exit code when the name does not resolve."""
+    if _valid_uuid(room):
+        # A UUID goes straight to the server so a non-member gets its 404 message.
+        return room
+    return _resolve_room_strict(api, args, room)
+
+
+def cmd_graph_stories(args: argparse.Namespace) -> int:
+    """``pepper graph stories [--room R] [--mine] [--limit N] [--json]``:
+    ``GET /api/v1/graph/stories``, or the room's at ``/api/v1/graph/rooms/{room}/stories``."""
+    if (limit := _graph_limit(args)) is None:
+        return 2
+    if (room := _graph_room_arg(args)) is None:
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        room_id: str | None = None
+        if room:
+            resolved = _graph_room_id(api, args, room)
+            if isinstance(resolved, int):
+                return resolved
+            room_id = resolved
+        body = api.graph_stories(room_id=room_id, mine_only=args.mine, limit=limit)
+        envelope = _list_envelope(body.get("stories") or [], status=body.get("status"))
+        _emit(envelope, args, lambda: graph_view.stories(body))
+        return 0
+
+    return _run_personal(args, run, _report_graph_story_error)
+
+
+def cmd_graph_story(args: argparse.Namespace) -> int:
+    """``pepper graph story STORY_ID [--room R] [--json]``: ``GET /api/v1/graph/stories/{id}``,
+    or the room's page at ``/api/v1/graph/rooms/{room}/stories/{id}``."""
+    story_id = args.story_id.strip()
+    if not story_id:
+        _emit_error(args, "usage", "STORY_ID must not be blank.")
+        return 2
+    if (room := _graph_room_arg(args)) is None:
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        room_id: str | None = None
+        if room:
+            resolved = _graph_room_id(api, args, room)
+            if isinstance(resolved, int):
+                return resolved
+            room_id = resolved
+        body = api.graph_story(story_id, room_id=room_id)
+        return _graph_page(args, body, "story", lambda: graph_view.story_page(body))
+
+    return _run_personal(args, run, _report_graph_story_error)
 
 
 def cmd_graph_catalog(args: argparse.Namespace) -> int:

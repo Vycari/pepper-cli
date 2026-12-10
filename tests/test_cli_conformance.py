@@ -166,6 +166,11 @@ VERBS = frozenset(
         # catalog entry, which are the graph's two kinds of object (not a `show` of a list row).
         "entity",
         "catalog",
+        # `graph stories` lists news stories and `graph story` reads one by id: a story is a
+        # third kind of graph object (feed items about one event), so it gets its own pair,
+        # the way `households` and `household-*` do.
+        "stories",
+        "story",
         # `graph` identity: `merge`/`undo` join and unjoin two entities (the merge log is
         # `merges`), `duplicates` suggests pairs, `not-same` dismisses one, and a household is a
         # shared address held off every person (`households` lists, `household-*` change them).
@@ -893,6 +898,25 @@ ROUTES: dict[str, object] = {
             "edges": [],
         },
     },
+    "/api/v1/graph/stories": {"status": "ok", "stories": []},
+    "/api/v1/graph/stories/s1": {
+        "status": "ok",
+        "story": {
+            "story_id": "s1",
+            "requested_id": "s1",
+            "state": "active",
+            "label": "Rates rise",
+            "item_count": 1,
+            "feed_count": 1,
+            "first_item_at": None,
+            "last_item_at": None,
+            "entity_id": None,
+            "score": None,
+            "interest": [],
+            "entities": [],
+            "items": [],
+        },
+    },
     "/api/v1/graph/catalog/c1": {
         "status": "ok",
         "page": {
@@ -1392,6 +1416,8 @@ JSON_CASES: dict[str, list[str]] = {
     "graph upcoming": ["graph", "upcoming"],
     "graph entity": ["graph", "entity", "e1"],
     "graph catalog": ["graph", "catalog", "c1"],
+    "graph stories": ["graph", "stories"],
+    "graph story": ["graph", "story", "s1"],
     "graph merge": ["graph", "merge", "e1", "e2"],
     "graph merges": ["graph", "merges", "e1"],
     "graph undo": ["graph", "undo", "l1"],

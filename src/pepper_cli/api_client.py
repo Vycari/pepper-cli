@@ -3271,6 +3271,36 @@ class ApiClient:
         room, entity = quote(room_id, safe=""), quote(entity_id, safe="")
         return self._get_object(f"/api/v1/graph/rooms/{room}/entities/{entity}?{q}")
 
+    def graph_stories(
+        self, *, room_id: str | None = None, mine_only: bool = False, limit: int = 20
+    ) -> dict[str, Any]:
+        """``GET /api/v1/graph/stories``: the news stories the caller opened, ranked by their
+        interest, then the active ones in their feeds they have not opened (``mine_only`` drops
+        those). With ``room_id``, ``GET /api/v1/graph/rooms/{room}/stories``: the room's own.
+
+        404 for the ``entity-graph`` rollout being off; with a room, also for a non-member or a
+        room off ``entity-graph-rooms``.
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if mine_only:
+            params["mine"] = "only"
+        if room_id is None:
+            return self._get_object(f"/api/v1/graph/stories?{urlencode(params)}")
+        room = quote(room_id, safe="")
+        return self._get_object(f"/api/v1/graph/rooms/{room}/stories?{urlencode(params)}")
+
+    def graph_story(self, story_id: str, *, room_id: str | None = None) -> dict[str, Any]:
+        """``GET /api/v1/graph/stories/{id}``: one story by any id it had, with its items, the
+        names it carries and the caller's interest. With ``room_id``, the room's page at
+        ``GET /api/v1/graph/rooms/{room}/stories/{id}``.
+
+        404 when no item of the story is visible (or for the reasons :meth:`graph_stories` gives).
+        """
+        story = quote(story_id, safe="")
+        if room_id is None:
+            return self._get_object(f"/api/v1/graph/stories/{story}")
+        return self._get_object(f"/api/v1/graph/rooms/{quote(room_id, safe='')}/stories/{story}")
+
     def graph_catalog(self, catalog_id: str, *, history: bool = False) -> dict[str, Any]:
         """``GET /api/v1/graph/catalog/{id}``: a catalog entry and the caller's entities on it."""
         q = urlencode({"history": "true" if history else "false"})
