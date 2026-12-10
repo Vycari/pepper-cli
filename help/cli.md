@@ -158,7 +158,7 @@ ever want to look back at a specific conversation in detail.
   you have not opened yet. `--mine` shows only the ones you opened, and
   `--limit` sets how many. `pepper graph story <id>` shows one story: every
   item in it from your feeds, the people and organisations it is about, and
-  whether you follow them. When two stories turn out to be one, the old id
+  which of them are already in your graph. When two stories turn out to be one, the old id
   still works and shows the story it became.
 <!-- /rollout -->
 <!-- rollout: entity-graph-rooms -->
