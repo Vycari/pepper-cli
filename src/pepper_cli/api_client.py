@@ -3250,6 +3250,25 @@ class ApiClient:
         """``GET /api/v1/graph/meetings/upcoming``: the next meetings, each with attendee cards."""
         return self._get_object(f"/api/v1/graph/meetings/upcoming?{urlencode({'limit': limit})}")
 
+    def graph_person(self, entity_id: str, *, reveal: bool = False) -> dict[str, Any]:
+        """``GET /api/v1/graph/people/{id}``: one of the caller's people, as the People page shows.
+
+        A sensitive person comes back with ``withheld`` set and only the header and upcoming
+        meetings unless ``reveal``. 404 for an id that is not the caller's person, or either the
+        ``entity-graph`` or the ``people-page`` rollout not reaching the caller.
+        """
+        q = urlencode({"reveal": "true" if reveal else "false"})
+        return self._get_object(f"/api/v1/graph/people/{quote(entity_id, safe='')}?{q}")
+
+    def graph_person_activity(
+        self, entity_id: str, *, cursor: str | None = None, reveal: bool = False
+    ) -> dict[str, Any]:
+        """``GET /api/v1/graph/people/{id}/activity``: ten of a person's mail, meetings and room
+        messages, newest first. ``next_cursor`` pages; 422 for a cursor the server rejects."""
+        params = {"reveal": "true" if reveal else "false", **({"cursor": cursor} if cursor else {})}
+        person = quote(entity_id, safe="")
+        return self._get_object(f"/api/v1/graph/people/{person}/activity?{urlencode(params)}")
+
     def graph_entity(self, entity_id: str, *, history: bool = False) -> dict[str, Any]:
         """``GET /api/v1/graph/entities/{id}``: one of the caller's entities with its edges.
 

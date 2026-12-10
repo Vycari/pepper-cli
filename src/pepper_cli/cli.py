@@ -1500,6 +1500,38 @@ def _build_parser(
     p.set_defaults(handler=cmd_graph_upcoming)
     p = add_graph_verb(
         sub_graph,
+        "person",
+        help="One of your people: addresses, tie, upcoming meetings, projects, rooms and notes.",
+        description=(
+            "A person's page, the same one the People page shows. A sensitive person shows only "
+            "the header and upcoming meetings unless you pass --reveal. Needs the people-page "
+            "rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument("entity_id", metavar="ID", help="A person's id (see 'graph list').")
+    p.add_argument(
+        "--reveal", action="store_true", help="Show the rest of a person marked sensitive."
+    )
+    p.set_defaults(handler=cmd_graph_person)
+    p = add_graph_verb(
+        sub_graph,
+        "activity",
+        help="A person's mail, meetings and room messages, newest first, ten at a time.",
+        description=(
+            "Your mail, meetings and room messages with one person, newest first, ten at a time. "
+            "Subjects and titles are read live from your accounts and are blank when they could "
+            "not be read in time. Needs the people-page rollout."
+        ),
+        parents=[_json_parent, _before_parent],
+    )
+    p.add_argument("entity_id", metavar="ID", help="A person's id (see 'graph list').")
+    p.add_argument(
+        "--reveal", action="store_true", help="Show the activity of a person marked sensitive."
+    )
+    p.set_defaults(handler=cmd_graph_activity)
+    p = add_graph_verb(
+        sub_graph,
         "entity",
         help="One of your entities: its edges by type, and its catalog entry.",
         description=(
@@ -11874,6 +11906,74 @@ def cmd_graph_people(args: argparse.Namespace) -> int:
         return 0
 
     return _run_personal(args, run, _report_graph_error)
+
+
+def _report_graph_person_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
+    """A person read 404s for an id that is not one of your people, the ``entity-graph`` or
+    ``people-page`` rollout not reaching the account, or an older server; 422 is a bad cursor."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "Not found: that id is not one of your people, the People page is not available "
+            "for your account, or this server is too old.",
+            status=404,
+        )
+        return 1
+    if exc.status == 422:
+        _emit_error(
+            args,
+            "usage",
+            "The server rejected that cursor; pass a next_before value an earlier call printed.",
+            status=422,
+        )
+        return 2
+    return _fail_api(args, exc)
+
+
+def _graph_person_id(args: argparse.Namespace) -> str | None:
+    """``ID`` stripped, or ``None`` after reporting a blank one (the caller exits 2)."""
+    entity_id = args.entity_id.strip()
+    if not entity_id:
+        _emit_error(args, "usage", "ID must not be blank.")
+        return None
+    return entity_id
+
+
+def cmd_graph_person(args: argparse.Namespace) -> int:
+    """``pepper graph person ID [--reveal] [--json]``: ``GET /api/v1/graph/people/{id}``."""
+    if (entity_id := _graph_person_id(args)) is None:
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_person(entity_id, reveal=args.reveal)
+        return _graph_page(args, body, "person", lambda: graph_view.person_page(body))
+
+    return _run_personal(args, run, _report_graph_person_error)
+
+
+def cmd_graph_activity(args: argparse.Namespace) -> int:
+    """``pepper graph activity ID [--before CURSOR] [--reveal] [--json]``:
+    ``GET /api/v1/graph/people/{id}/activity``."""
+    if (entity_id := _graph_person_id(args)) is None:
+        return 2
+    cursor = (args.before or "").strip() or None
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_person_activity(entity_id, cursor=cursor, reveal=args.reveal)
+        rows = body.get("rows") or []
+        _emit_list(
+            rows,
+            args,
+            lambda: graph_view.activity(body),
+            body.get("next_cursor"),
+            status=body.get("status"),
+            withheld=bool(body.get("withheld")),
+            titles_status=body.get("titles_status"),
+        )
+        return 0
+
+    return _run_personal(args, run, _report_graph_person_error)
 
 
 def cmd_graph_brief(args: argparse.Namespace) -> int:

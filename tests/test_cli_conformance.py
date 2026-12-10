@@ -162,6 +162,9 @@ VERBS = frozenset(
         # `graph upcoming` is the next meetings the graph holds: a bounded list, but of
         # meetings, which `graph list` (people) is not.
         "upcoming",
+        # `graph person ID` reads one person's page (the People page); its pair, `graph activity
+        # ID`, is the person's mail, meetings and room messages, paged like any `activity`.
+        "person",
         # `graph entity` and `graph catalog` read one page by id: the entity page and the shared
         # catalog entry, which are the graph's two kinds of object (not a `show` of a list row).
         "entity",
@@ -267,6 +270,8 @@ ROOM_NA = {
             "household-remove",
             "household-dissolve",
             "me",
+            "person",
+            "activity",
         )
     },
     "brief": "your own morning brief; the server exposes no room's brief to a PAT here",
@@ -883,6 +888,37 @@ ROUTES: dict[str, object] = {
     "/api/v1/graph/suggestions": {"suggestions": []},
     "/api/v1/graph/households": {"households": []},
     "/api/v1/graph/me": {"marks": []},
+    "/api/v1/graph/people/p1": {
+        "status": "ok",
+        "person": {
+            "entity_id": "p1",
+            "requested_id": "p1",
+            "name": "Casey",
+            "sensitive": False,
+            "withheld": False,
+            "addresses": [],
+            "organisation": None,
+            "band": None,
+            "band_label": "",
+            "trend": None,
+            "is_new": False,
+            "last_contact": None,
+            "last_contact_channel": None,
+            "upcoming": [],
+            "projects": [],
+            "mentioned_in": [],
+            "suggestion": None,
+            "rooms": [],
+            "rooms_status": "ok",
+        },
+    },
+    "/api/v1/graph/people/p1/activity": {
+        "status": "ok",
+        "withheld": False,
+        "rows": [],
+        "next_cursor": None,
+        "titles_status": "none",
+    },
     "/api/v1/graph/entities/e1": {
         "status": "ok",
         "entity": {
@@ -1405,6 +1441,8 @@ JSON_CASES: dict[str, list[str]] = {
     "graph household-remove": ["graph", "household-remove", "h1"],
     "graph household-dissolve": ["graph", "household-dissolve", "h1"],
     "graph me": ["graph", "me"],
+    "graph person": ["graph", "person", "p1"],
+    "graph activity": ["graph", "activity", "p1"],
     "todos list": ["todos", "list"],
     "rooms list": ["rooms", "list"],
     "rooms show": ["rooms", "show", _G],

@@ -151,6 +151,16 @@ ever want to look back at a specific conversation in detail.
   found, you may not be in that room, the room may not have this yet, or the id
   is not in the room's graph.
 <!-- /rollout -->
+<!-- rollout: people-page -->
+- **One person's page:** `pepper graph person <id>` shows what the People page
+  shows for one person: their addresses and organisation, how close you are and
+  whether that has changed in the past year, meetings in the next 30 days,
+  shared projects and rooms, notes that mention them, and any "same person?"
+  question Pepper has about them. `pepper graph activity <id>` lists your mail,
+  meetings and room messages with them, newest first, ten at a time; it prints
+  a `--before` value to see the next ten. A person you marked sensitive shows
+  only their name and upcoming meetings until you add `--reveal`.
+<!-- /rollout -->
 <!-- rollout: entity-graph -->
 - **Joining the same person twice:** `pepper graph duplicates` lists people who
   look like one person. `pepper graph merge <from id> <into id>` joins two of
