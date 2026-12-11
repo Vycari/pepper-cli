@@ -108,3 +108,26 @@ def test_escaped_backticks_open_no_code_span() -> None:
     done = note_images.rewrite("\\` ![x](chart.svg) \\` and `real`", uploads)
     assert "![x](/artifacts/abc/raw)" in done.body
     assert done.replaced == 1
+
+
+def test_many_code_spans_and_references_do_not_rescan_every_span(monkeypatch) -> None:
+    calls = 0
+    real_bisect_right = note_images.bisect_right
+
+    def counted(starts, position):
+        nonlocal calls
+        calls += 1
+        return real_bisect_right(starts, position)
+
+    monkeypatch.setattr(note_images, "bisect_right", counted)
+    count = 500
+    body = "\n\n".join(f"`code {i}` and ![x](images/chart{i}.png)" for i in range(count))
+    uploads = [
+        note_images.Uploaded(filename=f"chart{i}.png", artifact_id=f"a{i}") for i in range(count)
+    ]
+
+    done = note_images.rewrite(body, uploads)
+
+    assert done.replaced == count
+    assert done.unreferenced == ()
+    assert 0 < calls <= 4 * count

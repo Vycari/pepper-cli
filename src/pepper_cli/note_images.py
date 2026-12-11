@@ -14,6 +14,7 @@ whose file name matches an uploaded file, and leaves everything else exactly as 
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from urllib.parse import unquote
@@ -109,13 +110,33 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _skip(match: re.Match[str], code: list[tuple[int, int]]) -> bool:
+class _CodeSpans:
+    """The code spans of one note, ready for a position lookup.
+
+    Spans are sorted and merged once, then a position is found by binary search, so a
+    note with many spans and many references does not rescan every span per reference.
+    """
+
+    __slots__ = ("_ends", "_starts")
+
+    def __init__(self, spans: list[tuple[int, int]]) -> None:
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted(spans):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        self._starts = [start for start, _ in merged]
+        self._ends = [end for _, end in merged]
+
+    def contains(self, position: int) -> bool:
+        index = bisect_right(self._starts, position) - 1
+        return index >= 0 and position < self._ends[index]
+
+
+def _skip(match: re.Match[str], code: _CodeSpans) -> bool:
     """A match inside code, or after an escaping backslash, is text, not a picture."""
-    return _in_code(match.start(), code) or _escaped(match.string, match.start())
-
-
-def _in_code(position: int, spans: list[tuple[int, int]]) -> bool:
-    return any(start <= position < end for start, end in spans)
+    return code.contains(match.start()) or _escaped(match.string, match.start())
 
 
 def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
@@ -126,7 +147,7 @@ def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
     uploaded is left as it is.
     """
     by_name = {_key(u.filename): u for u in uploads}
-    code = _code_spans(body)
+    code = _CodeSpans(_code_spans(body))
     used: set[str] = set()
     count = 0
 
@@ -159,7 +180,7 @@ def rewrite(body: str, uploads: list[Uploaded]) -> Rewrite:
     # Embeds first, then images over the result, each against its own text's code
     # spans: an embed's replacement is a different length, so offsets move.
     out = _EMBED.sub(embed, body)
-    code = _code_spans(out)
+    code = _CodeSpans(_code_spans(out))
     out = _IMAGE.sub(image, out)
     missing = tuple(u for u in uploads if _key(u.filename) not in used)
     return Rewrite(body=out, replaced=count, unreferenced=missing)
