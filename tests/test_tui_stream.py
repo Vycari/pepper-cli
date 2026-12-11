@@ -230,6 +230,22 @@ def test_a_malformed_positioned_frame_is_skipped_and_the_stream_goes_on(sse) -> 
     assert fake.opens[1][1] == "5"
 
 
+def test_an_oversized_line_ends_the_connection_and_resumes_from_the_last_event(
+    sse, monkeypatch
+) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 512)
+    fake, api = sse
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(3), b"data: " + b"x" * 600]),
+        Connection([ts.HEARTBEAT]),
+    ]
+    rec = Recorder()
+    person = run_until_done(fake, api, rec, frames=1)
+    assert [f.id for f in rec.frames] == [3]
+    assert person.last_id == 3
+    assert fake.opens[1][1] == "3"
+
+
 def test_a_skipped_frame_falls_back_to_a_catch_up_without_its_own_handler(sse) -> None:
     fake, api = sse
     fake.scripts = [Connection([advanced(3), b"id: 4\nevent: message.created\n\n", advanced(5)])]

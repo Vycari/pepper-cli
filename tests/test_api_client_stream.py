@@ -454,6 +454,56 @@ def test_a_draft_names_its_account_only_when_there_are_several(accounts, shown) 
 # Frame size bound (chat stream)
 
 
+def test_bounded_lines_accepts_a_line_at_the_limit_and_rejects_one_over(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 10)
+    assert list(api_client._bounded_lines(iter(["a" * 10 + "\n"]))) == ["a" * 10]
+    with pytest.raises(api_client.ApiError) as raised:
+        list(api_client._bounded_lines(iter(["a" * 11 + "\n"])))
+    assert raised.value.status == 200
+    assert "line larger than 10 bytes" in str(raised.value)
+
+
+def test_bounded_lines_handles_crlf_and_a_cr_at_a_chunk_boundary() -> None:
+    assert list(api_client._bounded_lines(iter(["a\r", "\nb\r\nc"]))) == ["a", "b", "c"]
+    assert list(api_client._bounded_lines(iter(["a\r", "b"]))) == ["a", "b"]
+
+
+def test_bounded_lines_stops_a_never_ending_line_after_the_limit(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 64)
+    consumed = 0
+
+    def chunks():
+        nonlocal consumed
+        while True:
+            consumed += 1
+            yield "x" * 16
+
+    with pytest.raises(api_client.ApiError):
+        list(api_client._bounded_lines(chunks()))
+    assert consumed == 5
+
+
+def test_the_bounded_reader_keeps_a_multiline_event_intact() -> None:
+    body = 'event: answer\r\ndata: {"a":\r\ndata: 1}\r\n\r\n'
+    events = list(_iter_sse_events(api_client._bounded_lines(iter([body]))))
+    assert [(e.kind, e.payload) for e in events] == [("answer", {"a": 1})]
+
+
+def test_chat_parser_bounds_a_single_line(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 10)
+    with pytest.raises(api_client.ApiError) as raised:
+        list(_iter_sse_events(iter(["data: " + "x" * 5, ""])))
+    assert "line larger than 10 bytes" in str(raised.value)
+
+
+def test_chat_parser_bounds_the_fields_in_a_frame(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_FIELDS", 2)
+    assert len(list(_iter_sse_events(iter(["event: answer", "data: {}", ""])))) == 1
+    with pytest.raises(api_client.ApiError) as raised:
+        list(_iter_sse_events(iter(["event: answer", "data: {}", "retry: 1", ""])))
+    assert "more than 2 fields" in str(raised.value)
+
+
 def test_chat_parser_accepts_a_frame_at_the_limit_and_rejects_one_over(monkeypatch) -> None:
     monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 40)
     exact = "data: " + '{"k":"' + "x" * (40 - 1 - 6 - 8) + '"}'
@@ -484,3 +534,25 @@ def test_chat_parser_size_resets_between_frames(monkeypatch) -> None:
     monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 40)
     body = ("event: a\ndata: " + '{"k":1}' + "\n\n") * 20
     assert len(list(_iter_sse_events(iter(body.split("\n"))))) == 20
+
+
+def test_chat_stream_rejects_an_oversized_line_through_the_client(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 32)
+    body = _frame("model_thought", '{"text": "ok"}') + "data: " + "x" * 40 + "\n\n"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    seen: list[api_client.StreamEvent] = []
+    with (
+        api_client.ApiClient(
+            server_url="http://example.com",
+            token=SecretStr("pep_pat_abc"),
+            client=_mock(handler),
+        ) as api,
+        pytest.raises(api_client.ApiError) as raised,
+    ):
+        seen.extend(api.chat_send_stream("hi"))
+
+    assert [e.kind for e in seen] == ["model_thought"]
+    assert "line larger than 32 bytes" in str(raised.value)
