@@ -9,6 +9,8 @@ short-circuit on non-2xx before yielding anything.
 
 from __future__ import annotations
 
+import time
+
 import httpx
 import pytest
 
@@ -454,18 +456,41 @@ def test_a_draft_names_its_account_only_when_there_are_several(accounts, shown) 
 # Frame size bound (chat stream)
 
 
-def test_bounded_lines_accepts_a_line_at_the_limit_and_rejects_one_over(monkeypatch) -> None:
+def test_bounded_lines_accepts_a_line_at_the_limit_and_marks_one_over(monkeypatch) -> None:
     monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 10)
     assert list(api_client._bounded_lines(iter(["a" * 10 + "\n"]))) == ["a" * 10]
-    with pytest.raises(api_client.ApiError) as raised:
-        list(api_client._bounded_lines(iter(["a" * 11 + "\n"])))
-    assert raised.value.status == 200
-    assert "line larger than 10 bytes" in str(raised.value)
+    (over,) = list(api_client._bounded_lines(iter(["a" * 11 + "\n"])))
+    assert isinstance(over, api_client._OversizedLine)
+    assert over.bytes == 11
+
+
+def test_bounded_lines_yields_an_oversized_line_and_later_lines(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 8)
+    first, second = list(api_client._bounded_lines(iter(["x" * 12 + "\nnext\n"])))
+    assert isinstance(first, api_client._OversizedLine) and first.bytes == 12
+    assert second == "next"
 
 
 def test_bounded_lines_handles_crlf_and_a_cr_at_a_chunk_boundary() -> None:
     assert list(api_client._bounded_lines(iter(["a\r", "\nb\r\nc"]))) == ["a", "b", "c"]
     assert list(api_client._bounded_lines(iter(["a\r", "b"]))) == ["a", "b"]
+
+
+def test_bounded_lines_handles_mixed_newlines_in_one_chunk() -> None:
+    assert list(api_client._bounded_lines(iter(["a\nb\r\nc\rd\n"]))) == ["a", "b", "c", "d"]
+
+
+def test_bounded_lines_splits_a_large_lf_only_chunk_in_linear_time() -> None:
+    lines = [f"data: {i}" for i in range(50_000)]
+    started = time.monotonic()
+    out = list(api_client._bounded_lines(iter(["\n".join(lines) + "\n"])))
+    elapsed = time.monotonic() - started
+    assert len(out) == 50_000
+    assert out[0] == "data: 0" and out[-1] == "data: 49999"
+    # The old splitter searched for both CR and LF from every line start, so an LF-only
+    # chunk rescanned the rest of the chunk for CR once per line (quadratic). A single
+    # regex pass stays far below this bound; it only has to catch that regression.
+    assert elapsed < 5.0
 
 
 def test_bounded_lines_stops_a_never_ending_line_after_the_limit(monkeypatch) -> None:
@@ -476,7 +501,7 @@ def test_bounded_lines_stops_a_never_ending_line_after_the_limit(monkeypatch) ->
         nonlocal consumed
         while True:
             consumed += 1
-            yield "x" * 16
+            yield "x" * 32
 
     with pytest.raises(api_client.ApiError):
         list(api_client._bounded_lines(chunks()))
@@ -487,6 +512,13 @@ def test_the_bounded_reader_keeps_a_multiline_event_intact() -> None:
     body = 'event: answer\r\ndata: {"a":\r\ndata: 1}\r\n\r\n'
     events = list(_iter_sse_events(api_client._bounded_lines(iter([body]))))
     assert [(e.kind, e.payload) for e in events] == [("answer", {"a": 1})]
+
+
+def test_chat_stream_refuses_an_oversized_line_from_the_bounded_reader(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 8)
+    with pytest.raises(api_client.ApiError) as raised:
+        list(_iter_sse_events(api_client._bounded_lines(iter(["x" * 20 + "\n"]))))
+    assert "line larger than 8 bytes" in str(raised.value)
 
 
 def test_chat_parser_bounds_a_single_line(monkeypatch) -> None:

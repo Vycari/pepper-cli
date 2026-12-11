@@ -7697,8 +7697,10 @@ def _kind_list(value: str) -> frozenset[str]:
 
 def _report_skipped_frame(frame: api_client.FeedFrame) -> None:
     """Say on stderr that the watch skipped a frame it could not read (stdout stays one line
-    per event). The cursor still moves past it, so the watch goes on instead of reconnecting
-    into the same frame forever."""
+    per event). The cursor moves past it when it carries a position, so the watch goes on
+    instead of reconnecting into the same frame forever. A line or field overflow carries no
+    position (its payload was never read), so the cursor stays put and a later event moves it.
+    """
     where = f" at position {frame.id}" if frame.id is not None else ""
     render.warning(
         f"Skipped an unreadable {frame.kind[:80]!r} frame{where} ({frame.malformed}); it was not "
@@ -8151,8 +8153,9 @@ def cmd_rooms_watch(args: argparse.Namespace) -> int:
                             problem = str(frame.payload.get("error", "error"))
                             break
                         if frame.malformed is not None:
-                            # Unreadable: nothing is printed, but the cursor moves past it, or
-                            # every reconnect would resume before it and stall on it again.
+                            # Unreadable: nothing is printed. Move past a positioned frame, or
+                            # every reconnect would resume before it and stall on it again; a
+                            # line or field overflow has no position, so the cursor stays put.
                             _report_skipped_frame(frame)
                             if frame.id is None:
                                 continue
@@ -8756,8 +8759,9 @@ def _follow_scoped_watch(
                         scope = seen
                         continue
                     if frame.malformed is not None:
-                        # Unreadable: nothing is printed (its scope cannot be checked either),
-                        # but the cursor moves past it so a reconnect does not stall on it.
+                        # Unreadable: nothing is printed (its scope cannot be checked either).
+                        # Move past a positioned frame so a reconnect does not stall on it; a
+                        # line or field overflow has no position, so the cursor stays put.
                         _report_skipped_frame(frame)
                         if frame.id is None:
                             continue

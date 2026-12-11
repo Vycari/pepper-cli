@@ -704,25 +704,31 @@ def test_a_feed_frame_at_the_size_limit_passes_and_one_over_fails(monkeypatch):
     assert (over.payload, over.malformed) == ({}, "frame larger than 64 bytes")
 
 
-def test_a_feed_line_at_the_limit_passes_and_one_over_fails(monkeypatch):
+def test_a_feed_line_at_the_limit_passes_and_one_over_is_skipped_without_a_position(
+    monkeypatch,
+):
     monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 32)
     exact = "data: {}" + " " * (32 - len("data: {}"))
     (fits,) = _frames_of(exact + "\n\n")
     assert fits.kind == "message" and fits.malformed is None
-    with pytest.raises(api_client.ApiError) as raised:
-        _frames_of(exact + " \n\n")
-    assert raised.value.status == 200
-    assert "line larger than 32 bytes" in str(raised.value)
+    (over,) = _frames_of(exact + " \n\n")
+    assert (over.id, over.payload, over.malformed) == (
+        None,
+        {},
+        "line larger than 32 bytes",
+    )
 
 
-def test_a_feed_frame_with_too_many_fields_is_refused(monkeypatch):
+def test_a_feed_frame_with_too_many_fields_is_skipped_without_a_position(monkeypatch):
     monkeypatch.setattr(api_client, "MAX_SSE_FIELDS", 3)
     (fits,) = _frames_of('id: 7\nevent: message.created\ndata: {"id":7}\n\n')
     assert (fits.id, fits.malformed) == (7, None)
-    with pytest.raises(api_client.ApiError) as raised:
-        _frames_of('id: 7\nevent: message.created\ndata: {"id":7}\nretry: 1\n\n')
-    assert raised.value.status == 200
-    assert "frame has more than 3 fields" in str(raised.value)
+    (over,) = _frames_of('id: 7\nevent: message.created\ndata: {"id":7}\nretry: 1\n\n')
+    assert (over.id, over.payload, over.malformed) == (
+        None,
+        {},
+        "frame has more than 3 fields",
+    )
 
 
 def test_many_small_data_lines_cannot_grow_a_frame_without_bound(monkeypatch):
@@ -776,22 +782,25 @@ def test_an_oversized_frame_is_skipped_by_position_and_the_stream_goes_on(monkey
     ]
 
 
-def test_an_oversized_line_ends_the_feed_after_the_frames_it_read(monkeypatch):
+def test_an_oversized_line_is_skipped_and_the_feed_goes_on(monkeypatch):
     monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 32)
-    body = 'id: 7\nevent: message.created\ndata: {"id":7}\n\n' + "data: " + "x" * 40
-    frames: list[FeedFrame] = []
-    with (
-        _api(lambda _r: httpx.Response(200, text=body)) as api,
-        pytest.raises(api_client.ApiError) as raised,
-    ):
-        frames.extend(api.watch_agent_events())
-    assert [f.id for f in frames] == [7]
-    assert "line larger than 32 bytes" in str(raised.value)
+    body = (
+        'id: 7\nevent: message.created\ndata: {"id":7}\n\n'
+        "id: 8\nevent: message.created\ndata: " + "x" * 40 + "\n\n"
+        'id: 9\nevent: message.created\ndata: {"id":9}\n\n'
+    )
+    frames = list(api_client._iter_feed_frames(iter(body.splitlines())))
+    assert [(f.kind, f.id, f.malformed) for f in frames] == [
+        ("message.created", 7, None),
+        ("message.created", None, "line larger than 32 bytes"),
+        ("message.created", 9, None),
+    ]
 
 
-def _parsed_watch(monkeypatch, body: str) -> list[dict[str, int | None]]:
-    """``rooms watch`` against the real feed parser: the first connection serves ``body``, the
-    second stops the run (as Ctrl-C would)."""
+def _parsed_watch(monkeypatch, body: str | list[str]) -> list[dict[str, int | None]]:
+    """``rooms watch`` against the real feed parser: one connection per body, then stop the
+    run (as Ctrl-C would)."""
+    bodies = [body] if isinstance(body, str) else list(body)
     calls: list[dict[str, int | None]] = []
 
     class FakeApi:
@@ -806,44 +815,81 @@ def _parsed_watch(monkeypatch, body: str) -> list[dict[str, int | None]]:
 
         def watch_agent_events(self, *, since=0, last_event_id=None, start=None, **_kw):
             calls.append({"since": since, "last_event_id": last_event_id})
-            if len(calls) > 1:
+            if len(calls) > len(bodies):
                 raise KeyboardInterrupt
-            yield from api_client._iter_feed_frames(iter(body.splitlines()))
+            yield from api_client._iter_feed_frames(iter(bodies[len(calls) - 1].splitlines()))
 
     monkeypatch.setattr(api_client, "ApiClient", FakeApi)
     monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
     return calls
 
 
-def test_an_oversized_line_ends_the_connection_and_leaves_the_cursor(monkeypatch, capsys, tmp_path):
+def test_an_oversized_positioned_line_is_skipped_and_the_cursor_advances(
+    monkeypatch, capsys, tmp_path
+):
+    """VR-aac1dcb0: raising on the oversized line made every reconnect replay the same
+    positioned frame, so later events never arrived. The frame is skipped without committing
+    its id, and the next valid event moves the cursor on."""
     monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 64)
-    body = 'id: 3\nevent: message.created\ndata: {"id":3}\n\n' + "data: " + "x" * 80
-    calls = _parsed_watch(monkeypatch, body)
-    cursor_file = tmp_path / "cursor"
-
-    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
-
-    out, _err = capsys.readouterr()
-    assert [json.loads(line)["id"] for line in out.splitlines()] == [3]
-    assert cursor_file.read_text().strip() == "3"
-    assert calls[1]["last_event_id"] == 3
-
-
-def test_a_field_flood_ends_the_connection_and_leaves_the_cursor(monkeypatch, capsys, tmp_path):
-    monkeypatch.setattr(api_client, "MAX_SSE_FIELDS", 3)
     body = (
         'id: 3\nevent: message.created\ndata: {"id":3}\n\n'
-        'id: 4\nevent: message.created\ndata: {"id":4}\nretry: 1\n\n'
+        "id: 4\nevent: message.created\ndata: " + "x" * 80 + "\n\n"
+        'id: 5\nevent: message.created\ndata: {"id":5}\n\n'
     )
     calls = _parsed_watch(monkeypatch, body)
     cursor_file = tmp_path / "cursor"
 
     assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
 
+    out, err = capsys.readouterr()
+    assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3, 5]
+    assert "Skipped an unreadable 'message.created' frame (line larger than 64 bytes)" in err
+    assert cursor_file.read_text().strip() == "5"
+    # The oversized frame's id was never committed; the next connection resumes after 5.
+    assert calls[1]["last_event_id"] == 5
+
+
+def test_an_oversized_line_is_skipped_across_reconnects_without_a_replay_loop(
+    monkeypatch, capsys, tmp_path
+):
+    """The server replays the oversized frame after the drop: it is skipped again from the
+    previous cursor, and the later valid event still arrives."""
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 64)
+    oversized = "id: 4\nevent: message.created\ndata: " + "x" * 80 + "\n\n"
+    bodies = [
+        'id: 3\nevent: message.created\ndata: {"id":3}\n\n' + oversized,
+        oversized + 'id: 5\nevent: message.created\ndata: {"id":5}\n\n',
+    ]
+    calls = _parsed_watch(monkeypatch, bodies)
+    cursor_file = tmp_path / "cursor"
+
+    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
+
     out, _err = capsys.readouterr()
-    assert [json.loads(line)["id"] for line in out.splitlines()] == [3]
-    assert cursor_file.read_text().strip() == "3"
-    assert calls[1]["last_event_id"] == 3
+    assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3, 5]
+    assert cursor_file.read_text().strip() == "5"
+    # Resumed from 3, not from the rejected frame's 4, then again from 5.
+    assert [c["last_event_id"] for c in calls] == [None, 3, 5]
+    assert len(calls) == 3
+
+
+def test_a_field_flood_is_skipped_and_the_cursor_advances(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(api_client, "MAX_SSE_FIELDS", 3)
+    body = (
+        'id: 3\nevent: message.created\ndata: {"id":3}\n\n'
+        'id: 4\nevent: message.created\ndata: {"id":4}\nretry: 1\n\n'
+        'id: 5\nevent: message.created\ndata: {"id":5}\n\n'
+    )
+    calls = _parsed_watch(monkeypatch, body)
+    cursor_file = tmp_path / "cursor"
+
+    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
+
+    out, err = capsys.readouterr()
+    assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3, 5]
+    assert "Skipped an unreadable 'message.created' frame (frame has more than 3 fields)" in err
+    assert cursor_file.read_text().strip() == "5"
+    assert calls[1]["last_event_id"] == 5
 
 
 def test_a_malformed_positioned_frame_is_skipped_and_the_watch_goes_on(

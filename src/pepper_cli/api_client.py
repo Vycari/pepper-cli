@@ -546,13 +546,16 @@ class FeedFrame:
     of the first two is a valid ``Last-Event-ID`` to resume after.
 
     ``malformed`` is ``None`` on every frame the parser could read. On a frame it could not
-    (data that is not a JSON object, a malformed ``id:``, a position with no data, or a frame
-    past :data:`MAX_SSE_FRAME_BYTES`) it is a short, payload-free description of the problem,
-    ``payload`` is empty and ``id`` is the frame's position when one could be read. The frame
-    is never an event: a caller moves its cursor past ``id`` (when there is one), says that it
-    skipped a frame, and delivers nothing from it. Skipping it, rather than failing the
-    connection, is what keeps one bad frame from stalling a watch: a reconnect would resume
-    before it and read it again, forever.
+    (data that is not a JSON object, a malformed ``id:``, a position with no data, a line past
+    :data:`MAX_SSE_LINE_BYTES`, a frame with more than :data:`MAX_SSE_FIELDS` fields, or a
+    frame past :data:`MAX_SSE_FRAME_BYTES`) it is a short, payload-free description of the
+    problem, ``payload`` is empty and ``id`` is the frame's position when one could be read.
+    A line or field overflow hands over no position even when the frame carried an ``id:``,
+    because its payload was never read: committing that id would skip an event the caller
+    never saw. The frame is never an event: a caller moves its cursor past ``id`` (when there
+    is one), says that it skipped a frame, and delivers nothing from it. Skipping it, rather
+    than failing the connection, is what keeps one bad frame from stalling a watch: a
+    reconnect would resume before it and read it again, forever.
     """
 
     kind: str
@@ -6560,9 +6563,26 @@ MAX_SSE_LINE_BYTES = 1024 * 1024
 #: The most fields (``event:``, ``data:``, ``id:``, ``retry:`` or an unknown field) one SSE
 #: frame may carry (1000, far above any frame the server sends). The frame byte cap alone
 #: still lets a hostile frame make the parser build a huge list of tiny lines; past this many
-#: fields both parsers raise :class:`ApiError`, ending the connection before any position in
-#: that frame can be committed, so the caller resumes from its last delivered event.
+#: fields the chat parser raises, and the feed parser hands the frame on as malformed with no
+#: position, so the watch warns, keeps its last committed cursor and carries on to later
+#: events instead of reconnecting into the same frame forever.
 MAX_SSE_FIELDS = 1000
+
+
+@dataclass(frozen=True)
+class _OversizedLine:
+    """A line past :data:`MAX_SSE_LINE_BYTES`, drained without being retained.
+
+    ``bytes`` is how much of the line was read before its line ending, capped at twice the
+    limit; the feed parser counts it toward the frame so a frame of oversized lines still
+    meets the frame cap.
+    """
+
+    bytes: int
+
+
+#: SSE ends a line with CR, LF or CRLF. One scan per chunk keeps splitting linear.
+_SSE_LINE_END = _re.compile(r"\r\n|\r|\n")
 
 
 def _stream_problem(what: str, body: str = "") -> ApiError:
@@ -6571,30 +6591,63 @@ def _stream_problem(what: str, body: str = "") -> ApiError:
     return ApiError(status=200, body=body[:200], detail=f"malformed event stream: {what}")
 
 
-def _bounded_lines(chunks: Iterator[str]) -> Iterator[str]:
-    """Split decoded text chunks into SSE lines, refusing a line past
-    :data:`MAX_SSE_LINE_BYTES`.
+def _bounded_lines(chunks: Iterator[str]) -> Iterator[str | _OversizedLine]:
+    """Split decoded text chunks into SSE lines, bounding each line's size.
 
     ``httpx.Response.iter_lines`` buffers a whole line before yielding it, so a line that
-    never ends grows for as long as the connection lives. This reader keeps at most the
-    current line's bound and raises as soon as another piece would pass it, so the caller gets
-    :class:`ApiError` instead of unbounded memory. SSE ends a line with CR, LF or CRLF, so a
-    bare CR ends one here too, and a CR at the end of a chunk does not start the next line when
-    the next chunk opens with LF. A line of exactly the limit is accepted, and a final line
-    with no line ending is yielded at end of input as before.
+    never ends grows for as long as the connection lives. This reader keeps at most
+    :data:`MAX_SSE_LINE_BYTES` of the current line. A line that passes the bound is drained
+    without being kept and yielded as :class:`_OversizedLine`, so the feed parser can skip
+    that frame and carry on; one that has not ended after as much again raises
+    :class:`ApiError`, so a stream that never ends a line cannot be read forever.
+
+    SSE ends a line with CR, LF or CRLF. One scan per chunk keeps splitting linear in the
+    chunk size, and a CR at the end of a chunk does not start the next line when the next
+    chunk opens with LF. A line of exactly the limit is accepted, and a final line with no
+    line ending is yielded at end of input as before.
     """
     pending: list[str] = []
     pending_bytes = 0
+    oversized = False
+    discarded = 0
     skip_lf = False
 
-    def append(text: str, size: int) -> int:
+    def add(text: str) -> None:
+        nonlocal pending_bytes, oversized, discarded
         if not text:
-            return size
-        size += len(text.encode("utf-8", "replace"))
-        if size > MAX_SSE_LINE_BYTES:
-            raise _stream_problem(f"line larger than {MAX_SSE_LINE_BYTES} bytes")
+            return
+        size = len(text.encode("utf-8", "replace"))
+        if oversized:
+            discarded += size
+            if discarded > 2 * MAX_SSE_LINE_BYTES:
+                raise _stream_problem(
+                    f"line larger than {MAX_SSE_LINE_BYTES} bytes did not end within "
+                    f"{MAX_SSE_LINE_BYTES} more"
+                )
+            return
+        total = pending_bytes + size
+        if total > MAX_SSE_LINE_BYTES:
+            oversized = True
+            discarded = total
+            pending.clear()
+            pending_bytes = 0
+            if discarded > 2 * MAX_SSE_LINE_BYTES:
+                raise _stream_problem(
+                    f"line larger than {MAX_SSE_LINE_BYTES} bytes did not end within "
+                    f"{MAX_SSE_LINE_BYTES} more"
+                )
+            return
         pending.append(text)
-        return size
+        pending_bytes = total
+
+    def take() -> str | _OversizedLine:
+        nonlocal pending_bytes, oversized, discarded
+        line: str | _OversizedLine = _OversizedLine(discarded) if oversized else "".join(pending)
+        pending.clear()
+        pending_bytes = 0
+        oversized = False
+        discarded = 0
+        return line
 
     for chunk in chunks:
         if not chunk:
@@ -6604,32 +6657,16 @@ def _bounded_lines(chunks: Iterator[str]) -> Iterator[str]:
             skip_lf = False
             if chunk.startswith("\n"):
                 start = 1
-        while start < len(chunk):
-            newline = chunk.find("\n", start)
-            carriage = chunk.find("\r", start)
-            if carriage != -1 and (newline == -1 or carriage < newline):
-                pending_bytes = append(chunk[start:carriage], pending_bytes)
-                yield "".join(pending)
-                pending.clear()
-                pending_bytes = 0
-                if carriage + 1 == len(chunk):
-                    skip_lf = True
-                    start = len(chunk)
-                elif chunk[carriage + 1] == "\n":
-                    start = carriage + 2
-                else:
-                    start = carriage + 1
-            elif newline != -1:
-                pending_bytes = append(chunk[start:newline], pending_bytes)
-                yield "".join(pending)
-                pending.clear()
-                pending_bytes = 0
-                start = newline + 1
-            else:
-                pending_bytes = append(chunk[start:], pending_bytes)
-                start = len(chunk)
-    if pending:
-        yield "".join(pending)
+        for match in _SSE_LINE_END.finditer(chunk, start):
+            add(chunk[start : match.start()])
+            yield take()
+            start = match.end()
+            if match.group() == "\r" and match.start() == len(chunk) - 1:
+                skip_lf = True
+        if start < len(chunk):
+            add(chunk[start:])
+    if pending or oversized:
+        yield take()
 
 
 def _frame_size_after(size: int, line: str) -> int:
@@ -6640,7 +6677,7 @@ def _frame_size_after(size: int, line: str) -> int:
     return size
 
 
-def _iter_sse_events(lines: Iterator[str]) -> Iterator[StreamEvent]:
+def _iter_sse_events(lines: Iterator[str | _OversizedLine]) -> Iterator[StreamEvent]:
     r"""Parse a line-iterator into :class:`StreamEvent` frames.
 
     SSE wire format: each frame is one or more ``event:`` / ``data:``
@@ -6663,6 +6700,8 @@ def _iter_sse_events(lines: Iterator[str]) -> Iterator[StreamEvent]:
     size = 0
     fields = 0
     for line in lines:
+        if isinstance(line, _OversizedLine):
+            raise _stream_problem(f"line larger than {MAX_SSE_LINE_BYTES} bytes")
         if not line:
             # Blank line — end of frame. Emit if we have anything to
             # emit, then reset for the next frame.
@@ -6710,7 +6749,7 @@ def _iter_sse_events(lines: Iterator[str]) -> Iterator[StreamEvent]:
 _ID_OPTIONAL_KINDS = frozenset({"error", "scope"})
 
 
-def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
+def _iter_feed_frames(lines: Iterator[str | _OversizedLine]) -> Iterator[FeedFrame]:
     r"""Parse a line-iterator into :class:`FeedFrame`s.
 
     Unlike :func:`_iter_sse_events` this keeps the ``id:`` field, because the
@@ -6722,13 +6761,13 @@ def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
     ``scope`` frame), that has a position but no data, or that is larger than
     :data:`MAX_SSE_FRAME_BYTES` (one that runs on for as much again without ending raises
     :class:`ApiError`, status 200, so a stream that never ends a frame cannot be read forever
-    with nothing yielded). A line larger than :data:`MAX_SSE_LINE_BYTES` raises
-    :class:`ApiError` before its frame is built, so an unterminated line cannot be buffered
-    without bound. A frame with more than :data:`MAX_SSE_FIELDS` fields raises as well, before
-    any ``id`` in that frame is handed on, so the caller's last committed cursor stays put and
-    the next connection resumes there. Its ``id`` is the position when one could be read, so
-    the caller moves past a malformed frame and says it skipped it; raising instead would make
-    the caller reconnect from before it and meet it again on every connection.
+    with nothing yielded). A line larger than :data:`MAX_SSE_LINE_BYTES` or a frame with more
+    than :data:`MAX_SSE_FIELDS` fields is drained without keeping its payload and handed on
+    as malformed with no position, so the caller warns, keeps its last committed cursor and
+    reads on; a line that has not ended after as much again raises :class:`ApiError`. A frame
+    that can be checkpointed keeps its ``id`` in the malformed frame, so the caller moves past
+    it; the line and field overflows do not, because the frame was not read and committing its
+    id would skip an event the caller never saw.
     An unknown ``event:`` kind or ``retry:`` / unknown field is not malformed and
     passes through; an absent ``id:`` is fine too (control frames carry none, and
     callers skip an event they cannot checkpoint). An unreadable ``scope`` frame (no event, no
@@ -6739,6 +6778,8 @@ def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
     event_id: int | None = None
     bad_id = False
     oversize = False
+    bad_line = False
+    too_many_fields = False
     data_lines: list[str] = []
 
     def skipped(kind: str, problem: str) -> FeedFrame:
@@ -6747,6 +6788,26 @@ def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
     def build() -> FeedFrame | None:
         kind = event_type or "message"
         positioned = event_id is not None or kind == "cursor"
+        if bad_line:
+            if kind == "scope":
+                # Unreadable scope: empty, so scope confirmation fails closed.
+                return FeedFrame(kind=kind, id=None, payload={})
+            return FeedFrame(
+                kind=kind,
+                id=None,
+                payload={},
+                malformed=f"line larger than {MAX_SSE_LINE_BYTES} bytes",
+            )
+        if too_many_fields:
+            if kind == "scope":
+                # Unreadable scope: empty, so scope confirmation fails closed.
+                return FeedFrame(kind=kind, id=None, payload={})
+            return FeedFrame(
+                kind=kind,
+                id=None,
+                payload={},
+                malformed=f"frame has more than {MAX_SSE_FIELDS} fields",
+            )
         if oversize:
             if kind == "scope":
                 # Unreadable scope: empty, so scope confirmation fails closed.
@@ -6781,7 +6842,37 @@ def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
 
     size = 0
     fields = 0
-    for line in lines:
+
+    def skip_overlong(line_bytes: int) -> None:
+        """Count an over-limit line toward the frame without keeping it.
+
+        The frame is handed on as malformed with no position, so the caller warns, keeps its
+        last committed cursor and reads on. A frame that runs on past twice the frame cap
+        without ending still ends the connection, so it cannot be read forever.
+        """
+        nonlocal bad_line, data_lines, size, oversize, fields
+        bad_line = True
+        data_lines = []
+        fields += 1
+        size += line_bytes + 1
+        if size > 2 * MAX_SSE_FRAME_BYTES:
+            raise _stream_problem(
+                f"frame larger than {MAX_SSE_FRAME_BYTES} bytes did not end within "
+                f"{MAX_SSE_FRAME_BYTES} more"
+            )
+        if size > MAX_SSE_FRAME_BYTES and not oversize:
+            oversize = True
+            data_lines = []
+
+    for raw in lines:
+        if isinstance(raw, _OversizedLine):
+            skip_overlong(raw.bytes)
+            continue
+        line = raw
+        line_bytes = len(line.encode("utf-8", "replace"))
+        if line_bytes > MAX_SSE_LINE_BYTES:
+            skip_overlong(line_bytes)
+            continue
         if not line:
             frame = build()
             if frame is not None:
@@ -6791,13 +6882,13 @@ def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
                 event_id,
                 bad_id,
                 oversize,
+                bad_line,
+                too_many_fields,
                 data_lines,
                 size,
                 fields,
-            ) = (None, None, False, False, [], 0, 0)
+            ) = (None, None, False, False, False, False, [], 0, 0)
             continue
-        if len(line.encode("utf-8", "replace")) > MAX_SSE_LINE_BYTES:
-            raise _stream_problem(f"line larger than {MAX_SSE_LINE_BYTES} bytes")
         if line.startswith(":"):
             # ``: connected`` / ``: ping``: proof the connection is alive. The
             # text is kept so a caller can tell an accepted connection from one
@@ -6806,11 +6897,11 @@ def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
             continue
         fields += 1
         if fields > MAX_SSE_FIELDS:
-            # Refuse the frame before its ``id`` can reach the caller. A malformed frame
-            # with a position is deliberately skipped past, but a field flood must not move
-            # the cursor: the connection ends and the caller resumes from its last event.
-            raise _stream_problem(f"frame has more than {MAX_SSE_FIELDS} fields")
-        size += len(line.encode("utf-8", "replace")) + 1
+            # Stop buffering, but keep reading the frame's ``event:`` and ``id:`` so its
+            # kind is known. The frame is handed on without its id, so the cursor stays put.
+            too_many_fields = True
+            data_lines = []
+        size += line_bytes + 1
         if size > 2 * MAX_SSE_FRAME_BYTES:
             # Drained as far again past the limit and still no end of frame: a stream that
             # never sends its blank line would otherwise be read forever, yielding nothing, so
@@ -6829,7 +6920,7 @@ def _iter_feed_frames(lines: Iterator[str]) -> Iterator[FeedFrame]:
         if field_name == "event":
             event_type = value
         elif field_name == "data":
-            if not oversize:
+            if not oversize and not too_many_fields:
                 data_lines.append(value)
         elif field_name == "id":
             # An empty ``id:`` resets the id (SSE spec): no position, not a malformed one.

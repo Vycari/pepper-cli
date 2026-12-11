@@ -97,11 +97,16 @@ def sse() -> Iterator[tuple[FakeSse, api_client.ApiClient]]:
 class Recorder:
     frames: list[api_client.FeedFrame] = field(default_factory=list)
     live: list[bool] = field(default_factory=list)
+    skipped: list[api_client.FeedFrame] = field(default_factory=list)
+    report_skipped: bool = False
     resyncs: int = 0
 
     def handler(self) -> stream.StreamHandler:
         return stream.StreamHandler(
-            on_frame=self.frames.append, on_live=self.live.append, on_resync=self._resync
+            on_frame=self.frames.append,
+            on_live=self.live.append,
+            on_resync=self._resync,
+            on_skipped=self.skipped.append if self.report_skipped else None,
         )
 
     def _resync(self) -> None:
@@ -230,37 +235,57 @@ def test_a_malformed_positioned_frame_is_skipped_and_the_stream_goes_on(sse) -> 
     assert fake.opens[1][1] == "5"
 
 
-def test_an_oversized_line_ends_the_connection_and_resumes_from_the_last_event(
+def test_an_oversized_positioned_line_is_skipped_and_the_stream_goes_on(sse, monkeypatch) -> None:
+    """VR-aac1dcb0: raising on the oversized line made every reconnect replay the same
+    positioned frame, so the later event never arrived."""
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 512)
+    fake, api = sse
+    oversized = b"id: 4\nevent: message.created\ndata: " + b"x" * 600 + b"\n\n"
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(3), oversized, advanced(5)]),
+        Connection([ts.HEARTBEAT]),
+    ]
+    rec = Recorder(report_skipped=True)
+    person = run_until_done(fake, api, rec, frames=2)
+    assert [f.id for f in rec.frames] == [3, 5]
+    assert person.last_id == 5
+    assert [(f.id, f.malformed) for f in rec.skipped] == [(None, "line larger than 512 bytes")]
+    assert fake.opens[1][1] == "5"
+
+
+def test_an_oversized_line_is_skipped_across_reconnects_without_a_replay_loop(
     sse, monkeypatch
 ) -> None:
     monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 512)
     fake, api = sse
+    oversized = b"id: 4\nevent: message.created\ndata: " + b"x" * 600 + b"\n\n"
     fake.scripts = [
-        Connection([ts.CURSOR_HEAD, advanced(3), b"data: " + b"x" * 600]),
-        Connection([ts.HEARTBEAT]),
+        Connection([ts.CURSOR_HEAD, advanced(3), oversized]),
+        Connection([oversized, advanced(5)]),
     ]
-    rec = Recorder()
-    person = run_until_done(fake, api, rec, frames=1)
-    assert [f.id for f in rec.frames] == [3]
-    assert person.last_id == 3
+    rec = Recorder(report_skipped=True)
+    person = run_until_done(fake, api, rec, frames=2)
+    assert [f.id for f in rec.frames] == [3, 5]
+    assert person.last_id == 5
+    # The reconnect used the last valid event, not the rejected frame's id.
     assert fake.opens[1][1] == "3"
+    assert [f.id for f in rec.skipped] == [None, None]
 
 
-def test_a_field_flood_ends_the_connection_and_resumes_from_the_last_event(
-    sse, monkeypatch
-) -> None:
+def test_a_field_flood_is_skipped_and_the_stream_goes_on(sse, monkeypatch) -> None:
     monkeypatch.setattr(api_client, "MAX_SSE_FIELDS", 3)
     fake, api = sse
     flood = b'id: 4\nevent: message.created\ndata: {"id":4}\nretry: 1\n\n'
     fake.scripts = [
-        Connection([ts.CURSOR_HEAD, advanced(3), flood]),
+        Connection([ts.CURSOR_HEAD, advanced(3), flood, advanced(5)]),
         Connection([ts.HEARTBEAT]),
     ]
-    rec = Recorder()
-    person = run_until_done(fake, api, rec, frames=1)
-    assert [f.id for f in rec.frames] == [3]
-    assert person.last_id == 3
-    assert fake.opens[1][1] == "3"
+    rec = Recorder(report_skipped=True)
+    person = run_until_done(fake, api, rec, frames=2)
+    assert [f.id for f in rec.frames] == [3, 5]
+    assert person.last_id == 5
+    assert [(f.id, f.malformed) for f in rec.skipped] == [(None, "frame has more than 3 fields")]
+    assert fake.opens[1][1] == "5"
 
 
 def test_a_skipped_frame_falls_back_to_a_catch_up_without_its_own_handler(sse) -> None:
