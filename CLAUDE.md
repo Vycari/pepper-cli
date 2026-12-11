@@ -33,6 +33,14 @@ uv run pytest -n auto                                            # parallel; pla
 uv run pytest -n auto --cov --cov-report=json:coverage-summary.json   # what CI runs
 ```
 
+**Markdown-only diffs.** When a change touches only Markdown files (`README.md`, `docs/*.md`,
+`help/cli.md`, `planning/*.md`, `CHANGELOG.md`, `CLAUDE.md`), skip `uv sync`, `ruff`, `ty`, and
+the full `pytest` suite locally and run only `npx --yes markdownlint-cli2@0.18.1` (the `docs` job
+in `.github/workflows/ci.yml`). If `src/pepper_cli/data/agent-skill/SKILL.md` changed, also run
+`uv run --extra dev pytest tests/test_agent_skill.py`. Leave skipped PR checklist boxes `[ ]` with
+`"Skipped locally: Markdown-only diff; verified by CI"` — GitHub CI still runs the full suite on
+the PR.
+
 ## Rules that matter here
 
 - The CLI follows the server's `/api/v1` contract. Wire models carry `# MIRROR:` comments
