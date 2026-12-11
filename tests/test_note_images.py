@@ -108,3 +108,72 @@ def test_escaped_backticks_open_no_code_span() -> None:
     done = note_images.rewrite("\\` ![x](chart.svg) \\` and `real`", uploads)
     assert "![x](/artifacts/abc/raw)" in done.body
     assert done.replaced == 1
+
+
+def test_nested_parentheses_in_a_markdown_image_target_are_matched() -> None:
+    uploads = [note_images.Uploaded("chart(draft(2)).png", "abc")]
+    done = note_images.rewrite("![x](images/chart(draft(2)).png)", uploads)
+    assert done.body == "![x](/artifacts/abc/raw)"
+    assert done.replaced == 1
+
+
+def test_escaped_parentheses_in_a_markdown_image_target_match_the_file() -> None:
+    uploads = [note_images.Uploaded("chart(draft).png", "abc")]
+    done = note_images.rewrite("![x](images/chart\\(draft\\).png)", uploads)
+    assert done.body == "![x](/artifacts/abc/raw)"
+    assert done.replaced == 1
+
+
+def test_an_angle_bracketed_target_keeps_nested_parentheses_and_spaces() -> None:
+    uploads = [note_images.Uploaded("chart (draft (2)).png", "abc")]
+    done = note_images.rewrite("![x](<images/chart (draft (2)).png>)", uploads)
+    assert done.body == "![x](/artifacts/abc/raw)"
+    assert done.replaced == 1
+
+
+def test_a_nested_target_keeps_its_title() -> None:
+    uploads = [note_images.Uploaded("chart(draft(2)).png", "abc")]
+    done = note_images.rewrite('![x](images/chart(draft(2)).png "Q3")', uploads)
+    assert done.body == '![x](/artifacts/abc/raw "Q3")'
+
+
+def test_single_quoted_and_parenthesised_titles_are_kept() -> None:
+    uploads = [note_images.Uploaded("chart.svg", "abc")]
+    assert note_images.rewrite("![x](chart.svg 'Q3')", uploads).body == (
+        "![x](/artifacts/abc/raw 'Q3')"
+    )
+    assert note_images.rewrite("![x](chart.svg (Q3))", uploads).body == (
+        "![x](/artifacts/abc/raw (Q3))"
+    )
+
+
+def test_a_nested_target_inside_code_is_left_alone() -> None:
+    uploads = [note_images.Uploaded("chart(draft(2)).png", "abc")]
+    body = "Write `![x](images/chart(draft(2)).png)` here."
+    done = note_images.rewrite(body, uploads)
+    assert done.body == body
+    assert done.replaced == 0
+    assert done.unreferenced == tuple(uploads)
+
+
+def test_many_code_spans_and_references_do_not_rescan_every_span(monkeypatch) -> None:
+    calls = 0
+    real_bisect_right = note_images.bisect_right
+
+    def counted(starts, position):
+        nonlocal calls
+        calls += 1
+        return real_bisect_right(starts, position)
+
+    monkeypatch.setattr(note_images, "bisect_right", counted)
+    count = 500
+    body = "\n\n".join(f"`code {i}` and ![x](images/chart{i}.png)" for i in range(count))
+    uploads = [
+        note_images.Uploaded(filename=f"chart{i}.png", artifact_id=f"a{i}") for i in range(count)
+    ]
+
+    done = note_images.rewrite(body, uploads)
+
+    assert done.replaced == count
+    assert done.unreferenced == ()
+    assert calls <= 4 * count
