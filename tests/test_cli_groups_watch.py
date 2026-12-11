@@ -715,16 +715,14 @@ def test_a_feed_line_at_the_limit_passes_and_one_over_fails(monkeypatch):
     assert "line larger than 32 bytes" in str(raised.value)
 
 
-def test_a_feed_frame_with_too_many_fields_is_skipped_by_position(monkeypatch):
+def test_a_feed_frame_with_too_many_fields_is_refused(monkeypatch):
     monkeypatch.setattr(api_client, "MAX_SSE_FIELDS", 3)
     (fits,) = _frames_of('id: 7\nevent: message.created\ndata: {"id":7}\n\n')
     assert (fits.id, fits.malformed) == (7, None)
-    (over,) = _frames_of('id: 7\nevent: message.created\ndata: {"id":7}\nretry: 1\n\n')
-    assert (over.id, over.payload, over.malformed) == (
-        7,
-        {},
-        "frame has more than 3 fields",
-    )
+    with pytest.raises(api_client.ApiError) as raised:
+        _frames_of('id: 7\nevent: message.created\ndata: {"id":7}\nretry: 1\n\n')
+    assert raised.value.status == 200
+    assert "frame has more than 3 fields" in str(raised.value)
 
 
 def test_many_small_data_lines_cannot_grow_a_frame_without_bound(monkeypatch):
@@ -820,6 +818,23 @@ def _parsed_watch(monkeypatch, body: str) -> list[dict[str, int | None]]:
 def test_an_oversized_line_ends_the_connection_and_leaves_the_cursor(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 64)
     body = 'id: 3\nevent: message.created\ndata: {"id":3}\n\n' + "data: " + "x" * 80
+    calls = _parsed_watch(monkeypatch, body)
+    cursor_file = tmp_path / "cursor"
+
+    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
+
+    out, _err = capsys.readouterr()
+    assert [json.loads(line)["id"] for line in out.splitlines()] == [3]
+    assert cursor_file.read_text().strip() == "3"
+    assert calls[1]["last_event_id"] == 3
+
+
+def test_a_field_flood_ends_the_connection_and_leaves_the_cursor(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(api_client, "MAX_SSE_FIELDS", 3)
+    body = (
+        'id: 3\nevent: message.created\ndata: {"id":3}\n\n'
+        'id: 4\nevent: message.created\ndata: {"id":4}\nretry: 1\n\n'
+    )
     calls = _parsed_watch(monkeypatch, body)
     cursor_file = tmp_path / "cursor"
 
