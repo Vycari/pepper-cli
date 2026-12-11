@@ -1020,3 +1020,63 @@ def test_chat_history_reads_the_trajectory_id_and_tolerates_its_absence() -> Non
         rows = api.chat_history()
 
     assert [r.trajectory_id for r in rows] == ["T1", None, None]
+
+
+# ---------------------------------------------------------------------------
+# Non-2xx responses
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_is_an_api_error_with_an_empty_body(status: int) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, headers={"location": "/elsewhere"})
+
+    with (
+        api_client.ApiClient(
+            server_url="http://example.com", token=SecretStr("pep_pat_abc"), client=_mock(handler)
+        ) as api,
+        pytest.raises(api_client.ApiError) as raised,
+    ):
+        api.whoami()
+
+    assert (raised.value.status, raised.value.body) == (status, "")
+
+
+def test_a_redirect_body_that_is_valid_json_is_not_parsed_as_success() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"location": "/elsewhere"},
+            json={
+                "user_id": "00000000-0000-0000-0000-000000000001",
+                "email": "alice@example.com",
+                "display_name": "Alice",
+                "timezone": "America/Los_Angeles",
+            },
+        )
+
+    with (
+        api_client.ApiClient(
+            server_url="http://example.com", token=SecretStr("pep_pat_abc"), client=_mock(handler)
+        ) as api,
+        pytest.raises(api_client.ApiError) as raised,
+    ):
+        api.whoami()
+
+    assert raised.value.status == 302
+    assert "alice@example.com" in raised.value.body
+
+
+def test_a_304_is_an_api_error_for_an_ordinary_request() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(304)
+
+    with (
+        api_client.ApiClient(
+            server_url="http://example.com", token=SecretStr("pep_pat_abc"), client=_mock(handler)
+        ) as api,
+        pytest.raises(api_client.ApiError) as raised,
+    ):
+        api.whoami()
+
+    assert raised.value.status == 304
