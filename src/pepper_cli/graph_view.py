@@ -437,3 +437,72 @@ def activity(body: dict[str, Any]) -> None:
     nxt = body.get("next_cursor")
     if nxt:
         _line(f"[dim]more: --before {_s(nxt)}[/dim]")
+
+
+def _interest(rows: object) -> str:
+    if not isinstance(rows, list):
+        return ""
+    return ", ".join(
+        f"{_s(i.get('channel'))} {float(i.get('score') or 0):.2f}"
+        for i in rows
+        if isinstance(i, dict)
+    )
+
+
+def _story_line(row: dict[str, Any]) -> str:
+    label = _s(row.get("label")) if row.get("label") else "(untitled)"
+    counts = f"{row.get('item_count', 0)} items, {row.get('feed_count', 0)} feeds"
+    last = _stamp(row.get("last_item_at"))
+    when = f", last {last}" if last else ""
+    return f"[bold]{label}[/bold]  [dim]{counts}{when} · {_s(row.get('state'))}[/dim]"
+
+
+def stories(body: dict[str, Any]) -> None:
+    """The stories the caller opened (marked with their interest), then the unopened active ones."""
+    rows = body.get("stories") or []
+    _note(body)
+    if not rows:
+        _line("[dim](no stories)[/dim]")
+        return
+    for row in rows:
+        mine = row.get("entity_id")
+        score = row.get("score")
+        mark = f"  [green]opened {float(score):.2f}[/green]" if mine and score is not None else ""
+        mark = mark or ("  [green]opened[/green]" if mine else "")
+        _line(_story_line(row) + mark)
+        _line(f"  [dim]{_s(row.get('story_id'))}[/dim]")
+
+
+def story_page(body: dict[str, Any], *, room: bool = False) -> None:
+    """One story: its header, the owner's interest, the names it carries, then its items.
+
+    ``room`` is a room's page: the matched entities are the room's, never the caller's."""
+    page = body.get("story") or {}
+    _line(_story_line(page))
+    _line(f"  [dim]{_s(page.get('story_id'))}[/dim]")
+    requested = page.get("requested_id")
+    if requested and requested != page.get("story_id"):
+        _line(f"  [dim]merged: {_s(requested)} is now this story[/dim]")
+    interest = _interest(page.get("interest"))
+    if page.get("entity_id"):
+        _line(f"  opened: {interest or 'yes'}  [dim]{_s(page.get('entity_id'))}[/dim]")
+    names = page.get("entities") or []
+    if names:
+        _line("[bold]Names[/bold]")
+        for e in names:
+            own = e.get("entity") if isinstance(e.get("entity"), dict) else None
+            whose = "the room's" if room else "yours"
+            yours = f"  [green]{whose}: {_ref(own)}[/green]" if own else ""
+            _line(f"  {_s(e.get('kind'))}: {_s(e.get('name'))}{yours}")
+    items = page.get("items") or []
+    _line("[bold]Items[/bold]")
+    if not items:
+        _line("  [dim](no items)[/dim]")
+    for item in items:
+        when = _stamp(item.get("published_at"))
+        source = _s(item.get("feed_title")) if item.get("feed_title") else ""
+        meta = " · ".join(x for x in (source, when) if x)
+        title = _s(item.get("title")) if item.get("title") else "(untitled)"
+        _line(f"  {title}  [dim]{meta}[/dim]")
+        if item.get("url"):
+            _line(f"    [dim]{_s(item.get('url'))}[/dim]")
