@@ -6918,7 +6918,7 @@ def _iter_feed_frames(lines: Iterator[str | _OversizedLine]) -> Iterator[FeedFra
         if field_name == "event":
             event_type = value
         elif field_name == "data":
-            if not oversize and not too_many_fields:
+            if not oversize and not too_many_fields and not bad_line:
                 data_lines.append(value)
         elif field_name == "id":
             # An empty ``id:`` resets the id (SSE spec): no position, not a malformed one.
