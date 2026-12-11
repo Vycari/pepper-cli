@@ -2948,6 +2948,16 @@
               }
             ]
           },
+          "outstanding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutstandingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tie": {
             "anyOf": [
               {
@@ -7001,9 +7011,128 @@
         ],
         "type": "object"
       },
+      "OutstandingOut": {
+        "properties": {
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_meeting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NextMeetingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "todo_count": {
+            "type": "integer"
+          },
+          "todos": {
+            "items": {
+              "$ref": "#/components/schemas/OutstandingTodoOut"
+            },
+            "type": "array"
+          },
+          "withheld": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "todos",
+          "todo_count",
+          "next_meeting"
+        ],
+        "type": "object"
+      },
+      "OutstandingTodoOut": {
+        "properties": {
+          "direction": {
+            "type": "string"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "due_is_date_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "href": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "overdue": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "todo_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "direction",
+          "due",
+          "due_is_date_only",
+          "overdue",
+          "todo_id",
+          "href"
+        ],
+        "type": "object"
+      },
       "PeopleOut": {
         "properties": {
           "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outstanding_status": {
             "anyOf": [
               {
                 "type": "string"
@@ -7202,6 +7331,26 @@
             ]
           },
           "organisation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outstanding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutstandingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outstanding_status": {
             "anyOf": [
               {
                 "type": "string"
