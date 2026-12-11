@@ -241,6 +241,76 @@ def test_redirects_are_followed_and_capped(web) -> None:
     assert looped.error and "redirects" in looped.error
 
 
+def test_an_https_to_http_redirect_is_refused_before_the_next_request(web) -> None:
+    web.state["handler"] = lambda req: httpx.Response(
+        302, headers={"location": "http://plain.example/story"}
+    )
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error and "HTTPS to HTTP" in art.error
+    assert [str(r.url) for r in web.seen] == ["https://news.example/a"]
+
+
+def test_a_downgrade_on_a_later_hop_is_refused(web) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "news.example":
+            return httpx.Response(302, headers={"location": "https://inner.example/x"})
+        return httpx.Response(302, headers={"location": "http://plain.example/x"})
+
+    web.state["handler"] = handler
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error and "HTTPS to HTTP" in art.error
+    assert [str(r.url) for r in web.seen] == [
+        "https://news.example/a",
+        "https://inner.example/x",
+    ]
+
+
+def test_an_https_to_https_redirect_is_still_followed(web) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "news.example":
+            return httpx.Response(301, headers={"location": "https://inner.example/story"})
+        return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"})
+
+    web.state["handler"] = handler
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error is None
+    assert art.final_url == "https://inner.example/story"
+    assert [str(r.url) for r in web.seen] == [
+        "https://news.example/a",
+        "https://inner.example/story",
+    ]
+
+
+def test_an_http_origin_page_is_still_read(web) -> None:
+    web.state["handler"] = lambda req: httpx.Response(
+        200, text=PAGE, headers={"content-type": "text/html"}
+    )
+    art = article_reader.fetch("http://news.example/a")
+    assert art.error is None
+    assert [str(r.url) for r in web.seen] == ["http://news.example/a"]
+
+
+def test_an_http_origin_may_redirect_to_http_and_https(web) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/to-http":
+            return httpx.Response(302, headers={"location": "http://plain.example/story"})
+        if req.url.path == "/to-https":
+            return httpx.Response(302, headers={"location": "https://secure.example/story"})
+        return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"})
+
+    web.state["handler"] = handler
+    plain = article_reader.fetch("http://news.example/to-http")
+    assert plain.error is None and plain.final_url == "http://plain.example/story"
+    secure = article_reader.fetch("http://news.example/to-https")
+    assert secure.error is None and secure.final_url == "https://secure.example/story"
+    assert [str(r.url) for r in web.seen] == [
+        "http://news.example/to-http",
+        "http://plain.example/story",
+        "http://news.example/to-https",
+        "https://secure.example/story",
+    ]
+
+
 def test_timeouts_and_connection_errors_degrade(web) -> None:
     def boom(req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow", request=req)
@@ -306,7 +376,7 @@ def test_a_host_resolving_to_a_private_address_is_refused(web) -> None:
 
 def test_a_redirect_to_a_private_address_is_refused(web) -> None:
     web.state["handler"] = lambda req: httpx.Response(
-        302, headers={"location": "http://127.0.0.1:8080/secret"}
+        302, headers={"location": "https://127.0.0.1:8080/secret"}
     )
     art = article_reader.fetch("https://news.example/go")
     assert art.error and "127.0.0.1" in art.error
