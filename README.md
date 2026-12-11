@@ -186,6 +186,8 @@ lists what changed.
 
 ## Developing the CLI
 
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Vycari/pepper-cli)
+
 Codebase documentation: [Explore the codebase on DeepWiki](https://deepwiki.com/Vycari/pepper-cli).
 The dependency list is deliberately short: `httpx`, `rich`, `prompt_toolkit`, `textual`,
 `pyyaml`, `packaging` and `mcp`, plus `tzdata` on Windows and the optional `setproctitle` where
