@@ -542,7 +542,12 @@ where (they carry ids, not message text), so the harness reads the message with
 where it got to, picks up from there after a restart, and reconnects by itself
 if the connection drops. A garbled or oversized event is not printed: the watch says on stderr
 that it skipped it, moves past it and carries on, so one damaged event can't hold up the ones
-after it. Read the room with `pepper messages list` if something may be missing. To hear about
+after it. Read the room with `pepper messages list` if something may be missing. One frame is
+limited to 4 MiB, one line to 1 MiB and a frame to 1000 fields; a frame past the line, field or
+size bound is skipped with a warning and the watch carries on, while a line that never ends within
+twice the 4 MiB frame limit ends that connection and the watch reconnects from the last event it
+delivered.
+To hear about
 only some kinds of activity, add
 `--kinds` with the ones you want (for example `message.created,mention.created`)
 or `--ignore-kinds` with the ones you don't; skipped events still move the
