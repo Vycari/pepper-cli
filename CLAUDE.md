@@ -37,7 +37,7 @@ uv run pytest -n auto --cov --cov-report=json:coverage-summary.json   # what CI 
 `help/cli.md`, `planning/*.md`, `CHANGELOG.md`, `CLAUDE.md`), skip `uv sync`, `ruff`, `ty`, and
 the full `pytest` suite locally and run only `npx --yes markdownlint-cli2@0.18.1` (the `docs` job
 in `.github/workflows/ci.yml`). If `src/pepper_cli/data/agent-skill/SKILL.md` changed, also run
-`uv run pytest tests/test_agent_skill.py`. Leave skipped PR checklist boxes `[ ]` with
+`uv run --extra dev pytest tests/test_agent_skill.py`. Leave skipped PR checklist boxes `[ ]` with
 `"Skipped locally: Markdown-only diff; verified by CI"` — GitHub CI still runs the full suite on
 the PR.
 
