@@ -360,6 +360,85 @@ def me_unmarked(body: dict[str, Any]) -> None:
         _line("That address was not marked; nothing changed.")
 
 
+def person_page(body: dict[str, Any]) -> None:
+    """One person as the People page shows them: header, tie, meetings, projects, rooms, notes."""
+    p = body.get("person") or {}
+    _note(body)
+    new = "  [dim](new to you)[/dim]" if p.get("is_new") else ""
+    _line(f"[bold]{_s(p.get('name'))}[/bold]{new}  [dim]{_s(p.get('entity_id'))}[/dim]")
+    requested = p.get("requested_id")
+    if requested and requested != p.get("entity_id"):
+        _line(f"  [dim]merged: {_s(requested)} is now this person[/dim]")
+    if p.get("organisation"):
+        _line(f"  {_s(p.get('organisation'))}")
+    addresses = ", ".join(
+        _s(a.get("value")) for a in p.get("addresses") or [] if isinstance(a, dict)
+    )
+    if addresses:
+        _line(f"  {addresses}")
+    last = _stamp(p.get("last_contact"))
+    via = (
+        f" ({_s(p.get('last_contact_channel'))})" if last and p.get("last_contact_channel") else ""
+    )
+    tie = _s(p.get("band_label")) or "past the top 150"
+    trend = f"  ·  {_s(p.get('trend'))}" if p.get("trend") else ""
+    _line(f"  last contact: {last or 'never'}{via}  ·  tie: {tie}{trend}")
+    meetings = p.get("upcoming") or []
+    if meetings:
+        _line("[bold]Upcoming[/bold]")
+        for m in meetings:
+            title = _s(m.get("title")) if m.get("title") else "(no title)"
+            _line(f"  {_stamp(m.get('starts_at'))}  {title}")
+    if p.get("withheld"):
+        _line("[yellow]Marked sensitive: the rest is hidden. Pass --reveal to see it.[/yellow]")
+        return
+    projects = p.get("projects") or []
+    if projects:
+        _line("[bold]Projects[/bold]")
+        for pr in projects:
+            _line(f"  {_s(pr.get('name'))}  [dim]{_s(pr.get('entity_id'))}[/dim]")
+    rooms = p.get("rooms") or []
+    if p.get("rooms_status") == "unavailable":
+        _line("[bold]Rooms[/bold]")
+        _line("  [dim](rooms could not be read just now)[/dim]")
+    elif rooms:
+        _line("[bold]Rooms[/bold]")
+        for r in rooms:
+            _line(f"  {_s(r.get('name'))}  [dim]{_s(r.get('room_id'))}[/dim]")
+    notes = p.get("mentioned_in") or []
+    if notes:
+        _line("[bold]Mentioned in[/bold]")
+        for n in notes:
+            when = _stamp(n.get("mentioned_at"))
+            _line(f"  {_s(n.get('title'))}  [dim]{when} · {_s(n.get('note_id'))}[/dim]")
+    q = p.get("suggestion")
+    if isinstance(q, dict):
+        _line(
+            f"[bold]Same person?[/bold] {_s(q.get('other_name'))}  "
+            f"[dim]{_s(q.get('other_entity_id'))} · question {_s(q.get('suggestion_id'))}[/dim]"
+        )
+
+
+def activity(body: dict[str, Any]) -> None:
+    """A page of a person's mail, meetings and room messages, newest first."""
+    _note(body)
+    if body.get("withheld"):
+        _line("[yellow]Marked sensitive: activity is hidden. Pass --reveal to see it.[/yellow]")
+        return
+    rows = body.get("rows") or []
+    if not rows:
+        _line("[dim](no activity)[/dim]")
+    for r in rows:
+        direction = f" ({_s(r.get('direction'))})" if r.get("direction") else ""
+        title = _s(r.get("title")) if r.get("title") else "[dim](title not available)[/dim]"
+        _line(f"{_stamp(r.get('occurred_at'))}  {_s(r.get('label'))}{direction}  {title}")
+        if r.get("url"):
+            _line(f"  [dim]{_s(r.get('url'))}[/dim]")
+    nxt = body.get("next_cursor")
+    if nxt:
+        _line(f"[dim]more: --before {_s(nxt)}[/dim]")
+
+
 def _interest(rows: object) -> str:
     if not isinstance(rows, list):
         return ""
