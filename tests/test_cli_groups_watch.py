@@ -817,7 +817,8 @@ def _parsed_watch(monkeypatch, body: str | list[str]) -> list[dict[str, int | No
             calls.append({"since": since, "last_event_id": last_event_id})
             if len(calls) > len(bodies):
                 raise KeyboardInterrupt
-            yield from api_client._iter_feed_frames(iter(bodies[len(calls) - 1].splitlines()))
+            body = bodies[len(calls) - 1]
+            yield from api_client._iter_feed_frames(api_client._bounded_lines(iter([body])))
 
     monkeypatch.setattr(api_client, "ApiClient", FakeApi)
     monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
@@ -932,6 +933,47 @@ def test_an_oversized_frame_is_skipped_and_a_later_event_moves_the_cursor(
     assert cursor_file.read_text().strip() == "5"
     # The connection went on, so the next one resumes after the later valid event.
     assert calls[1]["last_event_id"] == 5
+
+
+def test_a_three_mib_line_is_skipped_and_a_later_event_moves_the_cursor(
+    monkeypatch, capsys, tmp_path
+):
+    """VR-bb838be7: a finite line past twice the 1 MiB line limit used to end the connection,
+    even though it fits the 4 MiB frame budget, so the watch replayed it forever."""
+    body = (
+        'id: 3\nevent: message.created\ndata: {"id":3}\n\n'
+        "id: 4\nevent: message.created\ndata: " + "x" * (3 * 1024 * 1024) + "\n\n"
+        'id: 5\nevent: message.created\ndata: {"id":5}\n\n'
+    )
+    calls = _parsed_watch(monkeypatch, body)
+    cursor_file = tmp_path / "cursor"
+
+    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
+
+    out, err = capsys.readouterr()
+    assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3, 5]
+    assert "Skipped an unreadable 'message.created' frame (line larger than 1048576 bytes)" in err
+    assert cursor_file.read_text().strip() == "5"
+    assert calls[1]["last_event_id"] == 5
+
+
+def test_a_three_mib_line_replays_from_the_previous_cursor(monkeypatch, capsys, tmp_path):
+    line = "data: " + "x" * (3 * 1024 * 1024)
+    oversized = "id: 4\nevent: message.created\n" + line + "\n\n"
+    bodies = [
+        'id: 3\nevent: message.created\ndata: {"id":3}\n\n' + oversized,
+        oversized + 'id: 5\nevent: message.created\ndata: {"id":5}\n\n',
+    ]
+    calls = _parsed_watch(monkeypatch, bodies)
+    cursor_file = tmp_path / "cursor"
+
+    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
+
+    out, _err = capsys.readouterr()
+    assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3, 5]
+    assert cursor_file.read_text().strip() == "5"
+    # The replay began at 3, never at the skipped frame's 4.
+    assert [c["last_event_id"] for c in calls] == [None, 3, 5]
 
 
 def test_a_malformed_positioned_frame_is_skipped_and_the_watch_goes_on(

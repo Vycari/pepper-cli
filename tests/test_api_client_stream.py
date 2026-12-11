@@ -493,8 +493,9 @@ def test_bounded_lines_splits_a_large_lf_only_chunk_in_linear_time() -> None:
     assert elapsed < 5.0
 
 
-def test_bounded_lines_stops_a_never_ending_line_after_the_limit(monkeypatch) -> None:
+def test_bounded_lines_stops_a_never_ending_line_at_the_frame_drain_bound(monkeypatch) -> None:
     monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 64)
+    monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 128)
     consumed = 0
 
     def chunks():
@@ -505,7 +506,41 @@ def test_bounded_lines_stops_a_never_ending_line_after_the_limit(monkeypatch) ->
 
     with pytest.raises(api_client.ApiError):
         list(api_client._bounded_lines(chunks()))
-    assert consumed == 5
+    # Two chunks fill the line limit, then the drain allows 2 * 128 = 256 bytes more.
+    assert consumed == 9
+
+
+def test_bounded_lines_accepts_a_line_exactly_at_the_line_limit() -> None:
+    line = "x" * api_client.MAX_SSE_LINE_BYTES
+    assert list(api_client._bounded_lines(iter([line + "\n"]))) == [line]
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        api_client.MAX_SSE_LINE_BYTES + 1,
+        2 * api_client.MAX_SSE_LINE_BYTES,
+        api_client.MAX_SSE_FRAME_BYTES,
+    ],
+    ids=["just-over-line", "twice-line", "frame-limit"],
+)
+def test_bounded_lines_drains_a_finite_oversized_line(size: int) -> None:
+    line = "x" * size
+    first, second = list(api_client._bounded_lines(iter([line + "\nnext\n"])))
+    assert isinstance(first, api_client._OversizedLine)
+    assert first.bytes == size
+    assert second == "next"
+
+
+def test_bounded_lines_drains_an_oversized_line_split_across_chunks(monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_LINE_BYTES", 16)
+    monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 64)
+    # 80 bytes is past twice the old line limit (32) but inside the 2 * frame drain (128).
+    chunks = ["x" * 20, "y" * 30, "z" * 30, "\nnext\n"]
+    first, second = list(api_client._bounded_lines(iter(chunks)))
+    assert isinstance(first, api_client._OversizedLine)
+    assert first.bytes == 80
+    assert second == "next"
 
 
 def test_the_bounded_reader_keeps_a_multiline_event_intact() -> None:

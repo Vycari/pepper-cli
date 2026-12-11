@@ -330,6 +330,39 @@ def test_an_oversized_frame_resumes_from_the_previous_cursor_across_a_reconnect(
     assert [f.id for f in rec.skipped] == [None, None]
 
 
+def test_a_three_mib_line_is_skipped_and_the_stream_goes_on(sse) -> None:
+    """VR-bb838be7: a finite 3 MiB line fits the 4 MiB frame budget, so the reader drains it
+    and the feed parser skips the frame instead of ending the connection."""
+    fake, api = sse
+    oversized = b"id: 4\nevent: message.created\ndata: " + b"x" * (3 * 1024 * 1024) + b"\n\n"
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(3), oversized, advanced(5)]),
+        Connection([ts.HEARTBEAT]),
+    ]
+    rec = Recorder(report_skipped=True)
+    person = run_until_done(fake, api, rec, frames=2)
+    assert [f.id for f in rec.frames] == [3, 5]
+    assert person.last_id == 5
+    assert [(f.id, f.malformed) for f in rec.skipped] == [(None, "line larger than 1048576 bytes")]
+    assert fake.opens[1][1] == "5"
+
+
+def test_a_three_mib_line_replays_from_the_previous_cursor(sse) -> None:
+    fake, api = sse
+    oversized = b"id: 4\nevent: message.created\ndata: " + b"x" * (3 * 1024 * 1024) + b"\n\n"
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(3), oversized]),
+        Connection([oversized, advanced(5)]),
+    ]
+    rec = Recorder(report_skipped=True)
+    person = run_until_done(fake, api, rec, frames=2)
+    assert [f.id for f in rec.frames] == [3, 5]
+    assert person.last_id == 5
+    # The reconnect used the last valid event, not the skipped frame's id.
+    assert fake.opens[1][1] == "3"
+    assert [f.id for f in rec.skipped] == [None, None]
+
+
 def test_a_skipped_frame_falls_back_to_a_catch_up_without_its_own_handler(sse) -> None:
     fake, api = sse
     fake.scripts = [Connection([advanced(3), b"id: 4\nevent: message.created\n\n", advanced(5)])]

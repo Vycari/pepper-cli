@@ -6558,8 +6558,10 @@ MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024
 #: The most one SSE line may carry, in bytes of decoded text without its line ending (1 MiB,
 #: far above any line the server sends). ``httpx``'s own line iterator holds a line until it
 #: ends, so a line that never ends would be buffered for as long as the connection lives; the
-#: reader below refuses it as soon as another chunk would take it past this bound. A line of
-#: exactly this size is accepted.
+#: reader below drains a longer line without keeping it and hands it to the parser as an
+#: overflow, so the frame is skipped. A line that has not ended within twice
+#: :data:`MAX_SSE_FRAME_BYTES` raises instead, so a line that never ends cannot be read forever.
+#: A line of exactly this size is accepted.
 MAX_SSE_LINE_BYTES = 1024 * 1024
 
 #: The most fields (``event:``, ``data:``, ``id:``, ``retry:`` or an unknown field) one SSE
@@ -6575,9 +6577,10 @@ MAX_SSE_FIELDS = 1000
 class _OversizedLine:
     """A line past :data:`MAX_SSE_LINE_BYTES`, drained without being retained.
 
-    ``bytes`` is how much of the line was read before its line ending, capped at twice the
-    limit; the feed parser counts it toward the frame so a frame of oversized lines still
-    meets the frame cap.
+    ``bytes`` is how much of the line was read before its line ending, up to twice
+    :data:`MAX_SSE_FRAME_BYTES` (the point at which a line that never ends is refused). The
+    feed parser counts it toward the frame so a frame of oversized lines still meets the frame
+    cap.
     """
 
     bytes: int
@@ -6599,9 +6602,11 @@ def _bounded_lines(chunks: Iterator[str]) -> Iterator[str | _OversizedLine]:
     ``httpx.Response.iter_lines`` buffers a whole line before yielding it, so a line that
     never ends grows for as long as the connection lives. This reader keeps at most
     :data:`MAX_SSE_LINE_BYTES` of the current line. A line that passes the bound is drained
-    without being kept and yielded as :class:`_OversizedLine`, so the feed parser can skip
-    that frame and carry on; one that has not ended after as much again raises
-    :class:`ApiError`, so a stream that never ends a line cannot be read forever.
+    without being kept and yielded as :class:`_OversizedLine` when it ends, so the feed parser
+    can skip that frame and carry on even when the line is many times the line limit but still
+    fits the frame budget. One that has not ended within twice :data:`MAX_SSE_FRAME_BYTES`
+    raises :class:`ApiError`, so a stream that never ends a line cannot be read forever while
+    memory stays bounded.
 
     SSE ends a line with CR, LF or CRLF. One scan per chunk keeps splitting linear in the
     chunk size, and a CR at the end of a chunk does not start the next line when the next
@@ -6621,10 +6626,10 @@ def _bounded_lines(chunks: Iterator[str]) -> Iterator[str | _OversizedLine]:
         size = len(text.encode("utf-8", "replace"))
         if oversized:
             discarded += size
-            if discarded > 2 * MAX_SSE_LINE_BYTES:
+            if discarded > 2 * MAX_SSE_FRAME_BYTES:
                 raise _stream_problem(
                     f"line larger than {MAX_SSE_LINE_BYTES} bytes did not end within "
-                    f"{MAX_SSE_LINE_BYTES} more"
+                    f"{2 * MAX_SSE_FRAME_BYTES} bytes"
                 )
             return
         total = pending_bytes + size
@@ -6633,10 +6638,10 @@ def _bounded_lines(chunks: Iterator[str]) -> Iterator[str | _OversizedLine]:
             discarded = total
             pending.clear()
             pending_bytes = 0
-            if discarded > 2 * MAX_SSE_LINE_BYTES:
+            if discarded > 2 * MAX_SSE_FRAME_BYTES:
                 raise _stream_problem(
                     f"line larger than {MAX_SSE_LINE_BYTES} bytes did not end within "
-                    f"{MAX_SSE_LINE_BYTES} more"
+                    f"{2 * MAX_SSE_FRAME_BYTES} bytes"
                 )
             return
         pending.append(text)
@@ -6767,10 +6772,10 @@ def _iter_feed_frames(lines: Iterator[str | _OversizedLine]) -> Iterator[FeedFra
     than :data:`MAX_SSE_FIELDS` fields, or a frame past :data:`MAX_SSE_FRAME_BYTES` is drained
     without keeping its payload and handed on as malformed with no position, so the caller
     warns, keeps its last committed cursor and reads on; a line or frame that has not ended
-    after as much again raises :class:`ApiError`. A frame that was read but could not be
-    delivered keeps its ``id`` in the malformed frame, so the caller moves past it; the
-    overflows do not, because the frame was not kept and committing its id would skip an event
-    the caller never saw.
+    within twice :data:`MAX_SSE_FRAME_BYTES` raises :class:`ApiError`. A frame that was read
+    but could not be delivered keeps its ``id`` in the malformed frame, so the caller moves
+    past it; the overflows do not, because the frame was not kept and committing its id would
+    skip an event the caller never saw.
     An unknown ``event:`` kind or ``retry:`` / unknown field is not malformed and
     passes through; an absent ``id:`` is fine too (control frames carry none, and
     callers skip an event they cannot checkpoint). An unreadable ``scope`` frame (no event, no
