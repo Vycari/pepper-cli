@@ -56,6 +56,10 @@ class _TooSlow(Exception):
     """The page took longer than :data:`DEADLINE_SECONDS` to arrive."""
 
 
+class _InsecureRedirect(Exception):
+    """The site answered HTTPS with a redirect to HTTP, which would not be protected."""
+
+
 def _literal(host: str) -> list[str] | None:
     """``[host]`` when ``host`` is an IP address literal, else ``None``."""
     try:
@@ -369,6 +373,8 @@ def fetch(url: str) -> Article:
                             return art
                         if hop == MAX_REDIRECTS:
                             raise httpx.TooManyRedirects("too many redirects", request=resp.request)
+                        if resp.url.scheme == "https" and httpx.URL(target).scheme == "http":
+                            raise _InsecureRedirect
                         current = target
                         continue
                     art.final_url = str(resp.url)
@@ -393,6 +399,12 @@ def fetch(url: str) -> Article:
         return art
     except _TooSlow:
         art.error = f"the site took longer than {DEADLINE_SECONDS:.0f} seconds to send the page"
+        return art
+    except _InsecureRedirect:
+        art.error = (
+            "the site redirected from HTTPS to HTTP, which I will not follow; "
+            "open the link in a browser"
+        )
         return art
     except httpx.TooManyRedirects:
         art.error = f"too many redirects (more than {MAX_REDIRECTS})"
