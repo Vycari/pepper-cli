@@ -213,6 +213,22 @@ def test_activity_json_is_the_list_envelope(server, capsys) -> None:
     assert server.seen[0].url.params["reveal"] == "true"
 
 
+def test_activity_empty_page_still_shows_the_next_cursor(server, capsys) -> None:
+    server.reply(
+        _ACTIVITY,
+        {
+            "status": "ok",
+            "withheld": False,
+            "titles_status": "none",
+            "next_cursor": "c2",
+            "rows": [],
+        },
+    )
+    assert cli.main(["graph", "activity", _ID]) == 0
+    out = capsys.readouterr().out
+    assert "no activity" in out and "--before c2" in out
+
+
 def test_activity_withheld_says_how_to_reveal(server, capsys) -> None:
     server.reply(
         _ACTIVITY,

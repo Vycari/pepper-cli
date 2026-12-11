@@ -428,7 +428,6 @@ def activity(body: dict[str, Any]) -> None:
     rows = body.get("rows") or []
     if not rows:
         _line("[dim](no activity)[/dim]")
-        return
     for r in rows:
         direction = f" ({_s(r.get('direction'))})" if r.get("direction") else ""
         title = _s(r.get("title")) if r.get("title") else "[dim](title not available)[/dim]"
