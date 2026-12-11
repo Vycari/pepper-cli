@@ -9823,6 +9823,16 @@
               }
             ]
           },
+          "title_shown": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "title_source": {
             "anyOf": [
               {
