@@ -7698,8 +7698,9 @@ def _kind_list(value: str) -> frozenset[str]:
 def _report_skipped_frame(frame: api_client.FeedFrame) -> None:
     """Say on stderr that the watch skipped a frame it could not read (stdout stays one line
     per event). The cursor moves past it when it carries a position, so the watch goes on
-    instead of reconnecting into the same frame forever. A line or field overflow carries no
-    position (its payload was never read), so the cursor stays put and a later event moves it.
+    instead of reconnecting into the same frame forever. A line, field or frame-size overflow
+    carries no position (its payload was not kept), so the cursor stays put and a later event
+    moves it.
     """
     where = f" at position {frame.id}" if frame.id is not None else ""
     render.warning(
@@ -8155,7 +8156,7 @@ def cmd_rooms_watch(args: argparse.Namespace) -> int:
                         if frame.malformed is not None:
                             # Unreadable: nothing is printed. Move past a positioned frame, or
                             # every reconnect would resume before it and stall on it again; a
-                            # line or field overflow has no position, so the cursor stays put.
+                            # line, field or size overflow has no position, so the cursor stays put.
                             _report_skipped_frame(frame)
                             if frame.id is None:
                                 continue
@@ -8761,7 +8762,7 @@ def _follow_scoped_watch(
                     if frame.malformed is not None:
                         # Unreadable: nothing is printed (its scope cannot be checked either).
                         # Move past a positioned frame so a reconnect does not stall on it; a
-                        # line or field overflow has no position, so the cursor stays put.
+                        # line, field or size overflow has no position, so the cursor stays put.
                         _report_skipped_frame(frame)
                         if frame.id is None:
                             continue

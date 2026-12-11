@@ -701,7 +701,7 @@ def test_a_feed_frame_at_the_size_limit_passes_and_one_over_fails(monkeypatch):
     (fits,) = _frames_of(exact + "\n\n")
     assert fits.malformed is None
     (over,) = _frames_of(exact + "x\n\n")
-    assert (over.payload, over.malformed) == ({}, "frame larger than 64 bytes")
+    assert (over.id, over.payload, over.malformed) == (None, {}, "frame larger than 64 bytes")
 
 
 def test_a_feed_line_at_the_limit_passes_and_one_over_is_skipped_without_a_position(
@@ -762,12 +762,12 @@ def test_an_oversized_frame_that_ends_within_the_drain_is_still_skipped(monkeypa
     lines = ["id: 4", *["data: 0123456789"] * 6, "", "id: 5", 'data: {"id":5}', ""]
     frames = list(api_client._iter_feed_frames(iter(lines)))
     assert [(f.id, f.malformed) for f in frames] == [
-        (4, "frame larger than 64 bytes"),
+        (None, "frame larger than 64 bytes"),
         (5, None),
     ]
 
 
-def test_an_oversized_frame_is_skipped_by_position_and_the_stream_goes_on(monkeypatch):
+def test_an_oversized_frame_is_skipped_without_a_position_and_the_stream_goes_on(monkeypatch):
     monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 64)
     body = (
         'id: 1\nevent: message.created\ndata: {"id":1}\n\n'
@@ -777,7 +777,7 @@ def test_an_oversized_frame_is_skipped_by_position_and_the_stream_goes_on(monkey
     frames = _frames_of(body)
     assert [(f.kind, f.id, f.malformed) for f in frames] == [
         ("message.created", 1, None),
-        ("message.created", 2, "frame larger than 64 bytes"),
+        ("message.created", None, "frame larger than 64 bytes"),
         ("message.created", 3, None),
     ]
 
@@ -889,6 +889,48 @@ def test_a_field_flood_is_skipped_and_the_cursor_advances(monkeypatch, capsys, t
     assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3, 5]
     assert "Skipped an unreadable 'message.created' frame (frame has more than 3 fields)" in err
     assert cursor_file.read_text().strip() == "5"
+    assert calls[1]["last_event_id"] == 5
+
+
+def test_an_oversized_frame_leaves_the_cursor_at_the_last_valid_event(
+    monkeypatch, capsys, tmp_path
+):
+    """#420: a terminated frame past the size cap must not commit its id. The connection ends
+    after it, so the cursor file and the reconnect both stay at the last valid event."""
+    monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 512)
+    oversized = 'id: 4\nevent: message.created\ndata: {"id":4,"pad":"' + "x" * 600 + '"}\n\n'
+    body = 'id: 3\nevent: message.created\ndata: {"id":3}\n\n' + oversized
+    calls = _parsed_watch(monkeypatch, body)
+    cursor_file = tmp_path / "cursor"
+
+    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
+
+    out, err = capsys.readouterr()
+    assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3]
+    assert "Skipped an unreadable 'message.created' frame (frame larger than 512 bytes)" in err
+    assert cursor_file.read_text().strip() == "3"
+    assert calls[1]["last_event_id"] == 3
+
+
+def test_an_oversized_frame_is_skipped_and_a_later_event_moves_the_cursor(
+    monkeypatch, capsys, tmp_path
+):
+    monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 512)
+    oversized = 'id: 4\nevent: message.created\ndata: {"id":4,"pad":"' + "x" * 600 + '"}\n\n'
+    body = (
+        'id: 3\nevent: message.created\ndata: {"id":3}\n\n'
+        + oversized
+        + 'id: 5\nevent: message.created\ndata: {"id":5}\n\n'
+    )
+    calls = _parsed_watch(monkeypatch, body)
+    cursor_file = tmp_path / "cursor"
+
+    assert cli.main(["rooms", "watch", "--json", "--cursor-file", str(cursor_file)]) == 0
+
+    out, _err = capsys.readouterr()
+    assert [json.loads(line)["cursor"] for line in out.splitlines()] == [3, 5]
+    assert cursor_file.read_text().strip() == "5"
+    # The connection went on, so the next one resumes after the later valid event.
     assert calls[1]["last_event_id"] == 5
 
 

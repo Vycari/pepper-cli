@@ -549,13 +549,14 @@ class FeedFrame:
     (data that is not a JSON object, a malformed ``id:``, a position with no data, a line past
     :data:`MAX_SSE_LINE_BYTES`, a frame with more than :data:`MAX_SSE_FIELDS` fields, or a
     frame past :data:`MAX_SSE_FRAME_BYTES`) it is a short, payload-free description of the
-    problem, ``payload`` is empty and ``id`` is the frame's position when one could be read.
-    A line or field overflow hands over no position even when the frame carried an ``id:``,
-    because its payload was never read: committing that id would skip an event the caller
-    never saw. The frame is never an event: a caller moves its cursor past ``id`` (when there
-    is one), says that it skipped a frame, and delivers nothing from it. Skipping it, rather
-    than failing the connection, is what keeps one bad frame from stalling a watch: a
-    reconnect would resume before it and read it again, forever.
+    problem and ``payload`` is empty. ``id`` is the frame's position for a frame that was read
+    but could not be delivered (a bad body, a bad id, a position with no data). A line, field
+    or frame-size overflow hands over no position even when the frame carried an ``id:``,
+    because its payload was never kept: committing that id would skip an event the caller never
+    saw. The frame is never an event: a caller moves its cursor past ``id`` (when there is
+    one), says that it skipped a frame, and delivers nothing from it. Skipping it, rather than
+    failing the connection, is what keeps one bad frame from stalling a watch: a reconnect
+    would resume before it and read it again, forever.
     """
 
     kind: str
@@ -6548,9 +6549,10 @@ def _filename_from_content_disposition(value: str | None) -> str | None:
 #: (4 MiB, far above any frame the server sends). A frame past it is a broken or hostile stream,
 #: not data to buffer. The chat parser raises :class:`ApiError` (status 200) instead of growing
 #: without bound; the feed parser stops buffering the frame's data and hands it on as a
-#: :attr:`FeedFrame.malformed` frame, so the watch skips it, visibly, rather than reconnecting
-#: into it forever; one that has not ended after as much again raises, so a stream that never
-#: ends a frame cannot be read forever. A frame of exactly this size is accepted.
+#: :attr:`FeedFrame.malformed` frame with no position, so the watch skips it, visibly, keeps its
+#: last committed cursor and reads on rather than reconnecting into it forever; one that has not
+#: ended after as much again raises, so a stream that never ends a frame cannot be read forever.
+#: A frame of exactly this size is accepted.
 MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024
 
 #: The most one SSE line may carry, in bytes of decoded text without its line ending (1 MiB,
@@ -6761,13 +6763,14 @@ def _iter_feed_frames(lines: Iterator[str | _OversizedLine]) -> Iterator[FeedFra
     ``scope`` frame), that has a position but no data, or that is larger than
     :data:`MAX_SSE_FRAME_BYTES` (one that runs on for as much again without ending raises
     :class:`ApiError`, status 200, so a stream that never ends a frame cannot be read forever
-    with nothing yielded). A line larger than :data:`MAX_SSE_LINE_BYTES` or a frame with more
-    than :data:`MAX_SSE_FIELDS` fields is drained without keeping its payload and handed on
-    as malformed with no position, so the caller warns, keeps its last committed cursor and
-    reads on; a line that has not ended after as much again raises :class:`ApiError`. A frame
-    that can be checkpointed keeps its ``id`` in the malformed frame, so the caller moves past
-    it; the line and field overflows do not, because the frame was not read and committing its
-    id would skip an event the caller never saw.
+    with nothing yielded). A line larger than :data:`MAX_SSE_LINE_BYTES`, a frame with more
+    than :data:`MAX_SSE_FIELDS` fields, or a frame past :data:`MAX_SSE_FRAME_BYTES` is drained
+    without keeping its payload and handed on as malformed with no position, so the caller
+    warns, keeps its last committed cursor and reads on; a line or frame that has not ended
+    after as much again raises :class:`ApiError`. A frame that was read but could not be
+    delivered keeps its ``id`` in the malformed frame, so the caller moves past it; the
+    overflows do not, because the frame was not kept and committing its id would skip an event
+    the caller never saw.
     An unknown ``event:`` kind or ``retry:`` / unknown field is not malformed and
     passes through; an absent ``id:`` is fine too (control frames carry none, and
     callers skip an event they cannot checkpoint). An unreadable ``scope`` frame (no event, no
@@ -6788,31 +6791,20 @@ def _iter_feed_frames(lines: Iterator[str | _OversizedLine]) -> Iterator[FeedFra
     def build() -> FeedFrame | None:
         kind = event_type or "message"
         positioned = event_id is not None or kind == "cursor"
+
+        def unpositioned(problem: str) -> FeedFrame:
+            """An unreadable frame whose payload was not kept, so it has no position to
+            commit. A scope frame reaches the caller empty, which fails scope confirmation."""
+            if kind == "scope":
+                return FeedFrame(kind=kind, id=None, payload={})
+            return FeedFrame(kind=kind, id=None, payload={}, malformed=problem)
+
         if bad_line:
-            if kind == "scope":
-                # Unreadable scope: empty, so scope confirmation fails closed.
-                return FeedFrame(kind=kind, id=None, payload={})
-            return FeedFrame(
-                kind=kind,
-                id=None,
-                payload={},
-                malformed=f"line larger than {MAX_SSE_LINE_BYTES} bytes",
-            )
+            return unpositioned(f"line larger than {MAX_SSE_LINE_BYTES} bytes")
         if too_many_fields:
-            if kind == "scope":
-                # Unreadable scope: empty, so scope confirmation fails closed.
-                return FeedFrame(kind=kind, id=None, payload={})
-            return FeedFrame(
-                kind=kind,
-                id=None,
-                payload={},
-                malformed=f"frame has more than {MAX_SSE_FIELDS} fields",
-            )
+            return unpositioned(f"frame has more than {MAX_SSE_FIELDS} fields")
         if oversize:
-            if kind == "scope":
-                # Unreadable scope: empty, so scope confirmation fails closed.
-                return FeedFrame(kind=kind, id=None, payload={})
-            return skipped(kind, f"frame larger than {MAX_SSE_FRAME_BYTES} bytes")
+            return unpositioned(f"frame larger than {MAX_SSE_FRAME_BYTES} bytes")
         if not data_lines:
             if positioned or (bad_id and kind not in _ID_OPTIONAL_KINDS):
                 # A position with no body: dropping it quietly would let the next frame move
@@ -6912,7 +6904,8 @@ def _iter_feed_frames(lines: Iterator[str | _OversizedLine]) -> Iterator[FeedFra
             )
         if size > MAX_SSE_FRAME_BYTES and not oversize:
             # Stop buffering, but keep reading the frame's ``event:`` and ``id:`` so the
-            # caller can still move past it.
+            # frame's kind is known when it is handed on. It carries no position, so the
+            # cursor stays put until a later valid event moves it.
             oversize = True
             data_lines = []
         field_name, _, value = line.partition(":")

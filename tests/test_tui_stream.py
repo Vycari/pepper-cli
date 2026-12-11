@@ -288,6 +288,48 @@ def test_a_field_flood_is_skipped_and_the_stream_goes_on(sse, monkeypatch) -> No
     assert fake.opens[1][1] == "5"
 
 
+def _oversized_frame(event_id: int, pad: int = 600) -> bytes:
+    return (
+        f"id: {event_id}\nevent: message.created\ndata: "
+        f'{{"id":{event_id},"pad":"' + "x" * pad + '"}\n\n'
+    ).encode()
+
+
+def test_an_oversized_positioned_frame_is_skipped_and_the_stream_goes_on(sse, monkeypatch) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 512)
+    fake, api = sse
+    oversized = _oversized_frame(4)
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(3), oversized, advanced(5)]),
+        Connection([ts.HEARTBEAT]),
+    ]
+    rec = Recorder(report_skipped=True)
+    person = run_until_done(fake, api, rec, frames=2)
+    assert [f.id for f in rec.frames] == [3, 5]
+    assert person.last_id == 5
+    assert [(f.id, f.malformed) for f in rec.skipped] == [(None, "frame larger than 512 bytes")]
+    assert fake.opens[1][1] == "5"
+
+
+def test_an_oversized_frame_resumes_from_the_previous_cursor_across_a_reconnect(
+    sse, monkeypatch
+) -> None:
+    monkeypatch.setattr(api_client, "MAX_SSE_FRAME_BYTES", 512)
+    fake, api = sse
+    oversized = _oversized_frame(4)
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(3), oversized]),
+        Connection([oversized, advanced(5)]),
+    ]
+    rec = Recorder(report_skipped=True)
+    person = run_until_done(fake, api, rec, frames=2)
+    assert [f.id for f in rec.frames] == [3, 5]
+    assert person.last_id == 5
+    # The reconnect used the last valid event, not the rejected frame's id.
+    assert fake.opens[1][1] == "3"
+    assert [f.id for f in rec.skipped] == [None, None]
+
+
 def test_a_skipped_frame_falls_back_to_a_catch_up_without_its_own_handler(sse) -> None:
     fake, api = sse
     fake.scripts = [Connection([advanced(3), b"id: 4\nevent: message.created\n\n", advanced(5)])]
