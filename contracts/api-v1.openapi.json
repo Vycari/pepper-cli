@@ -7382,6 +7382,22 @@
           "sensitive": {
             "type": "boolean"
           },
+          "shared_work": {
+            "items": {
+              "$ref": "#/components/schemas/SharedFileOut"
+            },
+            "type": "array"
+          },
+          "shared_work_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "suggestion": {
             "anyOf": [
               {
@@ -11485,6 +11501,48 @@
         },
         "required": [
           "room_id"
+        ],
+        "type": "object"
+      },
+      "SharedFileOut": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "modified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "web_link": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "mime_type",
+          "modified_at",
+          "web_link"
         ],
         "type": "object"
       },
