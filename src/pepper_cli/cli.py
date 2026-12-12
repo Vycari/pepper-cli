@@ -12036,7 +12036,9 @@ def _report_graph_filter_error(args: argparse.Namespace, exc: api_client.ApiErro
         )
         return 1
     if exc.status == 422:
-        _emit_error(args, "usage", "The server rejected the --before cursor or --label id.")
+        _emit_error(
+            args, "usage", "The server rejected the --before cursor or --label id.", status=422
+        )
         return 2
     return _fail_api(args, exc)
 

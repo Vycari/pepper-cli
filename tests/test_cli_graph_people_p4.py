@@ -164,6 +164,18 @@ def test_a_rejected_cursor_is_usage(server, capsys) -> None:
     assert cli.main(["graph", "list", "--before", "junk"]) == 2
 
 
+def test_a_rejected_cursor_in_json_carries_the_422(server, capsys) -> None:
+    server.reply(_PEOPLE, {"detail": "Invalid cursor"}, status=422)
+    assert cli.main(["graph", "list", "--before", "junk", "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err)["error"] == {
+        "code": "usage",
+        "status": 422,
+        "message": "The server rejected the --before cursor or --label id.",
+    }
+
+
 @pytest.mark.parametrize("flag", ["--label", "--before"])
 def test_a_blank_filter_is_refused_before_any_request(server, capsys, flag) -> None:
     assert cli.main(["graph", "list", flag, " "]) == 2
