@@ -6474,6 +6474,115 @@
         ],
         "type": "object"
       },
+      "MeetingPeopleResponse": {
+        "properties": {
+          "event_id": {
+            "type": "string"
+          },
+          "found": {
+            "type": "boolean"
+          },
+          "last_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonMeetingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/NoteOut"
+            },
+            "type": "array"
+          },
+          "outstanding_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "people": {
+            "items": {
+              "$ref": "#/components/schemas/MeetingPersonOut"
+            },
+            "type": "array"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "found",
+          "event_id",
+          "people",
+          "outstanding_status",
+          "last_time",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "MeetingPersonOut": {
+        "properties": {
+          "band_label": {
+            "type": "string"
+          },
+          "entity_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "$ref": "#/components/schemas/LabelOut"
+            },
+            "type": "array"
+          },
+          "last_contact_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "outstanding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OutstandingOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sensitive": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entity_id",
+          "name",
+          "sensitive",
+          "band_label",
+          "last_contact_at",
+          "labels",
+          "outstanding"
+        ],
+        "type": "object"
+      },
       "MemberIn": {
         "properties": {
           "entity_id": {
@@ -24776,6 +24885,62 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EventBriefOut"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-graph"
+        ]
+      }
+    },
+    "/api/v1/graph/meetings/people": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "event",
+            "required": true,
+            "schema": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeetingPeopleResponse"
                 }
               }
             },
