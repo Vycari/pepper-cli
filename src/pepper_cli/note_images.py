@@ -226,16 +226,19 @@ def _local_name(target: str, *, paren_escapes: bool = False) -> str | None:
     ``paren_escapes`` is set only for a bare Markdown destination, where ``\(`` and ``\)``
     are escapes for a parenthesis in the file name. Everywhere else a backslash is a path
     separator, so a Windows path naming a file that starts with a parenthesis
-    (``images\(draft).png``) keeps ``\(`` as the separator before ``(draft).png``.
+    (``images\(draft).png``) keeps ``\(`` as the separator before ``(draft).png``. Escapes
+    are removed from the target as written, before percent-decoding, so an encoded
+    backslash (``%5C``) decodes to a separator and never to a Markdown escape.
     """
     target = target.strip()
     if target.startswith("<") and target.endswith(">"):
         target = target[1:-1]
     if not target or target.startswith(("/", "#")) or _SCHEME.match(target):
         return None
-    path = unquote(target.split("#", 1)[0].split("?", 1)[0])
+    raw = target.split("#", 1)[0].split("?", 1)[0]
     if paren_escapes:
-        path = path.replace("\\(", "(").replace("\\)", ")")
+        raw = raw.replace("\\(", "(").replace("\\)", ")")
+    path = unquote(raw)
     name = PurePosixPath(path.replace("\\", "/")).name
     return name or None
 

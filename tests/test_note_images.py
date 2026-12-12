@@ -122,6 +122,7 @@ def test_escaped_parentheses_in_a_markdown_image_target_match_the_file() -> None
     done = note_images.rewrite("![x](images/chart\\(draft\\).png)", uploads)
     assert done.body == "![x](/artifacts/abc/raw)"
     assert done.replaced == 1
+    assert done.unreferenced == ()
 
 
 def test_an_angle_bracketed_target_keeps_nested_parentheses_and_spaces() -> None:
@@ -204,6 +205,27 @@ def test_a_windows_separator_before_a_parenthesis_names_a_parenthesised_file() -
     for body, filename, expected in cases:
         done = note_images.rewrite(body, [note_images.Uploaded(filename, "abc")])
         assert done.body == expected
+        assert done.replaced == 1
+        assert done.unreferenced == ()
+
+
+def test_an_angle_bracketed_destination_with_nested_parentheses_is_rewritten() -> None:
+    uploads = [note_images.Uploaded("chart (draft (2)).png", "abc")]
+    done = note_images.rewrite("![chart](<images/chart (draft (2)).png>)", uploads)
+    assert done.body == "![chart](/artifacts/abc/raw)"
+    assert done.replaced == 1
+    assert done.unreferenced == ()
+
+
+def test_a_percent_encoded_separator_before_a_parenthesis_names_a_parenthesised_file() -> None:
+    """Greptile P2 on #450: ``%5C`` decodes to a separator, never to a Markdown escape."""
+    cases = [
+        ("![x](images%5C(draft).png)", "(draft).png"),
+        ("![x](<images%5C)weird.png>)", ")weird.png"),
+    ]
+    for body, filename in cases:
+        done = note_images.rewrite(body, [note_images.Uploaded(filename, "abc")])
+        assert done.body == "![x](/artifacts/abc/raw)"
         assert done.replaced == 1
         assert done.unreferenced == ()
 
