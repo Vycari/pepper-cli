@@ -2016,6 +2016,9 @@ _OTHER_PIC = "11111111-2222-4333-8444-555555555555"
     [
         f"![Compare /artifacts/{_OTHER_PIC}/raw](/artifacts/{_PIC}/raw)",
         f'![chart](/artifacts/{_PIC}/raw "Title")',
+        f"![x](/artifacts/{_PIC}/raw 'Q3')",
+        f"![x](/artifacts/{_PIC}/raw (Q3))",
+        f'![x](/artifacts/{_PIC}/raw "Q3 \\"v2\\"")',
         f"https://pepper.example/artifacts/{_PIC}/raw",
         f"/artifacts/{_PIC}/raw",
         f"<{_PIC}>",

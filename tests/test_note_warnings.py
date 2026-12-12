@@ -44,6 +44,16 @@ def test_picture_links_are_returned_for_the_room_check_once_each() -> None:
     assert found.picture_ids == (_ID,)
 
 
+def test_picture_links_with_single_quoted_or_parenthesised_titles_are_returned() -> None:
+    body = (
+        f"![x](/artifacts/{_ID}/raw 'Q3') ![y](/artifacts/{_ID}/raw (Q3)) "
+        f'![z](/artifacts/{_ID}/raw "Q3 \\"v2\\"")'
+    )
+    found = note_warnings.scan(body)
+    assert found.warnings == ()
+    assert found.picture_ids == (_ID,)
+
+
 def test_code_is_left_out() -> None:
     body = "```md\n![[a.png]]\n![](x.png)\n```\n\nInline `![[b.png]]` too.\n\n~~~\n[[c.png]]\n~~~\n"
     assert note_warnings.scan(body) == note_warnings.Scan(warnings=(), picture_ids=())
