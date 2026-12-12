@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import httpx
 import pytest
@@ -196,6 +197,64 @@ def test_sends_a_browser_user_agent_and_no_credentials(web) -> None:
     assert req.headers["user-agent"].startswith("Mozilla/5.0")
     for name in ("authorization", "cookie", "x-api-key"):
         assert name not in req.headers
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:secretpass@example.com/article",
+        "https://user@example.com/article",
+        "https://:secretpass@example.com/article",
+    ],
+)
+def test_a_link_with_login_credentials_is_refused_before_any_request(web, url) -> None:
+    art = article_reader.fetch(url)
+    assert art.error and "login credentials" in art.error and "\n" not in art.error
+    assert web.seen == []  # nothing was sent, so no Authorization header went out either
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://user:secretpass@inner.example/story",
+        "https://user@inner.example/story",
+        "//user:secretpass@inner.example/story",
+    ],
+)
+def test_a_redirect_carrying_login_credentials_is_not_followed(web, location) -> None:
+    web.state["handler"] = lambda req: httpx.Response(302, headers={"location": location})
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error and "login credentials" in art.error
+    # Only the first page was fetched: the credential-bearing destination never got a request.
+    assert [str(r.url) for r in web.seen] == ["https://news.example/a"]
+    assert all("authorization" not in r.headers for r in web.seen)
+
+
+def test_a_credential_refusal_echoes_no_credentials(web, caplog) -> None:
+    caplog.set_level(logging.DEBUG)
+    initial = article_reader.fetch("https://user:secretpass@example.com/article")
+    web.state["handler"] = lambda req: httpx.Response(
+        302, headers={"location": "https://user:secretpass@inner.example/story"}
+    )
+    redirected = article_reader.fetch("https://news.example/a")
+    for art in (initial, redirected):
+        assert art.error and "login credentials" in art.error
+        assert "secretpass" not in art.error
+        assert "user:" not in art.error
+    assert "secretpass" not in caplog.text
+
+
+def test_credential_free_urls_and_redirects_still_work(web) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/old":
+            return httpx.Response(302, headers={"location": "/new"})
+        return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"})
+
+    web.state["handler"] = handler
+    art = article_reader.fetch("https://news.example/old")
+    assert art.error is None
+    assert art.final_url == "https://news.example/new"
+    assert all("authorization" not in r.headers for r in web.seen)
 
 
 @pytest.mark.parametrize(

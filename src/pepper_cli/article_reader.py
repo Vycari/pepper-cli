@@ -5,7 +5,8 @@ plain third-party GET: a browser-like ``User-Agent``, a per-read timeout and an 
 deadline, a redirect cap and a byte cap, only to public internet addresses (a feed item's link
 is third-party text, so a link or redirect to loopback, a private network or a link-local
 metadata address is refused before anything is sent), and never the Pepper token, cookies or
-any other credential (the client is built here, apart from the API client). Parsing is the
+any other credential, including username or password user information in the link itself or
+in a redirect (the client is built here, apart from the API client). Parsing is the
 stdlib ``html.parser``: no new dependency, and no attempt at JavaScript or paywalls; a page
 that will not read degrades to :attr:`Article.error`, one line.
 """
@@ -60,6 +61,16 @@ class _InsecureRedirect(Exception):
     """The site answered HTTPS with a redirect to HTTP, which would not be protected."""
 
 
+class _CredentialUrl(Exception):
+    """The link (or a redirect) carries username or password user information.
+
+    ``httpx`` turns URL user information into an ``Authorization`` header, and this reader
+    never sends credentials to a third-party site, so such a URL is refused outright
+    (never stripped and followed). Carries no URL detail, so nothing about the supplied
+    credentials can reach an error message.
+    """
+
+
 def _literal(host: str) -> list[str] | None:
     """``[host]`` when ``host`` is an IP address literal, else ``None``."""
     try:
@@ -80,6 +91,11 @@ def _is_public(address: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     return ip.is_global and not ip.is_multicast
+
+
+def _has_credentials(url: httpx.URL) -> bool:
+    """Whether ``url`` carries username or password user information."""
+    return bool(url.username or url.password)
 
 
 def _refuse_non_public(request: httpx.Request) -> None:
@@ -342,6 +358,10 @@ def fetch(url: str) -> Article:
     deadline = time.monotonic() + DEADLINE_SECONDS
     cut_short = False  # the last request's timeout was the deadline's remainder, not 15 s
     try:
+        # Before the first request: URL user information would become an Authorization
+        # header to a third-party site, which this reader never sends credentials to.
+        if _has_credentials(httpx.URL(url)):
+            raise _CredentialUrl
         with httpx.Client(
             follow_redirects=False,
             timeout=TIMEOUT_SECONDS,
@@ -373,7 +393,10 @@ def fetch(url: str) -> Article:
                             return art
                         if hop == MAX_REDIRECTS:
                             raise httpx.TooManyRedirects("too many redirects", request=resp.request)
-                        if resp.url.scheme == "https" and httpx.URL(target).scheme == "http":
+                        target_url = httpx.URL(target)
+                        if _has_credentials(target_url):
+                            raise _CredentialUrl
+                        if resp.url.scheme == "https" and target_url.scheme == "http":
                             raise _InsecureRedirect
                         current = target
                         continue
@@ -404,6 +427,12 @@ def fetch(url: str) -> Article:
         art.error = (
             "the site redirected from HTTPS to HTTP, which I will not follow; "
             "open the link in a browser"
+        )
+        return art
+    except _CredentialUrl:
+        art.error = (
+            "the link contains login credentials, which I will not send to a third-party "
+            "site; open the link in a browser"
         )
         return art
     except httpx.TooManyRedirects:
