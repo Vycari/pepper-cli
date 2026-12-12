@@ -1985,6 +1985,48 @@ def _mention_ids(raw: object) -> list[str]:
     return ids
 
 
+# MIRROR: src/pepper/api/groups/_responses.py::DirectCardResult
+@dataclass(frozen=True)
+class DirectCardResult:
+    """One card's outcome from ``POST .../topics/{tid}/cards``.
+
+    ``action`` is open: the server's known values are ``posted``, ``edited``, ``unchanged``,
+    ``deleted`` and ``skipped``, but an unknown one is kept as sent, never rejected.
+    ``reason`` says why an entry was skipped (or otherwise not applied), when the server does.
+    """
+
+    atom_id: str
+    action: str
+    message_id: str | None = None
+    reason: str | None = None
+
+
+# MIRROR: src/pepper/api/groups/_responses.py::DirectCardsResponse
+@dataclass(frozen=True)
+class DirectCardsResponse:
+    """The answer to posting Card Atom straight into a topic: one result per entry."""
+
+    cards: list[DirectCardResult] = field(default_factory=list)
+
+
+def direct_cards_response_from_dict(raw: object) -> DirectCardsResponse:
+    """Parse the direct-cards answer, tolerating unknown fields and unknown actions."""
+    what = "direct cards response"
+    rows = _wire_get(_wire_row(raw, what), "cards", what, list)
+    results: list[DirectCardResult] = []
+    for item in rows:
+        row = _wire_row(item, "direct card result")
+        results.append(
+            DirectCardResult(
+                atom_id=_wire_get(row, "atom_id", "direct card result", str),
+                action=_wire_get(row, "action", "direct card result", str),
+                message_id=_wire_opt(row, "message_id", "direct card result", None, str),
+                reason=_wire_opt(row, "reason", "direct card result", None, str),
+            )
+        )
+    return DirectCardsResponse(cards=results)
+
+
 def group_message_from_dict(row: dict[str, Any]) -> GroupMessage:
     """Parse one message. A free function so the page read and any later
     single-message read parse through one place and cannot drift."""
@@ -4712,6 +4754,26 @@ class ApiClient:
         )
         return _wire_field(resp.json(), "message", "group message response", dict)
 
+    def post_group_cards(self, group_id: str, topic_id: str, *, atom: bytes) -> dict[str, Any]:
+        """``POST /api/v1/groups/{gid}/topics/{tid}/cards`` — post Card Atom (an Atom
+        ``<feed>`` of cards, or one bare ``<entry>``) straight into a topic.
+
+        The body is the raw XML, ``application/atom+xml``. Returns the server's answer
+        as sent (``{"cards": [...]}``); parse it with :func:`direct_cards_response_from_dict`.
+        A 404 is "not a member, topic not in the room, or direct cards are off for this
+        room"; 415 and 422 name a body the server could not read; 503 is groups being
+        unavailable (cards before the failure stand, and a resend reports them unchanged).
+        """
+        resp = self._request(
+            "POST",
+            f"/api/v1/groups/{group_id}/topics/{topic_id}/cards",
+            content=atom,
+            extra_headers={"Content-Type": "application/atom+xml"},
+        )
+        body = resp.json()
+        _wire_field(body, "cards", "direct cards response", list)
+        return body
+
     def upload_group_attachment(
         self, group_id: str, *, filename: str, content: bytes, content_type: str
     ) -> dict[str, Any]:
@@ -5795,6 +5857,7 @@ class ApiClient:
         params: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         files: dict[str, Any] | None = None,
+        content: bytes | None = None,
         timeout: float | None = None,
         allow_not_modified: bool = False,
     ) -> httpx.Response:
@@ -5806,7 +5869,8 @@ class ApiClient:
 
         ``params`` are query parameters, ``extra_headers`` merges over the
         bearer (``Idempotency-Key`` is the only caller today), and ``files``
-        is a multipart body for the one upload endpoint. All three exist
+        is a multipart body for the one upload endpoint, ``content`` a raw body (its
+        ``Content-Type`` rides in ``extra_headers``). All of them exist
         because ``/api/v1/groups`` needs them; they default to ``None`` so
         every caller written before them is untouched. ``timeout`` overrides the client's
         timeout for this request only; ``None`` keeps the client's (never "no timeout").
@@ -5829,6 +5893,7 @@ class ApiClient:
             json=json,
             params=params,
             files=files,
+            content=content,
             headers=headers,
             timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
         )

@@ -135,6 +135,9 @@ VERBS = frozenset(
         "uninstall",
         "leave",
         "post",
+        # `messages card ... [FILE | -]` posts Card Atom (a feed of cards, or one entry) into a
+        # topic: like `post`, but the body is an Atom document and the answer is per card.
+        "card",
         "react",
         "unreact",
         "archive",
@@ -1236,6 +1239,9 @@ POST_ROUTES: dict[str, object] = {
         "state": "candidate",
     },
     f"/api/v1/groups/{_G}/topics/{_T}/messages": {"message": {**_MESSAGE, "topic_id": _T}},
+    f"/api/v1/groups/{_G}/topics/{_T}/cards": {
+        "cards": [{"atom_id": "urn:card:1", "message_id": None, "action": "posted"}]
+    },
     f"/api/v1/scheduled-tasks/{_TASK}/renew": _TASK_ROW,
     f"/api/v1/scheduled-tasks/{_TASK}": _TASK_ROW,
     f"/api/v1/scheduled-tasks/{_TASK}/cancel": {**_TASK_ROW, "active": False},
@@ -1490,6 +1496,7 @@ JSON_CASES: dict[str, list[str]] = {
     "topics search": ["topics", "search", "q"],
     "messages list": ["messages", "list", "--room", _G, "--topic", _T],
     "messages post": ["messages", "post", "--room", _G, "--topic", _T, "hi"],
+    "messages card": ["messages", "card", "--room", _G, "--topic", _T, "body.md"],
     "messages edit": ["messages", "edit", "--room", _G, _M, "better"],
     "messages delete": ["messages", "delete", "--room", _G, _M, "--yes"],
     "messages react": ["messages", "react", "--room", _G, _M, "+1"],

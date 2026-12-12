@@ -308,7 +308,19 @@ ever want to look back at a specific conversation in detail.
   marks them read). `pepper messages post --room <room> --topic <topic>
   <message>` sends one as yourself — attach a file with `--attach`, thread it as
   a reply with `--reply-to`, or mention someone with `--mention` so it pings
-  them. `messages edit`, `delete`, `react` and `unreact` work on your messages;
+  them.
+<!-- rollout: room-card-atom-direct -->
+  `pepper messages card --room <room> --topic <topic> cards.xml` posts cards
+  you have written as Card Atom (an Atom file with a list of cards, or just one
+  entry) straight into a topic, without going through Pepper. Use `-` or pipe
+  the file in to read it from standard input. It prints one line per card:
+  `posted`, `edited`, `unchanged`, `deleted` or `skipped` (with the reason),
+  then the card's id. A skipped card doesn't make the command fail. Only rooms
+  where this has been turned on take cards; elsewhere you'll be told the room
+  can't take them. If the room is briefly unavailable partway through, send the
+  same file again: cards that already went in show as `unchanged`.
+<!-- /rollout -->
+  `messages edit`, `delete`, `react` and `unreact` work on your messages;
   `pepper attachments download --room <room> <attachment> --out PATH` saves a
   file. `pepper members list --room <room>` lists who's in, and `members
   invite`, `remove` and `edit --role owner|member` change that. `pepper sharing
