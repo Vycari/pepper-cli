@@ -1514,7 +1514,7 @@ def _build_parser(
         "search",
         help="Look a person up by email address or part of a name.",
         description="An exact email address, else part of a name or address.",
-        parents=[_json_parent],
+        parents=[_json_parent, _before_parent],
     )
     p.add_argument("query", metavar="QUERY", help="An email address or part of a name.")
     p.add_argument(

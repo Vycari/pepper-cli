@@ -180,10 +180,16 @@ def meeting_people(body: dict[str, Any]) -> None:
         if worn:
             _line(f"    labels: {worn}")
         o = p.get("outstanding")
-        todos = o.get("todos") if isinstance(o, dict) else None
-        for t in todos or []:
-            if isinstance(t, dict):
-                _line(f"    {_todo_line(t)}")
+        todos = [
+            t
+            for t in (o.get("todos") if isinstance(o, dict) else None) or []
+            if isinstance(t, dict)
+        ]
+        for t in todos:
+            _line(f"    {_todo_line(t)}")
+        total = int(o.get("todo_count") or 0) if isinstance(o, dict) else 0
+        if total > len(todos):
+            _line(f"    [dim]and {total - len(todos)} more[/dim]")
     last_time = body.get("last_time")
     if isinstance(last_time, dict):
         title = _s(last_time.get("title")) if last_time.get("title") else "(no title)"

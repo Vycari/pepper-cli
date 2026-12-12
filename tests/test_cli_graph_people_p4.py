@@ -407,3 +407,21 @@ def test_unreadable_shared_work_says_so(server, capsys) -> None:
     server.reply(_PERSON, {"status": "ok", "person": body})
     assert cli.main(["graph", "person", _ID]) == 0
     assert "shared files could not be read" in capsys.readouterr().out
+
+
+def test_meeting_says_how_many_more_todos_an_attendee_has(server, capsys) -> None:
+    body = _meeting()
+    first = body["people"][0]  # type: ignore[index]
+    first["outstanding"] = {"kind": "todo", "todos": [_TODO], "todo_count": 5, "next_meeting": None}
+    server.reply(_MEETING, body)
+    assert cli.main(["graph", "meeting", "ev1"]) == 0
+    assert "and 4 more" in capsys.readouterr().out
+
+
+def test_search_pages_with_the_cursor_it_prints(server, capsys) -> None:
+    server.reply(_PEOPLE, {"status": "ok", "people": [_row()], "next_cursor": "c2"})
+    assert cli.main(["graph", "search", "casey"]) == 0
+    assert "more: --before c2" in capsys.readouterr().out
+    assert cli.main(["graph", "search", "casey", "--before", "c2"]) == 0
+    params = server.seen[1].url.params
+    assert params["q"] == "casey" and params["cursor"] == "c2"
