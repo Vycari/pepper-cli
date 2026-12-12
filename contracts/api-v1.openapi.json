@@ -2740,6 +2740,21 @@
         ],
         "type": "object"
       },
+      "CadenceOut": {
+        "properties": {
+          "current_gap_days": {
+            "type": "integer"
+          },
+          "usual_gap_days": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "usual_gap_days",
+          "current_gap_days"
+        ],
+        "type": "object"
+      },
       "CalendarAccountSelectionIn": {
         "properties": {
           "selections": {
@@ -2957,6 +2972,10 @@
                 "type": "null"
               }
             ]
+          },
+          "reach_out": {
+            "default": false,
+            "type": "boolean"
           },
           "tie": {
             "anyOf": [
@@ -7437,6 +7456,16 @@
               }
             ]
           },
+          "cadence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CadenceOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "entity_id": {
             "format": "uuid",
             "type": "string"
@@ -7583,6 +7612,16 @@
               "$ref": "#/components/schemas/PersonMeetingOut"
             },
             "type": "array"
+          },
+          "where_things_stand": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WhereThingsStandOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "withheld": {
             "type": "boolean"
@@ -12319,6 +12358,32 @@
         },
         "type": "object"
       },
+      "StandLineOut": {
+        "properties": {
+          "href": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text",
+          "href"
+        ],
+        "type": "object"
+      },
       "StepUpStartRequest": {
         "properties": {
           "purpose": {
@@ -14656,6 +14721,24 @@
           "redeem_url",
           "code",
           "expires_in"
+        ],
+        "type": "object"
+      },
+      "WhereThingsStandOut": {
+        "properties": {
+          "footer": {
+            "type": "string"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/StandLineOut"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lines",
+          "footer"
         ],
         "type": "object"
       },
@@ -25346,6 +25429,15 @@
                   "type": "null"
                 }
               ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "reach_out",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
             }
           },
           {
