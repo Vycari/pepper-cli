@@ -177,6 +177,16 @@ def test_415_is_reported(serve, tmp_path, capsys) -> None:
     assert "content type" in capsys.readouterr().err
 
 
+def test_413_says_to_send_smaller_parts(serve, tmp_path, capsys) -> None:
+    serve(httpx.Response(413, json={"detail": "send at most 1 MiB of Atom per request"}))
+    feed = tmp_path / "cards.xml"
+    feed.write_bytes(_FEED)
+
+    assert cli.main(_argv(str(feed))) == 1
+
+    assert "1 MiB" in capsys.readouterr().err
+
+
 def test_a_malformed_answer_exits_non_zero(serve, tmp_path, capsys) -> None:
     serve(httpx.Response(200, json={"nope": []}))
     feed = tmp_path / "cards.xml"

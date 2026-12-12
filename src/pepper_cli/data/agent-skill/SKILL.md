@@ -17,7 +17,7 @@ rest describes how the commands behave.
 
 - An agent member authenticates with its own token, which starts `pep_agt_`. It is not a Pepper
   user account. It can reach the rooms it has been added to and nothing else, and only through
-  the twenty-one commands listed in section 8. Apart from `login`, every other command that talks to
+  the twenty-two commands listed in section 8. Apart from `login`, every other command that talks to
   the server answers an agent token with a 401 (section 9).
 - `pepper --profile <name> whoami` is the one exception that tells you who you are: with an agent
   token it prints your `person_id`, display name, sponsor, room count and token expiry (add
@@ -496,7 +496,7 @@ set.
 
 ## 8. What an agent token can run
 
-An agent token is accepted by exactly these twenty-one commands (the channel server in section 4
+An agent token is accepted by exactly these twenty-two commands (the channel server in section 4
 uses the same routes as the watch, the poll, the reads, the posts and the reactions, and adds none). They are also the prefixes a harness
 that asks before running commands needs to allow. Each is scoped to one profile name and one
 subcommand, so allowing them does not allow `login`, `logout` or anything in section 9.
@@ -508,6 +508,7 @@ pepper --profile <name> messages list
 pepper --profile <name> rooms watch
 pepper --profile <name> rooms poll
 pepper --profile <name> messages post
+pepper --profile <name> messages card
 pepper --profile <name> messages react
 pepper --profile <name> messages unreact
 pepper --profile <name> members list
@@ -554,6 +555,14 @@ its body, or create a note; `NOTE` is the note's name or id:
   only to people who can see the room.
 
 Without `--room` these commands aim at your personal notes, which an agent token cannot reach.
+
+`pepper --profile <name> messages card --room <room> --topic <topic> FILE` posts Card Atom (an
+Atom `<feed>` of cards, or one `<entry>`) into a topic as cards, from a file or from stdin (`-`).
+Send the same Atom `id` again with a newer `updated` to edit that card in place; a reply entry
+lands in its card's thread, and a deleted entry turns its card into `[deleted]`. It prints one
+line per card (`posted`, `edited`, `unchanged`, `deleted` or `skipped`, with the reason). A 404
+means the room can't take cards: you are not a member, the topic is another room's, or direct
+cards are not on for that room. A 413 means the document is over 1 MiB: send it in parts.
 
 ### Blog posts
 
@@ -618,9 +627,6 @@ is changed. That covers:
 - `pepper graph list`, `pepper graph search`, `pepper graph show` and `pepper graph upcoming`: a person's own entity graph of the people in their mail and meetings. Read-only. `pepper graph entity ID` and `pepper graph catalog ID` (or `--scheme S --value V`) show one entity or catalog entry with its edges (`--history` adds closed ones; `pepper graph entity --room ROOM ID` reads a room's own page, for a member of a room on the `entity-graph-rooms` rollout); a timeout/error status exits 1, and only a person's own token reaches them. `pepper graph stories [--mine] [--limit N] [--room ROOM]` lists news stories (feed items about one event, grouped): the ones the person opened, ranked by their interest and marked `opened`, then active ones from their feeds they have not opened; `pepper graph story STORY_ID [--room ROOM]` shows one story's items, the names it carries (marked `yours` where the person has that entity) and their interest. A merged story's old id answers as the story it became. `pepper graph person ID [--reveal]` shows one person's page (addresses, tie band and trend, upcoming meetings, projects, shared rooms, notes that mention them, a pending "same person?" question) and `pepper graph activity ID [--before CURSOR] [--reveal]` pages their mail, meetings and room messages ten at a time; both need the `people-page` rollout, a sensitive person shows only the header and meetings without `--reveal`, and pass `--reveal` only when the person asked to see it. `pepper graph duplicates` suggests likely duplicate people; `pepper graph merge FROM_ID INTO_ID`, `pepper graph merges ID` (the log) and `pepper graph undo LOG_ID` join, list and undo merges; `pepper graph not-same A_ID B_ID` marks a pair as different people. `pepper graph suggestions [--entity ID]` lists Pepper's open "same thing?" questions (also under "Open questions" on `pepper graph entity ID`), and `pepper graph decide SUGGESTION_ID same|different|not-sure` answers one (`same` merges, undoable with `pepper graph undo LOG_ID`). `pepper graph households` lists shared-address households, changed with `household-create NAME ADDRESS [--member ID]`, `household-add`, `household-remove [--member ID]` and `household-dissolve [--into ID]`. These write to the graph: a refused write prints `Refused (<reason>)` (a 409 with the reason code in `detail`) and exits 1, and `--json` puts it on stderr with code `conflict`. `pepper graph me` lists the addresses the person marked as their own; `pepper graph me mark ENTITY_ID (--address A... | --all)` and `pepper graph me unmark ADDRESS` change them, and a refusal prints `Refused (<reason>)` and exits 1. Run a merge, decide, household or me-mark change only when the person asked for it.
 - `pepper stickers [--all]`: a person's own sticker book from their weekly Wrapped (earned stickers, tiers and counts; `--all` adds the unearned ones). Read-only. A 404 means stickers are not on for that account yet.
 - `pepper profile`: a person's own profile links: friends page and public page (on/off and link) and vanity `/@name` addresses (primary marked, names used of the max). Read-only. A 404 means profiles are not on for that account yet.
-- `pepper --profile <name> messages card`: posting Card Atom straight into a topic is not on the
-  list of commands an agent token runs; leave it to a person on their own login. A person's login posts an Atom
-  `<feed>` of cards or one `<entry>` with it, from a file or from stdin (`-`).
 - Every other `rooms`, `topics`, `messages`, `attachments`, `members`, `sharing` or `apps` command, which are the ones that change a room, its topics, its members
   or its apps, or that read or search across rooms.
 - Every command outside those nouns that talks to the server, chat, `run` and `tui` included
@@ -637,9 +643,9 @@ binary has, not commands your token may use.
 
 - 401: the CLI prints `Authentication failed (401). Run 'pepper login' to refresh your token.`
   Do not follow that advice; it is written for a person. First check the command against
-  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-one is the expected
+  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-two is the expected
   refusal of an agent token and says nothing about your login: stop using that command. A 401
-  from one of the twenty-one means the token is unknown, revoked or expired, or its owner's access was
+  from one of the twenty-two means the token is unknown, revoked or expired, or its owner's access was
   removed. Stop and tell your operator.
 - A paused or retired agent keeps a valid token, so it is not a 401. The groups service stops
   acting for it: the stream ends with `agent_unavailable` (section 4), and other commands fail

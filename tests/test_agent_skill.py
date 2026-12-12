@@ -84,6 +84,7 @@ _AGENT_COMMANDS = frozenset(
         "rooms watch",
         "rooms poll",
         "messages post",
+        "messages card",
         "messages react",
         "messages unreact",
         "members list",

@@ -7284,6 +7284,14 @@ def _report_cards_error(exc: api_client.ApiError, args: argparse.Namespace) -> i
             status=415,
         )
         return 1
+    if exc.status == 413:
+        _emit_error(
+            args,
+            "validation",
+            "the document is over the server's 1 MiB limit; send the cards in smaller parts",
+            status=413,
+        )
+        return 1
     if exc.status == 422:
         detail = exc.detail or "the document could not be read"
         _emit_error(args, "validation", f"couldn't read the Card Atom: {detail}", status=422)
