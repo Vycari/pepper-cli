@@ -1462,18 +1462,59 @@ def _build_parser(
         sub_graph,
         "list",
         help="Your strongest ties, strongest first.",
-        parents=[_json_parent],
+        description=(
+            "Your people, strongest tie first. With the people-page rollout each row also shows "
+            "its labels, what is outstanding with them, and whether they are due a message."
+        ),
+        parents=[_json_parent, _before_parent],
     )
     p.add_argument(
         "--limit", type=int, default=10, metavar="N", help="How many people (default 10, max 50)."
     )
+    p.add_argument(
+        "--reach-out",
+        action="store_true",
+        help=(
+            "Only the people it has been much longer than usual since you were in touch with, "
+            "and with nothing scheduled soon. Needs the people-page rollout."
+        ),
+    )
+    p.add_argument(
+        "--label",
+        metavar="LABEL_ID",
+        help=(
+            "Only the people wearing this label (see 'graph labels'). Needs the people-page "
+            "rollout."
+        ),
+    )
     p.set_defaults(handler=cmd_graph_people)
+    p = add_graph_verb(
+        sub_graph,
+        "labels",
+        help="Your people labels, each with how many people wear it.",
+        description="Your people labels by name, with each one's id for 'graph list --label'.",
+        parents=[_json_parent],
+    )
+    p.set_defaults(handler=cmd_graph_labels)
+    p = add_graph_verb(
+        sub_graph,
+        "meeting",
+        help="The People section of one meeting: who is coming and what is open with them.",
+        description=(
+            "Each attendee the graph holds, strongest tie first, with their labels and the to-dos "
+            "open with them; when you all last met; and your notes that name them. Needs the "
+            "people-page rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument("event", metavar="EVENT_ID", help="A calendar event id (see 'graph upcoming').")
+    p.set_defaults(handler=cmd_graph_meeting)
     p = add_graph_verb(
         sub_graph,
         "search",
         help="Look a person up by email address or part of a name.",
         description="An exact email address, else part of a name or address.",
-        parents=[_json_parent],
+        parents=[_json_parent, _before_parent],
     )
     p.add_argument("query", metavar="QUERY", help="An email address or part of a name.")
     p.add_argument(
@@ -11949,13 +11990,103 @@ def cmd_graph_people(args: argparse.Namespace) -> int:
             _emit_error(args, "usage", "QUERY must not be blank.")
             return 2
 
+    cursor: str | None = None
+    if getattr(args, "before", None) is not None:
+        cursor = args.before.strip()
+        if not cursor:
+            _emit_error(args, "usage", "--before must not be blank.")
+            return 2
+    label: str | None = None
+    if getattr(args, "label", None) is not None:
+        label = args.label.strip()
+        if not label:
+            _emit_error(args, "usage", "--label must not be blank.")
+            return 2
+    reach_out = bool(getattr(args, "reach_out", False))
+
     def run(api: api_client.ApiClient) -> int:
-        body = api.graph_people(query, limit=limit)
-        envelope = _list_envelope(body.get("people") or [], status=body.get("status"))
-        _emit(envelope, args, lambda: graph_view.people(body, query=query))
+        body = api.graph_people(query, limit=limit, cursor=cursor, label=label, reach_out=reach_out)
+        envelope = _list_envelope(
+            body.get("people") or [],
+            body.get("next_cursor"),
+            status=body.get("status"),
+            **(
+                {"outstanding_status": body["outstanding_status"]}
+                if body.get("outstanding_status")
+                else {}
+            ),
+        )
+        _emit(envelope, args, lambda: graph_view.people(body, query=query, reach_out=reach_out))
         return 0
 
-    return _run_personal(args, run, _report_graph_error)
+    report = _report_graph_filter_error if (label or reach_out or cursor) else _report_graph_error
+    return _run_personal(args, run, report)
+
+
+def _report_graph_filter_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
+    """``graph list`` with a filter or a cursor: 404 is a label that is not yours or the People
+    page not reaching the account; 422 is a cursor or label id the server rejects."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "Not found: that label is not one of yours, the People page is not available for "
+            "your account, or this server is too old.",
+            status=404,
+        )
+        return 1
+    if exc.status == 422:
+        _emit_error(
+            args, "usage", "The server rejected the --before cursor or --label id.", status=422
+        )
+        return 2
+    return _fail_api(args, exc)
+
+
+def cmd_graph_labels(args: argparse.Namespace) -> int:
+    """``pepper graph labels [--json]``: ``GET /api/v1/graph/labels``."""
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_labels()
+        _emit_list(body.get("labels") or [], args, lambda: graph_view.labels(body))
+        return 0
+
+    return _run_personal(args, run, _report_people_page_error)
+
+
+def cmd_graph_meeting(args: argparse.Namespace) -> int:
+    """``pepper graph meeting EVENT_ID [--json]``: ``GET /api/v1/graph/meetings/people``."""
+    event = args.event.strip()
+    if not event:
+        _emit_error(args, "usage", "EVENT_ID must not be blank.")
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_meeting_people(event)
+        if body.get("status") == "error":
+            if _json_mode(args):
+                _print_json(body)
+            _emit_error(args, "server", "The graph read failed; nothing to show. Try again.")
+            return 1
+        _emit(body, args, lambda: graph_view.meeting_people(body))
+        return 0
+
+    return _run_personal(args, run, _report_people_page_error)
+
+
+def _report_people_page_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
+    """A People page read with no id of its own 404s only when the ``people-page`` rollout does
+    not reach the account, or the server is too old to have the route."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "Not found: the People page is not available for your account, or this server is "
+            "too old.",
+            status=404,
+        )
+        return 1
+    return _fail_api(args, exc)
 
 
 def _report_graph_person_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:

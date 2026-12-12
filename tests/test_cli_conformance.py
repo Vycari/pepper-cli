@@ -165,6 +165,11 @@ VERBS = frozenset(
         # `graph person ID` reads one person's page (the People page); its pair, `graph activity
         # ID`, is the person's mail, meetings and room messages, paged like any `activity`.
         "person",
+        # `graph labels` lists the person labels (the People page's own kind of object, with
+        # how many people wear each), and `graph meeting EVENT_ID` reads one meeting's People
+        # section: a page by id, of meetings, which `graph show` (attendee cards) is not.
+        "labels",
+        "meeting",
         # `graph entity` and `graph catalog` read one page by id: the entity page and the shared
         # catalog entry, which are the graph's two kinds of object (not a `show` of a list row).
         "entity",
@@ -258,6 +263,8 @@ ROOM_NA = {
     "graph search": "the graph is your own, never a room's (D12 keeps a room's separate)",
     "graph show": "the graph is your own, never a room's (D12 keeps a room's separate)",
     "graph upcoming": "the graph is your own, never a room's (D12 keeps a room's separate)",
+    "graph labels": "the graph is your own, never a room's (D12 keeps a room's separate)",
+    "graph meeting": "the graph is your own, never a room's (D12 keeps a room's separate)",
     "graph catalog": "the graph is your own, never a room's (D12 keeps a room's separate)",
     **{
         f"graph {verb}": "the graph is your own, never a room's (D12 keeps a room's separate)"
@@ -888,6 +895,16 @@ ROUTES: dict[str, object] = {
         "attendees": [],
     },
     "/api/v1/graph/meetings/upcoming": {"status": "ok", "meetings": []},
+    "/api/v1/graph/labels": {"labels": []},
+    "/api/v1/graph/meetings/people": {
+        "status": "ok",
+        "found": False,
+        "event_id": "e1",
+        "people": [],
+        "outstanding_status": None,
+        "last_time": None,
+        "notes": [],
+    },
     "/api/v1/graph/merges": {"merges": []},
     "/api/v1/graph/duplicates": {"duplicates": []},
     "/api/v1/graph/suggestions": {"suggestions": []},
@@ -1469,6 +1486,8 @@ JSON_CASES: dict[str, list[str]] = {
     "graph me": ["graph", "me"],
     "graph person": ["graph", "person", "p1"],
     "graph activity": ["graph", "activity", "p1"],
+    "graph labels": ["graph", "labels"],
+    "graph meeting": ["graph", "meeting", "e1"],
     "todos list": ["todos", "list"],
     "rooms list": ["rooms", "list"],
     "rooms show": ["rooms", "show", _G],

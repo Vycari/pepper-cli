@@ -3238,13 +3238,44 @@ class ApiClient:
         """
         return _profile_from_dict(self._request("GET", "/api/v1/profile").json())
 
-    def graph_people(self, query: str | None = None, *, limit: int = 10) -> dict[str, Any]:
+    def graph_people(
+        self,
+        query: str | None = None,
+        *,
+        limit: int = 10,
+        cursor: str | None = None,
+        label: str | None = None,
+        reach_out: bool = False,
+    ) -> dict[str, Any]:
         """``GET /api/v1/graph/people``: people matching ``query``, else the strongest ties.
 
-        404 when the ``entity-graph`` rollout does not reach the caller.
+        ``cursor`` is a ``next_cursor`` from the page before. ``label`` keeps the people who wear
+        that label id, ``reach_out`` the people due a message. 404 when the ``entity-graph``
+        rollout does not reach the caller, or (with ``label`` or ``reach_out``) the
+        ``people-page`` rollout does not; 422 for a cursor the server rejects.
         """
-        params = {"limit": str(limit), **({"q": query} if query else {})}
+        params: dict[str, str] = {"limit": str(limit)}
+        if query:
+            params["q"] = query
+        if cursor:
+            params["cursor"] = cursor
+        if label:
+            params["label"] = label
+        if reach_out:
+            params["reach_out"] = "true"
         return self._get_object(f"/api/v1/graph/people?{urlencode(params)}")
+
+    def graph_labels(self) -> dict[str, Any]:
+        """``GET /api/v1/graph/labels``: the caller's people labels by name, each with how many
+        people wear it. 404 when the ``people-page`` rollout does not reach the caller."""
+        return self._get_object("/api/v1/graph/labels")
+
+    def graph_meeting_people(self, event_id: str) -> dict[str, Any]:
+        """``GET /api/v1/graph/meetings/people``: the People section of one meeting: each attendee
+        with what is open with them, when this group last met, and the notes that name them.
+        404 when the ``people-page`` rollout does not reach the caller."""
+        q = urlencode({"event": event_id})
+        return self._get_object(f"/api/v1/graph/meetings/people?{q}")
 
     def graph_event_brief(self, event_id: str) -> dict[str, Any]:
         """``GET /api/v1/graph/meetings/brief``: a card for each attendee of one calendar event."""
