@@ -7251,7 +7251,11 @@ def _read_card_atom(args: argparse.Namespace) -> bytes | None:
         return None
     if source in (None, "-"):
         buffer = getattr(sys.stdin, "buffer", None)
-        data = buffer.read() if buffer is not None else sys.stdin.read().encode()
+        try:
+            data = buffer.read() if buffer is not None else sys.stdin.read().encode()
+        except (OSError, UnicodeError) as exc:
+            _emit_error(args, "usage", f"couldn't read standard input: {exc}")
+            return None
     else:
         try:
             data = Path(source).read_bytes()
@@ -7332,10 +7336,12 @@ def cmd_messages_card(args: argparse.Namespace) -> int:
             answer = api.post_group_cards(group_id, topic_id, atom=atom)
         except api_client.ApiError as exc:
             return _report_cards_error(exc, args)
+        # Parsed before either output, so a malformed answer fails the same way with --json.
+        parsed = api_client.direct_cards_response_from_dict(answer)
         if _json_mode(args):
             _print_json(answer)
             return 0
-        for card in api_client.direct_cards_response_from_dict(answer).cards:
+        for card in parsed.cards:
             line = f"{card.action}  {card.atom_id}"
             if card.reason:
                 line += f"  ({card.reason})"

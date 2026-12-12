@@ -194,3 +194,38 @@ def test_a_malformed_answer_exits_non_zero(serve, tmp_path, capsys) -> None:
 
     assert cli.main(_argv(str(feed))) == 1
     assert "malformed response" in capsys.readouterr().err
+
+
+def test_a_malformed_card_fails_with_json_too(serve, tmp_path, capsys) -> None:
+    """VR-cf5e6ca2: --json printed a malformed answer and exited 0."""
+    serve(httpx.Response(200, json={"cards": [{"wrong": 1}]}))
+    feed = tmp_path / "cards.xml"
+    feed.write_bytes(_FEED)
+
+    assert cli.main([*_argv(str(feed)), "--json"]) == 1
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "malformed response" in json.loads(err)["error"]["message"]
+
+
+class _UnreadableStdin:
+    # Stands in for sys.stdin.buffer.
+    class buffer:
+        @staticmethod
+        def read() -> bytes:
+            raise IsADirectoryError(21, "Is a directory")
+
+
+def test_unreadable_stdin_is_a_usage_error_without_a_request(serve, monkeypatch, capsys) -> None:
+    """VR-dfe29f55: a stdin that can't be read crashed with a traceback."""
+    server = serve(httpx.Response(200, json=_ANSWER))
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: False)
+    monkeypatch.setattr("sys.stdin", _UnreadableStdin())
+
+    assert cli.main([*_argv("-"), "--json"]) == 2
+
+    out, err = capsys.readouterr()
+    assert server.requests == []
+    assert out == ""
+    assert json.loads(err)["error"]["code"] == "usage"
