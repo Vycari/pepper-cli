@@ -13206,6 +13206,14 @@ def _register_research_commands(sub: Any) -> None:
         metavar="QN",
         help="The open question (q1, q2, ...) this answers, as 'show' lists them.",
     )
+    p.add_argument(
+        "--withdraw",
+        metavar="NOTE_ID",
+        help=(
+            "Take back a steering note no run has read yet, instead of adding one. NOTE_ID is "
+            "the note's id from 'show --json'. In a room only the note's author may."
+        ),
+    )
     p.set_defaults(handler=cmd_research_projects_steer)
 
     p = sub_proj.add_parser(
@@ -14341,7 +14349,13 @@ def cmd_research_projects_steer(args: argparse.Namespace) -> int:
     may steer; with ``--room`` it asks y/N first, since the text is stored as written,
     attributed to you and read by the run that writes the report every member sees (§9.2).
     ``--yes`` is a no-op on a personal project.
+
+    ``--withdraw NOTE_ID`` takes back a note no run has read yet (``DELETE`` on the note);
+    it takes no text and no ``--question``, and asks nothing, since it only removes your own
+    guidance.
     """
+    if args.withdraw is not None:
+        return _research_steer_withdraw(args)
     if args.text == [_STEER_TEXT_STDIN]:
         text = _read_file_or_stdin("-", args)
         if text is None:
@@ -14376,6 +14390,42 @@ def cmd_research_projects_steer(args: argparse.Namespace) -> int:
             )
 
         _emit(note, args, human)
+        return 0
+
+    return _with_api(run, _report_research_error, args)
+
+
+def _research_steer_withdraw(args: argparse.Namespace) -> int:
+    """``steer --withdraw NOTE_ID``: take back an unread steering note (200 answers it).
+
+    409 (gone, another project's, or already claimed by a run) and a room 403 (only the author
+    may) print the server's own sentence through :func:`_report_research_error`."""
+    if args.text or args.question is not None:
+        _emit_error(args, "usage", "--withdraw takes a note id, not guidance text or --question")
+        return 2
+    if not _valid_uuid(args.withdraw):
+        _emit_error(
+            args,
+            "usage",
+            "--withdraw needs the note's id (a UUID); 'pepper research-projects show "
+            "PROJECT --json' lists the pending notes with their ids",
+        )
+        return 2
+    note_id = args.withdraw.lower()
+
+    def run(api: api_client.ApiClient) -> int:
+        group_id, project_id = _research_target(api, args)
+        if project_id is None:
+            return 2
+        note = api.withdraw_research_steering(project_id, note_id, group_id=group_id)
+        _emit(
+            note,
+            args,
+            lambda: render.info(
+                f"Withdrew the steering note for {args.project}. No run will read it.",
+                soft_wrap=True,
+            ),
+        )
         return 0
 
     return _with_api(run, _report_research_error, args)
