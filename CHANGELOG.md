@@ -10,6 +10,7 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
   cards, or one entry) straight into a room topic and prints one line per card. It needs the
   server's `POST /api/v1/groups/{group_id}/topics/{topic_id}/cards`
   (Vycari/pepper#7745), which is behind the room-scoped `room-card-atom-direct` rollout.
+- `pepper research-projects steer PROJECT --withdraw NOTE_ID` takes back a steering note no run has read yet, for personal and room projects. The server's refusals (already read, gone, not yours in a room) print as its own sentence. Fixes #345.
 
 ## 0.11.0 — 2026-12-03
 

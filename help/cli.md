@@ -267,7 +267,10 @@ ever want to look back at a specific conversation in detail.
   research projects (`--room <room>` for a room's), and `show <project>` gives
   one in full; `--report` prints its report. `create` starts a new one from a
   brief you write in your editor, `run` starts a run now (`--wait` waits for
-  it to finish), `steer` leaves guidance for the next run, `edit` changes the
+  it to finish), `steer` leaves guidance for the next run (`steer <project>
+  --withdraw <note id>` takes a note back before any run has read it; `show
+  --json` lists the waiting notes with their ids, and in a room only the person
+  who wrote a note can withdraw it), `edit` changes the
   brief or puts it on a schedule, and `pause` / `resume` stop and restart it.
   `pepper research-items list --project <project>` shows what a project has
   found, numbered: `research-items show <number>` prints one, `take` keeps a
