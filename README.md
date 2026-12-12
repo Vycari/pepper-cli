@@ -114,7 +114,7 @@ covers every option.
 | Area | Commands |
 | --- | --- |
 | Talk to Pepper | `pepper` (full-screen view), `pepper <message>`, `chat`, `run` (run a prompt file as a script) |
-| Rooms | `rooms`, `topics`, `messages`, `members`, `attachments`, `apps`, `sharing` |
+| Rooms | `rooms`, `topics`, `messages` (`messages card` posts Card Atom into a topic), `members`, `attachments`, `apps`, `sharing` |
 | Your day | `next`, `calendar`, `todos`, `brief`, `scheduled-tasks`, `drafts`, `preferences` |
 | What Pepper keeps | `notes`, `comments`, `blog`, `artifacts`, `skills`, `hubs`, `graph`, `takeout` |
 | Research and following | `research-projects`, `research-items`, `following`, `feed` |
