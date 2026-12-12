@@ -6,6 +6,11 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ## Unreleased
 
+- `pepper messages card --room ROOM --topic TOPIC [FILE | -]` posts Card Atom (an Atom feed of
+  cards, or one entry) straight into a room topic and prints one line per card. It needs the
+  server's `POST /api/v1/groups/{group_id}/topics/{topic_id}/cards`
+  (Vycari/pepper#7745), which is behind the room-scoped `room-card-atom-direct` rollout.
+
 ## 0.11.0 — 2026-12-03
 
 Run a room's blog from the terminal (`pepper blog`), gather rooms in hubs (`pepper hubs`), put pictures

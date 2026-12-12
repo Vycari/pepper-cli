@@ -44,7 +44,7 @@ Subcommands:
   ``create``/``edit``/``delete`` refuse ``--room``.
 - ``pepper rooms list | show | create | edit | archive | unarchive | leave | mute |
   unmute | activity | watch``, ``pepper topics list | create | edit | archive |
-  unarchive | search``, ``pepper messages list | post | edit | delete | react |
+  unarchive | search``, ``pepper messages list | post | card | edit | delete | react |
   unreact`` and ``pepper attachments download`` — read and post in your rooms and
   their topics. A room that is the container is ``--room ROOM`` (``rooms show ROOM``
   takes it as the object); a topic is ``--topic``. ``pepper rooms watch [--room ROOM
@@ -54,6 +54,9 @@ Subcommands:
   event, and reconnects from its cursor; ``--room``/``--topic`` have the server
   narrow it to one room or topic (exit 3 when the server can no longer replay
   from the cursor asked for). The destructive ones confirm unless ``--yes``.
+  ``pepper messages card --room ROOM --topic TOPIC [FILE | -]`` posts Card Atom
+  (an Atom ``<feed>`` of cards, or one bare ``<entry>``) straight into a topic and
+  prints one line per card (``posted``/``edited``/``unchanged``/``deleted``/``skipped``).
   Reference client for the groups API — this is the surface a native port
   reproduces, so a shape change here mirrors the server contract, not the
   other way round. ``groups`` is a retired noun (a stub that exits 2).
@@ -2606,6 +2609,22 @@ def _build_parser(
         ),
     )
     p.set_defaults(handler=cmd_messages_post)
+
+    p = sub_messages.add_parser(
+        "card",
+        parents=[_room_req, _topic_parent(required=True), _json_parent],
+        help="Post Card Atom (an Atom feed of cards, or one entry) into a topic.",
+    )
+    p.add_argument(
+        "file",
+        nargs="?",
+        metavar="FILE",
+        help=(
+            "The Atom XML document: a <feed> of cards or one bare <entry>. "
+            "'-' (or omitted, with input piped in) reads it from stdin."
+        ),
+    )
+    p.set_defaults(handler=cmd_messages_card)
 
     p = sub_messages.add_parser(
         "edit", parents=[_room_req, _json_parent], help="Edit one of your messages."
@@ -7210,6 +7229,117 @@ def cmd_messages_post(args: argparse.Namespace) -> int:
             _print_json({**dataclasses.asdict(message), "topic_id": topic_id})
         else:
             human()
+        return 0
+
+    return _with_room_api(args, run)
+
+
+def _read_card_atom(args: argparse.Namespace) -> bytes | None:
+    """The Atom bytes for ``messages card``: FILE, or stdin for ``-`` / no FILE on a pipe.
+
+    ``None`` after printing the error (unreadable file, nothing to read, empty input) so
+    the caller exits 2 before any network call."""
+    from pathlib import Path
+
+    source = args.file
+    if source is None and _stdin_is_tty():
+        _emit_error(
+            args,
+            "usage",
+            "no Card Atom given (pass a FILE, or '-' / pipe it in to read stdin)",
+        )
+        return None
+    if source in (None, "-"):
+        buffer = getattr(sys.stdin, "buffer", None)
+        data = buffer.read() if buffer is not None else sys.stdin.read().encode()
+    else:
+        try:
+            data = Path(source).read_bytes()
+        except OSError as exc:
+            _emit_error(args, "usage", f"couldn't read {source!r}: {exc}")
+            return None
+    if not data.strip():
+        _emit_error(args, "usage", "the Card Atom document is empty")
+        return None
+    return data
+
+
+def _report_cards_error(exc: api_client.ApiError, args: argparse.Namespace) -> int:
+    """The statuses ``messages card`` can meet, said in terms of cards; the rest are the
+    usual room errors."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "this room can't take cards (not a member, wrong topic, or direct cards "
+            "aren't on for this room)",
+            status=404,
+        )
+        return 2
+    if exc.status == 415:
+        _emit_error(
+            args,
+            "validation",
+            "the server doesn't accept that content type; send an Atom XML document",
+            status=415,
+        )
+        return 1
+    if exc.status == 413:
+        _emit_error(
+            args,
+            "validation",
+            "the document is over the server's 1 MiB limit; send the cards in smaller parts",
+            status=413,
+        )
+        return 1
+    if exc.status == 422:
+        detail = exc.detail or "the document could not be read"
+        _emit_error(args, "validation", f"couldn't read the Card Atom: {detail}", status=422)
+        return 1
+    if exc.status == 503:
+        _emit_error(
+            args,
+            "server",
+            "rooms are unavailable right now. Cards sent before the failure stand; "
+            "send the same document again and they report as unchanged",
+            status=503,
+        )
+        return 1
+    return _report_room_error(exc, args)
+
+
+def cmd_messages_card(args: argparse.Namespace) -> int:
+    """``pepper messages card --room R --topic T [FILE | -] [--json]``.
+
+    Posts Card Atom (an Atom ``<feed>`` of cards, or one bare ``<entry>``) straight into a
+    topic. ``--topic`` is required, as for ``messages post``. Prints one line per card:
+    the action (``posted``, ``edited``, ``unchanged``, ``deleted``, ``skipped``, or whatever
+    newer action the server sends), the Atom id, and the reason when there is one.
+    ``--json`` prints the server's answer as sent.
+
+    Exit codes: 0 the request succeeded (even when some entries were ``skipped``; they are
+    shown) · 1 auth/API/transport · 2 bad input (no document, unreadable file, ambiguous or
+    unknown room or topic, or the server's 404).
+    """
+    atom = _read_card_atom(args)
+    if atom is None:
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        group_id = _need_group(api, args.room, args=args)
+        topic_id = _need_topic(api, group_id, args.topic, args=args)
+        try:
+            answer = api.post_group_cards(group_id, topic_id, atom=atom)
+        except api_client.ApiError as exc:
+            return _report_cards_error(exc, args)
+        if _json_mode(args):
+            _print_json(answer)
+            return 0
+        for card in api_client.direct_cards_response_from_dict(answer).cards:
+            line = f"{card.action}  {card.atom_id}"
+            if card.reason:
+                line += f"  ({card.reason})"
+            print(sanitize_line(line))
         return 0
 
     return _with_room_api(args, run)
