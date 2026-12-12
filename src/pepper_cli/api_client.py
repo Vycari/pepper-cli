@@ -4506,6 +4506,16 @@ class ApiClient:
             body["question_id"] = question_id
         return _fields(ResearchSteering, self._research_write("POST", path, body))
 
+    def withdraw_research_steering(
+        self, project_id: str, note_id: str, *, group_id: str | None = None
+    ) -> ResearchSteering:
+        """``DELETE /api/v1/research-projects/{id}/steering/{note_id}`` (200): take back a
+        steering note no run has read yet; answers the withdrawn note. 409 when the note is
+        gone, belongs to another project or a run already claimed it; in a room, 403 unless you
+        wrote it."""
+        path = _research_path(group_id, project_id, "steering", note_id)
+        return _fields(ResearchSteering, self._research_write("DELETE", path, None))
+
     def pause_research_project(
         self, project_id: str, *, group_id: str | None = None
     ) -> ResearchProjectDetail:

@@ -6,6 +6,8 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ## Unreleased
 
+- `pepper research-projects steer PROJECT --withdraw NOTE_ID` takes back a steering note no run has read yet, for personal and room projects. The server's refusals (already read, gone, not yours in a room) print as its own sentence. Fixes #345.
+
 ## 0.11.0 — 2026-12-03
 
 Run a room's blog from the terminal (`pepper blog`), gather rooms in hubs (`pepper hubs`), put pictures
