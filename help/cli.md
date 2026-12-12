@@ -159,7 +159,20 @@ ever want to look back at a specific conversation in detail.
   question Pepper has about them. `pepper graph activity <id>` lists your mail,
   meetings and room messages with them, newest first, ten at a time; it prints
   a `--before` value to see the next ten. A person you marked sensitive shows
-  only their name and upcoming meetings until you add `--reveal`.
+  only their name and upcoming meetings until you add `--reveal`. The page
+  starts with where things stand: how often you are usually in touch and how
+  long it has been, and what is open between you. Then it lists the to-dos
+  either of you owes, their labels and birthday, files you both work on, and
+  your note about them.
+- **Who to get back in touch with:** `pepper graph list --reach-out` lists the
+  people it has been much longer than usual since you were in touch with, and
+  who have nothing on the calendar soon. `pepper graph list` also shows each
+  person's labels and what is outstanding with them. `pepper graph labels`
+  lists your labels with their ids, and `pepper graph list --label <id>` shows
+  only the people with that label.
+- **Before a meeting:** `pepper graph meeting <event id>` shows who is coming,
+  what is open with each of them, when you all last met, and your notes
+  that name them. `pepper graph upcoming` lists the event ids.
 <!-- /rollout -->
 <!-- rollout: entity-graph -->
 - **News stories:** Pepper groups the articles and episodes your feeds publish

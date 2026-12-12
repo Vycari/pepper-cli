@@ -12,6 +12,31 @@ from pepper_cli.render import local_stamp as _stamp
 from pepper_cli.render import one_line as _s
 from pepper_cli.render import out_line as _line
 
+#: How each to-do direction reads.
+_DIRECTION = {"you_owe": "you owe", "they_asked": "they asked", "you_asked": "you asked"}
+
+#: Month names for a birthday, which has no year.
+_MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+
+#: What ``outstanding_status`` other than ``ok`` means.
+_OUTSTANDING_NOTE = {
+    "partial": "some of your to-dos could not be read, so this may be missing some",
+    "unavailable": "your to-dos could not be read just now",
+}
+
 #: What a ``status`` other than ``ok`` means, for a person reading the output.
 _STATUS_NOTE = {
     "timeout": "the read timed out; this is what it had so far",
@@ -40,6 +65,53 @@ def card(c: dict[str, Any], *, indent: str = "") -> None:
     if meetings:
         shown = ", ".join(_stamp(m.get("occurred_at")) for m in meetings)
         _line(f"{indent}  recent meetings: {shown}")
+    labels = _labels(c.get("labels"))
+    if labels:
+        _line(f"{indent}  labels: {labels}")
+    headline = _outstanding_headline(c.get("outstanding"))
+    if headline:
+        _line(f"{indent}  {headline}")
+    if c.get("reach_out"):
+        _line(f"{indent}  [yellow]Reach out:[/yellow] longer than usual since you were in touch")
+
+
+def _labels(rows: object) -> str:
+    """``Family, Work`` for a list of ``{id, name, colour}`` labels."""
+    if not isinstance(rows, list):
+        return ""
+    return ", ".join(_s(x.get("name")) for x in rows if isinstance(x, dict))
+
+
+def _due(t: dict[str, Any]) -> str:
+    """A to-do's due date: the calendar day for a date-only due, else the local time."""
+    due = t.get("due")
+    if not due:
+        return ""
+    return str(due)[:10] if t.get("due_is_date_only") else _stamp(due)
+
+
+def _todo_line(t: dict[str, Any]) -> str:
+    """``you owe · Send the deck · due 2026-12-14 (overdue)``."""
+    direction = _DIRECTION.get(str(t.get("direction")), _s(t.get("direction")))
+    due = _due(t)
+    when = f" · due {due}" if due else ""
+    late = " [red](overdue)[/red]" if t.get("overdue") else ""
+    return f"{direction} · {_s(t.get('title'))}{when}{late}"
+
+
+def _outstanding_headline(o: object) -> str:
+    """One line for a list row: the first open to-do (and how many more), else the next meeting."""
+    if not isinstance(o, dict):
+        return ""
+    todos = [t for t in o.get("todos") or [] if isinstance(t, dict)]
+    if o.get("kind") == "todo" and todos:
+        more = int(o.get("todo_count") or len(todos)) - 1
+        extra = f" [dim](+{more} more)[/dim]" if more > 0 else ""
+        return f"outstanding: {_todo_line(todos[0])}{extra}"
+    meeting = o.get("next_meeting")
+    if o.get("kind") == "next" and isinstance(meeting, dict):
+        return f"next: {_stamp(meeting.get('starts_at'))}"
+    return ""
 
 
 def _note(body: dict[str, Any]) -> None:
@@ -48,15 +120,80 @@ def _note(body: dict[str, Any]) -> None:
         _line(f"[yellow]{note}[/yellow]")
 
 
-def people(body: dict[str, Any], *, query: str | None) -> None:
+def people(body: dict[str, Any], *, query: str | None, reach_out: bool = False) -> None:
     """A lookup's matches, or the strongest ties."""
     rows = body.get("people") or []
     _note(body)
+    note = _OUTSTANDING_NOTE.get(str(body.get("outstanding_status")))
+    if note:
+        _line(f"[yellow]{note}[/yellow]")
     if not rows:
-        _line(f"[dim](nobody matches {_s(query)!r})[/dim]" if query else "[dim](no people)[/dim]")
-        return
+        if query:
+            _line(f"[dim](nobody matches {_s(query)!r})[/dim]")
+        elif reach_out:
+            _line("[dim](nobody is due a message)[/dim]")
+        else:
+            _line("[dim](no people)[/dim]")
     for row in rows:
         card(row)
+    nxt = body.get("next_cursor")
+    if nxt:
+        _line(f"[dim]more: --before {_s(nxt)}[/dim]")
+
+
+def labels(body: dict[str, Any]) -> None:
+    """The caller's labels, each with how many people wear it."""
+    rows = [x for x in body.get("labels") or [] if isinstance(x, dict)]
+    if not rows:
+        _line("[dim](no labels yet)[/dim]")
+        return
+    for x in rows:
+        count = int(x.get("people") or 0)
+        who = "person" if count == 1 else "people"
+        _line(
+            f"[bold]{_s(x.get('name'))}[/bold]  {count} {who}  "
+            f"[dim]{_s(x.get('colour'))} · {_s(x.get('id'))}[/dim]"
+        )
+
+
+def meeting_people(body: dict[str, Any]) -> None:
+    """The People section of one meeting: attendees, what is open with them, last time, notes."""
+    _note(body)
+    if not body.get("found"):
+        _line(f"[dim](the graph holds no attendees for event {_s(body.get('event_id'))})[/dim]")
+        return
+    _line(f"[bold]Event[/bold] {_s(body.get('event_id'))}")
+    note = _OUTSTANDING_NOTE.get(str(body.get("outstanding_status")))
+    if note:
+        _line(f"[yellow]{note}[/yellow]")
+    for p in body.get("people") or []:
+        if not isinstance(p, dict):
+            continue
+        tie = f"  ·  {_s(p.get('band_label'))}" if p.get("band_label") else ""
+        _line(f"  [bold]{_s(p.get('name'))}[/bold]{tie}  [dim]{_s(p.get('entity_id'))}[/dim]")
+        if p.get("sensitive"):
+            _line("    [dim](marked sensitive: the rest is hidden)[/dim]")
+            continue
+        last = _stamp(p.get("last_contact_at")) or "never"
+        _line(f"    last contact: {last}")
+        worn = _labels(p.get("labels"))
+        if worn:
+            _line(f"    labels: {worn}")
+        o = p.get("outstanding")
+        todos = o.get("todos") if isinstance(o, dict) else None
+        for t in todos or []:
+            if isinstance(t, dict):
+                _line(f"    {_todo_line(t)}")
+    last_time = body.get("last_time")
+    if isinstance(last_time, dict):
+        title = _s(last_time.get("title")) if last_time.get("title") else "(no title)"
+        _line(f"[bold]Last time you all met[/bold]  {_stamp(last_time.get('starts_at'))}  {title}")
+    notes = [n for n in body.get("notes") or [] if isinstance(n, dict)]
+    if notes:
+        _line("[bold]Notes[/bold]")
+        for n in notes:
+            when = _stamp(n.get("mentioned_at"))
+            _line(f"  {_s(n.get('title'))}  [dim]{when} · {_s(n.get('note_id'))}[/dim]")
 
 
 def brief(body: dict[str, Any]) -> None:
@@ -383,6 +520,15 @@ def person_page(body: dict[str, Any]) -> None:
     tie = _s(p.get("band_label")) or "past the top 150"
     trend = f"  ·  {_s(p.get('trend'))}" if p.get("trend") else ""
     _line(f"  last contact: {last or 'never'}{via}  ·  tie: {tie}{trend}")
+    worn = _labels(p.get("labels"))
+    if worn:
+        _line(f"  labels: {worn}")
+    birthday = p.get("birthday")
+    if isinstance(birthday, dict) and 1 <= int(birthday.get("month") or 0) <= 12:
+        month = _MONTHS[int(birthday["month"]) - 1]
+        _line(f"  birthday: {month} {_s(birthday.get('day'))}")
+    _stand(p.get("where_things_stand"))
+    _outstanding(p)
     meetings = p.get("upcoming") or []
     if meetings:
         _line("[bold]Upcoming[/bold]")
@@ -405,6 +551,20 @@ def person_page(body: dict[str, Any]) -> None:
         _line("[bold]Rooms[/bold]")
         for r in rooms:
             _line(f"  {_s(r.get('name'))}  [dim]{_s(r.get('room_id'))}[/dim]")
+    files = [f for f in p.get("shared_work") or [] if isinstance(f, dict)]
+    if p.get("shared_work_status") == "unavailable":
+        _line("[bold]Shared work[/bold]")
+        _line("  [dim](shared files could not be read just now)[/dim]")
+    elif files:
+        _line("[bold]Shared work[/bold]")
+        for f in files:
+            when = _stamp(f.get("modified_at"))
+            link = f.get("web_link")
+            tail = f"  [dim]{when}{' · ' + _s(link) if link else ''}[/dim]"
+            _line(f"  {_s(f.get('title'))}{tail}")
+    note = p.get("note")
+    if isinstance(note, dict):
+        _line(f"[bold]Your note[/bold] {_s(note.get('title'))}  [dim]{_s(note.get('id'))}[/dim]")
     notes = p.get("mentioned_in") or []
     if notes:
         _line("[bold]Mentioned in[/bold]")
@@ -417,6 +577,42 @@ def person_page(body: dict[str, Any]) -> None:
             f"[bold]Same person?[/bold] {_s(q.get('other_name'))}  "
             f"[dim]{_s(q.get('other_entity_id'))} · question {_s(q.get('suggestion_id'))}[/dim]"
         )
+
+
+def _stand(stand: object) -> None:
+    """Where things stand: the server's lines as written, and where they came from."""
+    if not isinstance(stand, dict):
+        return
+    lines = [x for x in stand.get("lines") or [] if isinstance(x, dict)]
+    if not lines:
+        return
+    _line("[bold]Where things stand[/bold]")
+    for x in lines:
+        _line(f"  {_s(x.get('text'))}")
+    if stand.get("footer"):
+        _line(f"  [dim]{_s(stand.get('footer'))}[/dim]")
+
+
+def _outstanding(p: dict[str, Any]) -> None:
+    """A person's open to-dos with you, overdue first, and how many more there are."""
+    status = p.get("outstanding_status")
+    o = p.get("outstanding")
+    if status in (None, "withheld") and not isinstance(o, dict):
+        return
+    todos = [
+        t for t in (o.get("todos") if isinstance(o, dict) else None) or [] if isinstance(t, dict)
+    ]
+    note = _OUTSTANDING_NOTE.get(str(status))
+    if not todos and not note:
+        return
+    _line("[bold]Outstanding[/bold]")
+    for t in todos:
+        _line(f"  {_todo_line(t)}")
+    total = int(o.get("todo_count") or 0) if isinstance(o, dict) else 0
+    if total > len(todos):
+        _line(f"  [dim]and {total - len(todos)} more[/dim]")
+    if note:
+        _line(f"  [yellow]{note}[/yellow]")
 
 
 def activity(body: dict[str, Any]) -> None:
