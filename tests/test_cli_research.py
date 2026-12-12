@@ -2898,6 +2898,29 @@ def test_room_withdraw_403_only_the_author_may(room, capsys) -> None:
     assert _error(err)["status"] == 403
 
 
+def test_room_withdraw_404_naming_the_project_prints_the_servers_sentence(room, capsys) -> None:
+    detail = "No such research project."
+    room.routes[f"DELETE {RB}/{P1}/steering/{NOTE}"] = httpx.Response(404, json={"detail": detail})
+    rc, _, err = _run(
+        ["research-projects", "steer", "--room", G, P1, "--withdraw", NOTE, "--json"], capsys
+    )
+    assert rc == 1
+    assert _error(err)["message"] == detail
+    assert _error(err)["status"] == 404
+
+
+def test_room_withdraw_other_404_is_the_uniform_room_answer(room, capsys) -> None:
+    room.routes[f"DELETE {RB}/{P1}/steering/{NOTE}"] = httpx.Response(
+        404, json={"detail": "Not found."}
+    )
+    rc, _, err = _run(
+        ["research-projects", "steer", "--room", G, P1, "--withdraw", NOTE, "--json"], capsys
+    )
+    assert rc == 2
+    assert _error(err)["message"] == "not found, or you are not a member of that room"
+    assert _error(err)["status"] == 404
+
+
 def test_room_withdraw_409_prints_the_servers_sentence(room, capsys) -> None:
     detail = "That note is gone or already read."
     room.routes[f"DELETE {RB}/{P1}/steering/{NOTE}"] = httpx.Response(409, json={"detail": detail})
