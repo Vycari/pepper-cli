@@ -882,23 +882,25 @@ def render_group_list(gl: GroupList) -> None:
     activity label, an archived tag, then a dim id. Plain text — no Rich
     tables — matching every other listing in this CLI.
 
-    ``kind`` and unread counts are deliberately absent: ``GET
-    /api/v1/groups`` doesn't carry either (only ``GET
-    /api/v1/groups/{id}`` — ``groups show`` — has ``kind``), and fetching
-    it per room here would turn one list call into N+1. Left as a
-    follow-up rather than guessed at.
+    ``kind`` rides on each list row when the server sends it, so an
+    email/text thread is labelled here without a per-room fetch; a row with
+    no kind (an older server) simply gets no label rather than a guessed
+    one. Unread counts are still absent: the list endpoint doesn't carry
+    them.
 
     ``degraded`` means "could not ask", not "nothing new" — printed as a
     note so a client reading this list doesn't mistake a stale answer for
     a complete one.
     """
     if gl.degraded:
-        _stdout.print("[yellow](groups service degraded — this list may be incomplete)[/yellow]")
+        _stdout.print("[yellow](groups service degraded: this list may be incomplete)[/yellow]")
     if not gl.groups:
         _stdout.print("(no rooms)")
         return
     for g in gl.groups:
         tag = " [dim](archived)[/dim]" if g.archived else ""
+        if g.kind and g.kind != "open":
+            tag += f" [dim]({_s(_KIND_LABELS.get(g.kind, g.kind))})[/dim]"
         # ``display_name`` is member-settable (a room rename) and interpolated
         # alongside our own ``[dim]``-style chrome, so it's escaped —
         # otherwise a room named e.g. "[bold red]Trip[/]" would inject

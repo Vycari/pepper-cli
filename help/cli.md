@@ -315,7 +315,8 @@ ever want to look back at a specific conversation in detail.
   room can list them, and only one of the room's owners can add or change one.
 - **Your rooms:** every room command is `pepper <noun> <verb>`, and the room
   is always the `--room <room>` flag (its id, or a unique name prefix).
-  `pepper rooms list` shows the rooms you're in and `pepper rooms show <room>`
+  `pepper rooms list` shows the rooms you're in (an email or text thread is
+  labelled as one) and `pepper rooms show <room>`
   gives one room's info; `rooms create`, `edit`, `archive`, `unarchive`, `leave`,
   `mute`, `unmute` and `activity` do what they say. `pepper topics list --room
   <room>` lists its topics (also `create`, `edit`, `archive`, `unarchive` and

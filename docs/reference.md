@@ -275,8 +275,9 @@ Notes:
   unknown name lists the candidates and exits nonzero rather than guessing.
   A room's "kind" — `channel` for a named room, `email/text thread` for an
   email or text conversation (the apps list these under "Other conversations";
-  the API's wire value for them is `sealed`) — only shows up on `rooms show`;
-  the list endpoint doesn't carry it. Email and text threads are created by
+  the API's wire value for them is `sealed`) — shows on `rooms show`, and
+  `rooms list` labels email/text threads when the server sends the kind on
+  the list row (an older server omits it). Email and text threads are created by
   the system, not by you, so there is no command to create, grow or fork one.
 - **Room commands write as you, to the real room.** The ones that affect
   other people or can't be undone (`messages delete`, `rooms leave`)

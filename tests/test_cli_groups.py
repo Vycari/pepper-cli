@@ -268,6 +268,77 @@ def test_rooms_list_text_shows_no_mascot_url(tmp_home, patch_api, capsys) -> Non
     assert "artifacts" not in capsys.readouterr().out
 
 
+def test_rooms_list_json_carries_kind_dm_label_and_inactive(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(groups=_group_list(_group(kind="sealed", dm_label="Bea (email)", inactive=True)))
+    rc = cli.main(["rooms", "list", "--json"])
+    assert rc == 0
+    item = json.loads(capsys.readouterr().out)["items"][0]
+    assert (item["kind"], item["dm_label"], item["inactive"]) == ("sealed", "Bea (email)", True)
+
+
+def test_rooms_list_json_kind_fields_default_when_the_server_omits_them(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    patch_api(groups=_group_list(_group()))
+    rc = cli.main(["rooms", "list", "--json"])
+    assert rc == 0
+    item = json.loads(capsys.readouterr().out)["items"][0]
+    assert (item["kind"], item["dm_label"], item["inactive"]) == (None, None, False)
+
+
+def test_rooms_list_text_labels_an_email_text_thread(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(
+        groups=_group_list(
+            _group(display_name="Trip planning"),
+            _group(group_id=_GID_WORK, display_name="Bea", kind="sealed"),
+        )
+    )
+    rc = cli.main(["rooms", "list"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Trip planning" in out
+    assert "Bea" in out
+    assert out.count("(email/text thread)") == 1
+
+
+def test_a_group_list_row_without_kind_fields_parses_with_defaults() -> None:
+    """An older server (or explicit nulls) reads as no kind, no DM label, not inactive."""
+    base = {
+        "group_id": _GID_TRIP,
+        "display_name": "Trip planning",
+        "color": "#ffaa00",
+        "sub": "active 2h ago",
+        "member_count": 3,
+        "archived": False,
+        "topics": [],
+    }
+    gl = api_client._group_list_from_dict(
+        {
+            "enabled": True,
+            "degraded": False,
+            "total": 2,
+            "archived_total": 0,
+            "groups": [
+                dict(base),
+                dict(
+                    base,
+                    group_id=_GID_WORK,
+                    kind="sealed",
+                    dm_label="Bea (email)",
+                    inactive=True,
+                ),
+            ],
+        }
+    )
+    assert [(g.kind, g.dm_label, g.inactive) for g in gl.groups] == [
+        (None, None, False),
+        ("sealed", "Bea (email)", True),
+    ]
+
+
 def test_rooms_list_archived_help_says_only_archived(capsys) -> None:
     """``--archived`` replaces the default listing rather than adding to it —
     the help text should say so plainly rather than reading as if archived
