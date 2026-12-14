@@ -1672,6 +1672,12 @@ class GroupSummary:
     ``None`` when the room shows no mascot (none set, the picture deleted, the
     rollout off for the room), for an agent token, and from a server that
     predates the field. The terminal shows nothing for it; ``--json`` carries it.
+
+    ``kind`` (``"open"`` for a named room, ``"sealed"`` for an email/text
+    thread) and ``dm_label`` ride on the list row itself, so no per-room fetch
+    is needed to tell an email/text thread from a channel; both are ``None``
+    when the server sends no kind (an older server, or a row that carries
+    none). ``inactive`` is the server's inactive flag, ``False`` when absent.
     """
 
     group_id: str
@@ -1682,6 +1688,9 @@ class GroupSummary:
     archived: bool
     topics: list[GroupTopicSummary] = field(default_factory=list)
     mascot_url: str | None = None
+    kind: str | None = None
+    dm_label: str | None = None
+    inactive: bool = False
 
 
 # MIRROR: src/pepper/api/groups.py::person_unread
@@ -2156,6 +2165,9 @@ def _group_summary_from_dict(row: dict[str, Any]) -> GroupSummary:
             _optional_list(row, "topics", what), "group topic", _group_topic_from_dict
         ),
         mascot_url=mascot if isinstance(mascot := row.get("mascot_url"), str) else None,
+        kind=kind if isinstance(kind := row.get("kind"), str) else None,
+        dm_label=label if isinstance(label := row.get("dm_label"), str) else None,
+        inactive=row.get("inactive") is True,
     )
 
 
