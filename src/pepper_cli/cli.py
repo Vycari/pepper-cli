@@ -9983,7 +9983,10 @@ _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 #: either in angle brackets. Matched whole, so nothing but the link can pick the picture.
 _PICTURE_LINK = re.compile(rf"<?(?:(?:https?://[^/\s]+)?/artifacts/)?({_UUID})(?:/raw)?>?")
 #: A note's picture line: the link is the target in the parentheses, never the description.
-_PICTURE_LINE = re.compile(r"!\[(?:\\.|[^\]\\\n])*\]\(\s*(\S+?)(?:\s+\"[^\"\n]*\")?\s*\)")
+#: The title forms are the ones ``note_images.rewrite`` preserves: double-quoted (with
+#: escapes), single-quoted or parenthesised, each separated from the link by whitespace.
+_PICTURE_TITLE = r"(?:\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\))"
+_PICTURE_LINE = re.compile(rf"!\[(?:\\.|[^\]\\\n])*\]\(\s*(\S+?)(?:\s+{_PICTURE_TITLE})?\s*\)")
 
 #: The detail fields in display order: the API's name, the label shown, the ``set`` flag.
 _PICTURE_FIELDS = (

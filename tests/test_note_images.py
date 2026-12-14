@@ -110,6 +110,145 @@ def test_escaped_backticks_open_no_code_span() -> None:
     assert done.replaced == 1
 
 
+def test_nested_parentheses_in_a_markdown_image_target_are_matched() -> None:
+    uploads = [note_images.Uploaded("chart(draft(2)).png", "abc")]
+    done = note_images.rewrite("![x](images/chart(draft(2)).png)", uploads)
+    assert done.body == "![x](/artifacts/abc/raw)"
+    assert done.replaced == 1
+
+
+def test_escaped_parentheses_in_a_markdown_image_target_match_the_file() -> None:
+    uploads = [note_images.Uploaded("chart(draft).png", "abc")]
+    done = note_images.rewrite("![x](images/chart\\(draft\\).png)", uploads)
+    assert done.body == "![x](/artifacts/abc/raw)"
+    assert done.replaced == 1
+    assert done.unreferenced == ()
+
+
+def test_an_angle_bracketed_target_keeps_nested_parentheses_and_spaces() -> None:
+    uploads = [note_images.Uploaded("chart (draft (2)).png", "abc")]
+    done = note_images.rewrite("![x](<images/chart (draft (2)).png>)", uploads)
+    assert done.body == "![x](/artifacts/abc/raw)"
+    assert done.replaced == 1
+
+
+def test_a_nested_target_keeps_its_title() -> None:
+    uploads = [note_images.Uploaded("chart(draft(2)).png", "abc")]
+    done = note_images.rewrite('![x](images/chart(draft(2)).png "Q3")', uploads)
+    assert done.body == '![x](/artifacts/abc/raw "Q3")'
+
+
+def test_single_quoted_and_parenthesised_titles_are_kept() -> None:
+    uploads = [note_images.Uploaded("chart.svg", "abc")]
+    assert note_images.rewrite("![x](chart.svg 'Q3')", uploads).body == (
+        "![x](/artifacts/abc/raw 'Q3')"
+    )
+    assert note_images.rewrite("![x](chart.svg (Q3))", uploads).body == (
+        "![x](/artifacts/abc/raw (Q3))"
+    )
+
+
+def test_a_nested_target_inside_code_is_left_alone() -> None:
+    uploads = [note_images.Uploaded("chart(draft(2)).png", "abc")]
+    body = "Write `![x](images/chart(draft(2)).png)` here."
+    done = note_images.rewrite(body, uploads)
+    assert done.body == body
+    assert done.replaced == 0
+    assert done.unreferenced == tuple(uploads)
+
+
+def test_an_angle_bracketed_target_without_whitespace_before_its_title_is_left_alone() -> None:
+    """VR-d3d00b76: gluing the title onto the artifact link broke the saved image."""
+    uploads = [note_images.Uploaded("chart.svg", "abc")]
+    for title in ('"Q3"', "'Q3'", "(Q3)"):
+        body = f"![x](<chart.svg>{title})"
+        done = note_images.rewrite(body, uploads)
+        assert done.body == body
+        assert done.replaced == 0
+        assert done.unreferenced == tuple(uploads)
+        # The upload is still appended as its own working picture line.
+        appended = note_images.append_unreferenced(done.body, done.unreferenced)
+        assert appended.endswith("![](/artifacts/abc/raw)\n")
+
+
+def test_an_angle_bracketed_target_keeps_a_whitespace_separated_title() -> None:
+    uploads = [note_images.Uploaded("chart.svg", "abc")]
+    for title in ('"Q3"', "'Q3'", "(Q3)"):
+        done = note_images.rewrite(f"![x](<chart.svg> {title})", uploads)
+        assert done.body == f"![x](/artifacts/abc/raw {title})"
+        assert done.replaced == 1
+        assert done.unreferenced == ()
+
+
+def test_a_parenthesised_title_with_unescaped_nested_parentheses_is_left_alone() -> None:
+    """VR-d3d00b76: that is not a title in CommonMark, so the image is not rewritten."""
+    uploads = [note_images.Uploaded("chart.svg", "abc")]
+    body = "![x](chart.svg (Q3 (final)))"
+    done = note_images.rewrite(body, uploads)
+    assert done.body == body
+    assert done.replaced == 0
+    assert done.unreferenced == tuple(uploads)
+    # Escaped parentheses inside a parenthesised title are still a title.
+    done = note_images.rewrite(r"![x](chart.svg (Q3 \(final\)))", uploads)
+    assert done.body == r"![x](/artifacts/abc/raw (Q3 \(final\)))"
+    assert done.replaced == 1
+
+
+def test_a_windows_separator_before_a_parenthesis_names_a_parenthesised_file() -> None:
+    """VR-ebf5362e: in embeds and angle-bracketed targets a backslash is a separator."""
+    cases = [
+        (r"![[images\(draft).png]]", "(draft).png", "![](/artifacts/abc/raw)"),
+        (r"![[images\)weird.png]]", ")weird.png", "![](/artifacts/abc/raw)"),
+        (r"![x](<images\(1).png>)", "(1).png", "![x](/artifacts/abc/raw)"),
+        (r"![x](<images\)weird.png>)", ")weird.png", "![x](/artifacts/abc/raw)"),
+    ]
+    for body, filename, expected in cases:
+        done = note_images.rewrite(body, [note_images.Uploaded(filename, "abc")])
+        assert done.body == expected
+        assert done.replaced == 1
+        assert done.unreferenced == ()
+
+
+def test_an_angle_bracketed_destination_with_nested_parentheses_is_rewritten() -> None:
+    uploads = [note_images.Uploaded("chart (draft (2)).png", "abc")]
+    done = note_images.rewrite("![chart](<images/chart (draft (2)).png>)", uploads)
+    assert done.body == "![chart](/artifacts/abc/raw)"
+    assert done.replaced == 1
+    assert done.unreferenced == ()
+
+
+def test_a_percent_encoded_separator_before_a_parenthesis_names_a_parenthesised_file() -> None:
+    """Greptile P2 on #450: ``%5C`` decodes to a separator, never to a Markdown escape."""
+    cases = [
+        ("![x](images%5C(draft).png)", "(draft).png"),
+        ("![x](<images%5C)weird.png>)", ")weird.png"),
+    ]
+    for body, filename in cases:
+        done = note_images.rewrite(body, [note_images.Uploaded(filename, "abc")])
+        assert done.body == "![x](/artifacts/abc/raw)"
+        assert done.replaced == 1
+        assert done.unreferenced == ()
+
+
+def test_skipped_image_syntax_does_not_swallow_a_later_image_on_the_line() -> None:
+    """VR-d52826b9: example syntax in code or after an escape must not hide a real image."""
+    uploads = [note_images.Uploaded("chart.svg", "abc")]
+    cases = [
+        "Use `![alt](url '` ![Revenue](chart.svg) `')` done",
+        "Use `![alt](url (` ![Revenue](chart.svg) `))` done",
+        'Use `![alt](url "` ![Revenue](chart.svg) `")` done',
+        r"Write \![alt](url 'see ![Revenue](chart.svg)') end",
+        r"Write \![alt](url (see ![Revenue](chart.svg))) end",
+        r'Write \![alt](url "see ![Revenue](chart.svg)") end',
+    ]
+    for body in cases:
+        done = note_images.rewrite(body, uploads)
+        assert done.replaced == 1
+        assert done.unreferenced == ()
+        assert "![Revenue](/artifacts/abc/raw)" in done.body
+        assert "![Revenue](chart.svg)" not in done.body
+
+
 def test_many_code_spans_and_references_do_not_rescan_every_span(monkeypatch) -> None:
     calls = 0
     real_bisect_right = note_images.bisect_right
