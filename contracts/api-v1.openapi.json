@@ -3348,6 +3348,13 @@
               }
             ]
           },
+          "generated_apps": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
           "html_cards": {
             "items": {
               "additionalProperties": true,
@@ -3582,6 +3589,13 @@
           "drafts": {
             "items": {
               "$ref": "#/components/schemas/EmailDraftCardEntry"
+            },
+            "type": "array"
+          },
+          "generated_apps": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
             },
             "type": "array"
           },
@@ -13788,6 +13802,14 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "generated_apps": {
+            "default": [],
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
           },
           "html_cards": {
             "default": [],
