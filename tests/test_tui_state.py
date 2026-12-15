@@ -231,7 +231,7 @@ def test_sidebar_groups_sealed_rooms_under_other_conversations() -> None:
     other = next(r for r in folded if r.kind == "other")
     assert (other.key, other.label, other.hidden_count, other.expanded) == (
         "other",
-        "Other conversations (1)",
+        "Show other conversations (1)",
         1,
         False,
     )
@@ -241,7 +241,7 @@ def test_sidebar_groups_sealed_rooms_under_other_conversations() -> None:
     kinds = [(r.kind, r.label) for r in unfolded if r.kind in ("room", "other")]
     assert kinds == [
         ("room", "Trip planning"),
-        ("other", "Other conversations (1)"),
+        ("other", "Hide other conversations (1)"),
         ("room", "Bea"),
     ]
 
@@ -260,21 +260,36 @@ def test_sidebar_explicit_other_collapse_keeps_only_the_open_sealed_room() -> No
     sealed_a = state.Conversation(ts.ROOM_A, "t1")
     kwargs = {"manual": {}, "show_all": set(), "pepper_dot": False}
 
-    def visible(folds: state.SidebarFolds, current: state.Conversation) -> tuple[bool, set[str]]:
+    def visible(
+        folds: state.SidebarFolds, current: state.Conversation
+    ) -> tuple[bool, str, set[str]]:
         rows = state.build_sidebar(rooms, state.ReadMarks(), current=current, folds=folds, **kwargs)
         other = next(r for r in rows if r.kind == "other")
-        return other.expanded, {r.room_id for r in rows if r.kind == "room"}
+        return other.expanded, other.label, {r.room_id for r in rows if r.kind == "room"}
 
-    # Untouched: the section follows the open sealed room and shows both.
-    assert visible(state.SidebarFolds(), sealed_a) == (True, {ts.ROOM_A, ts.ROOM_B})
+    # Untouched: the section follows the open sealed room and shows both, labelled Hide.
+    assert visible(state.SidebarFolds(), sealed_a) == (
+        True,
+        "Hide other conversations (2)",
+        {ts.ROOM_A, ts.ROOM_B},
+    )
     # Explicitly folded (what Enter on the auto-opened entry now stores): only the
-    # open sealed room stays, the other sealed room disappears at once.
-    assert visible(state.SidebarFolds(other=False), sealed_a) == (False, {ts.ROOM_A})
+    # open sealed room stays, the other sealed room disappears at once, labelled Show.
+    assert visible(state.SidebarFolds(other=False), sealed_a) == (
+        False,
+        "Show other conversations (2)",
+        {ts.ROOM_A},
+    )
     # Leaving keeps that choice; it does not spring back open.
-    assert visible(state.SidebarFolds(other=False), state.PEPPER) == (False, set())
-    # Explicitly unfolded from elsewhere shows both again.
+    assert visible(state.SidebarFolds(other=False), state.PEPPER) == (
+        False,
+        "Show other conversations (2)",
+        set(),
+    )
+    # Explicitly unfolded from elsewhere shows both again, labelled Hide.
     assert visible(state.SidebarFolds(other=True), state.PEPPER) == (
         True,
+        "Hide other conversations (2)",
         {ts.ROOM_A, ts.ROOM_B},
     )
 
@@ -317,7 +332,7 @@ def test_sidebar_other_section_with_archived_and_inactive_rooms() -> None:
     assert any(r.kind == "inactive" and r.hidden_count == 1 for r in folded)
     other = next(r for r in folded if r.kind == "other")
     assert (other.label, other.hidden_count, other.expanded) == (
-        "Other conversations (2)",
+        "Show other conversations (2)",
         2,
         False,
     )
@@ -332,7 +347,7 @@ def test_sidebar_other_section_with_archived_and_inactive_rooms() -> None:
     assert [(r.kind, r.label) for r in unfolded if r.kind in ("room", "other")] == [
         ("room", "Open active"),
         ("room", "Open inactive"),
-        ("other", "Other conversations (2)"),
+        ("other", "Hide other conversations (2)"),
         ("room", "Sealed archived"),
         ("room", "Sealed inactive"),
     ]

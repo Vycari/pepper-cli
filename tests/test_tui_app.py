@@ -57,7 +57,7 @@ async def test_other_conversations_entry_folds_and_unfolds_a_sealed_room() -> No
         assert f"room:{ts.ROOM_A}" in app.sidebar._by_key
         assert f"room:{ts.ROOM_B}" not in app.sidebar._by_key
         other = app.sidebar._by_key["other"].data
-        assert other is not None and other.label == "Other conversations (1)"
+        assert other is not None and other.label == "Show other conversations (1)"
         assert app.folds.other is None
 
         app.sidebar.select_key("other")
@@ -65,6 +65,8 @@ async def test_other_conversations_entry_folds_and_unfolds_a_sealed_room() -> No
         await pilot.press("enter")
         await until(pilot, lambda: app.folds.other is True)
         await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
+        opened = app.sidebar._by_key["other"].data
+        assert opened is not None and opened.label == "Hide other conversations (1)"
 
 
 async def test_other_toggle_while_a_sealed_room_is_open_collapses_immediately() -> None:
@@ -88,6 +90,8 @@ async def test_other_toggle_while_a_sealed_room_is_open_collapses_immediately() 
         await until(pilot, lambda: f"room:{ts.ROOM_B}" not in app.sidebar._by_key)
         assert app.folds.other is False
         assert f"room:{ts.ROOM_A}" in app.sidebar._by_key
+        folded_other = app.sidebar._by_key["other"].data
+        assert folded_other is not None and folded_other.label == "Show other conversations (2)"
         assert app.sidebar._by_key["other"].data is not None
         assert app.sidebar._by_key["other"].data.expanded is False
 
@@ -96,6 +100,8 @@ async def test_other_toggle_while_a_sealed_room_is_open_collapses_immediately() 
         await pilot.press("enter")
         await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
         assert app.folds.other is True
+        reopened = app.sidebar._by_key["other"].data
+        assert reopened is not None and reopened.label == "Hide other conversations (2)"
         app.open_conversation(state.PEPPER)
         await pilot.pause()
         assert f"room:{ts.ROOM_B}" in app.sidebar._by_key

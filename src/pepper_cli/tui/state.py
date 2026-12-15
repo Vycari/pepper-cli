@@ -451,11 +451,12 @@ def build_sidebar(
             if folds.other is not None
             else current.room_id in {r.group_id for r in sealed}
         )
+        verb = "Hide" if other_open else "Show"
         rows.append(
             SidebarRow(
                 key="other",
                 kind="other",
-                label=f"Other conversations ({len(sealed)})",
+                label=f"{verb} other conversations ({len(sealed)})",
                 depth=0,
                 expanded=other_open,
                 hidden_count=len(sealed),

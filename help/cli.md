@@ -496,7 +496,7 @@ ever want to look back at a specific conversation in detail.
 In a terminal, bare `pepper` (or `pepper tui`) opens a full-screen view of
 your messages: your own Todos and Notes at the top, then your conversation
 with Pepper, then your rooms by most recent activity with their topics under
-the open room. Email and text threads sit under an "Other conversations"
+the open room. Email and text threads sit under a "Show other conversations"
 entry at the bottom. A dot marks a conversation with something unread, and `@`
 marks one where someone mentioned you. It reads the same unread state as the
 web app, so what you read in one place clears in the other.
