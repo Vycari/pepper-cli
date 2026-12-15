@@ -423,6 +423,11 @@ ever want to look back at a specific conversation in detail.
   archive doesn't flood them. The date only works the first time a note is
   published.
 <!-- /rollout -->
+<!-- rollout: blog-hero-images -->
+- **Post pictures:** on a public blog, `pepper blog list` also shows the
+  address of each post's picture, the one a link to the post shows when it's
+  shared. `--json` has it as `hero_url`.
+<!-- /rollout -->
 - **A picture's alt text and captions:** `pepper notes image <picture>`
   prints the details Pepper keeps with a picture in a note: its alt text, title,
   caption and long description. `<picture>` is the picture's id, or its
