@@ -435,6 +435,11 @@ def fetch(url: str) -> Article:
                         if len(body) == MAX_BYTES:
                             # Exactly at the cap, one peek decides (a clean end is not
                             # truncated). A failed peek keeps the prefix as truncated.
+                            # Past the deadline the peek is not even attempted: the
+                            # kept prefix is far more useful than another stall.
+                            if time.monotonic() > deadline:
+                                truncated = True
+                                break
                             try:
                                 next(chunks)
                             except StopIteration:

@@ -476,6 +476,34 @@ def test_a_timed_out_peek_at_the_exact_cap_keeps_the_prefix(web, monkeypatch) ->
     assert art.paragraphs == [LONG]
 
 
+def test_peek_at_the_exact_cap_is_skipped_once_the_deadline_has_passed(web, monkeypatch) -> None:
+    """Greptile P2 on #494: at/past the deadline the exact-cap peek is not attempted;
+    the kept prefix is returned as truncated instead of stalling on another read."""
+    monkeypatch.setattr(article_reader, "MAX_BYTES", 512)
+    head = f"<html><head><title>T</title></head><body><article><p>{LONG}</p>"
+    tail = "</article></body></html>"
+    filler = "x" * (512 - len(head) - len(tail) - len("<!--") - len("-->"))
+    page = (head + f"<!--{filler}-->" + tail).encode()
+    assert len(page) == 512
+    pulled: list[bool] = []
+
+    def gen():
+        yield page
+        pulled.append(True)
+        yield b"more"
+
+    web.state["handler"] = lambda req: httpx.Response(
+        200, content=gen(), headers={"content-type": "text/html"}
+    )
+    clock = iter([0.0, 0.0, 100.0])
+    monkeypatch.setattr(article_reader.time, "monotonic", lambda: next(clock))
+    art = article_reader.fetch("https://big.example/")
+    assert art.error is None
+    assert art.truncated is True
+    assert art.paragraphs == [LONG]
+    assert pulled == []
+
+
 def test_parse_truncated_ignores_json_ld_but_keeps_complete_meta() -> None:
     ld = _ld_script(
         {
