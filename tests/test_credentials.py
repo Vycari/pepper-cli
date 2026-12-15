@@ -106,6 +106,84 @@ def test_load_inaccessible_parent_is_a_credentials_error(tmp_home: Path) -> None
         path.parent.chmod(0o700)
 
 
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="POSIX-only O_NOFOLLOW")
+def test_load_refuses_a_symlink_swapped_in_after_lstat(tmp_home: Path, monkeypatch) -> None:
+    """Greptile P2 on #495: the symlink exists only after classification, so only
+    O_NOFOLLOW at open time can refuse it; without that flag this loads the
+    swapped-in external token and the test fails."""
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    external = tmp_home / "external.toml"
+    external.write_text('server_url = "http://example.com"\ntoken = "pep_pat_external"\n')
+    external.chmod(0o600)
+    real_lstat = os.lstat
+    swapped: list[bool] = []
+
+    def swapping_lstat(p, *args, **kwargs):
+        result = real_lstat(p, *args, **kwargs)
+        if not swapped:
+            swapped.append(True)
+            Path(p).unlink()
+            Path(p).symlink_to(external)
+        return result
+
+    monkeypatch.setattr(os, "lstat", swapping_lstat)
+    with pytest.raises(credentials.CredentialsError, match="symbolic link") as excinfo:
+        credentials.load()
+    assert swapped
+    assert "pep_pat_external" not in str(excinfo.value)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only perms check")
+def test_load_checks_permissions_on_the_opened_file_not_the_swapped_path(
+    tmp_home: Path, monkeypatch
+) -> None:
+    """Greptile P2 on #495: permissions come from the opened fd's fstat, so swapping
+    a tightened file in at the path after open cannot launder an unsafe original."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.chmod(0o644)
+    real_fstat = os.fstat
+    swapped: list[bool] = []
+
+    def swapping_fstat(fd):
+        result = real_fstat(fd)
+        if not swapped:
+            swapped.append(True)
+            path.unlink()
+            path.write_text('server_url = "http://example.com"\ntoken = "pep_pat_other"\n')
+            path.chmod(0o600)
+        return result
+
+    monkeypatch.setattr(os, "fstat", swapping_fstat)
+    with pytest.raises(credentials.CredentialsError, match="0600"):
+        credentials.load()
+    assert swapped
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only perms check")
+def test_load_reads_the_opened_file_when_the_path_is_swapped_after_open(
+    tmp_home: Path, monkeypatch
+) -> None:
+    """Greptile P2 on #495, other direction: a tightened original still loads its own
+    bytes even when the path is replaced with a looser file after the open."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    real_fstat = os.fstat
+    swapped: list[bool] = []
+
+    def swapping_fstat(fd):
+        result = real_fstat(fd)
+        if not swapped:
+            swapped.append(True)
+            path.unlink()
+            path.write_text('server_url = "http://example.com"\ntoken = "pep_pat_other"\n')
+            path.chmod(0o644)
+        return result
+
+    monkeypatch.setattr(os, "fstat", swapping_fstat)
+    creds = credentials.load()
+    assert swapped
+    assert creds.token.get_secret_value() == "pep_pat_abc"
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only FIFO")
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only FIFO")
 def test_load_refuses_a_fifo_promptly(tmp_home: Path) -> None:
