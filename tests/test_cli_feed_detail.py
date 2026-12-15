@@ -402,6 +402,15 @@ def test_read_full_and_json(server, capsys) -> None:
     assert art["title"] == "Rock Page" and art["author"] == "Ann Author"
 
 
+def test_read_reports_truncation_at_the_byte_cap(server, capsys, monkeypatch) -> None:
+    monkeypatch.setattr(article_reader, "MAX_BYTES", 512)
+    n = _numbers(capsys)["Rock & Roll"]
+    rc, out, _ = _run(capsys, "feed", "show", str(n), "--read")
+    assert rc == 0 and "cut off at the read limit" in out
+    rc, out, _ = _run(capsys, "feed", "show", str(n), "--read", "--json")
+    assert json.loads(out)["article"]["truncated"] is True
+
+
 def test_read_degrades_to_one_line_when_the_site_refuses(server, capsys) -> None:
     server.web_routes["news.example"] = lambda r: httpx.Response(403)
     n = _numbers(capsys)["Rock & Roll"]

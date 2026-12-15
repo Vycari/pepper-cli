@@ -393,6 +393,69 @@ def test_body_is_capped(web, monkeypatch) -> None:
     art = article_reader.fetch("https://big.example/")
     assert art.paragraphs[0] == LONG
     assert all(len(p) < 1000 for p in art.paragraphs)
+    assert art.truncated is True
+    assert art.as_json()["truncated"] is True
+
+
+def test_truncation_is_reported_and_content_after_the_cap_is_absent(web, monkeypatch) -> None:
+    monkeypatch.setattr(article_reader, "MAX_BYTES", 512)
+    body = (
+        f"<html><head><title>T</title></head><body><article><p>{LONG}</p><p>{LONG}</p>"
+        "<p>"
+        + "x" * 600
+        + "</p><p>CLOSINGMARKER paragraph after the cap.</p>"
+        + "</article></body></html>"
+    )
+    web.state["handler"] = lambda req: httpx.Response(
+        200, text=body, headers={"content-type": "text/html"}
+    )
+    art = article_reader.fetch("https://big.example/")
+    assert art.truncated is True
+    assert art.as_json()["truncated"] is True
+    joined = "\n".join(art.paragraphs)
+    assert LONG in joined
+    assert "CLOSINGMARKER" not in joined
+
+
+def test_a_body_ending_exactly_at_the_cap_is_not_truncated(web, monkeypatch) -> None:
+    monkeypatch.setattr(article_reader, "MAX_BYTES", 512)
+    head = f"<html><head><title>T</title></head><body><article><p>{LONG}</p>"
+    tail = "</article></body></html>"
+    filler = "x" * (512 - len(head) - len(tail) - len("<!--") - len("-->"))
+    body = head + f"<!--{filler}-->" + tail
+    assert len(body.encode()) == 512
+    web.state["handler"] = lambda req: httpx.Response(
+        200, text=body, headers={"content-type": "text/html"}
+    )
+    art = article_reader.fetch("https://big.example/")
+    assert art.truncated is False
+    assert art.paragraphs == [LONG]
+
+
+def test_parse_truncated_ignores_json_ld_but_keeps_complete_meta() -> None:
+    ld = _ld_script(
+        {
+            "@type": "NewsArticle",
+            "author": [{"name": "LD Author"}],
+            "datePublished": "2026-01-02T00:00:00Z",
+        }
+    )
+    with_meta = (
+        '<html><head><meta name="author" content="Meta Author">'
+        + ld
+        + f"</head><body><article><p>{LONG}</p><p>{LONG} More.</p></article></body></html>"
+    )
+    full = article_reader.parse("u", with_meta)
+    assert full.author == "Meta Author" and full.published == "2026-01-02T00:00:00Z"
+    assert full.truncated is False
+    cut = article_reader.parse("u", with_meta, truncated=True)
+    assert cut.truncated is True
+    assert cut.author == "Meta Author"  # the complete meta tag still counts
+    assert cut.published is None  # JSON-LD-only fields are not treated as complete
+
+    without_meta = with_meta.replace('<meta name="author" content="Meta Author">', "")
+    assert article_reader.parse("u", without_meta).author == "LD Author"
+    assert article_reader.parse("u", without_meta, truncated=True).author is None
 
 
 def test_charset_from_header_is_honoured(web) -> None:

@@ -157,6 +157,11 @@ def _article(a: dict[str, Any]) -> None:
         _out("")
         for ln in textwrap.wrap(_text(para).replace("\n", " "), _WRAP):
             _out(f"  {_s(ln)}")
+    if a.get("truncated"):
+        _out(
+            "\n[dim](only the first part of the article was fetched; the rest was cut "
+            "off at the read limit)[/dim]"
+        )
     if a.get("error"):
         _out(f"\n[yellow]{_s(a['error'])}[/yellow]")
     elif hidden := int(a.get("paragraph_count") or 0) - len(a.get("paragraphs") or []):
