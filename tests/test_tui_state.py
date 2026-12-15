@@ -246,6 +246,39 @@ def test_sidebar_groups_sealed_rooms_under_other_conversations() -> None:
     ]
 
 
+def test_sidebar_explicit_other_collapse_keeps_only_the_open_sealed_room() -> None:
+    """VR-dc24dd17: an explicit fold wins over following the open room, without
+    hiding the open sealed room itself; leaving it keeps the chosen fold."""
+    rooms = _rooms(
+        ts.room(
+            ts.ROOM_A, "A sealed", [ts.topic("t1", "One", "2026-03-01T00:00:00Z")], kind="sealed"
+        ),
+        ts.room(
+            ts.ROOM_B, "B sealed", [ts.topic("t2", "One", "2026-03-01T00:00:00Z")], kind="sealed"
+        ),
+    )
+    sealed_a = state.Conversation(ts.ROOM_A, "t1")
+    kwargs = {"manual": {}, "show_all": set(), "pepper_dot": False}
+
+    def visible(folds: state.SidebarFolds, current: state.Conversation) -> tuple[bool, set[str]]:
+        rows = state.build_sidebar(rooms, state.ReadMarks(), current=current, folds=folds, **kwargs)
+        other = next(r for r in rows if r.kind == "other")
+        return other.expanded, {r.room_id for r in rows if r.kind == "room"}
+
+    # Untouched: the section follows the open sealed room and shows both.
+    assert visible(state.SidebarFolds(), sealed_a) == (True, {ts.ROOM_A, ts.ROOM_B})
+    # Explicitly folded (what Enter on the auto-opened entry now stores): only the
+    # open sealed room stays, the other sealed room disappears at once.
+    assert visible(state.SidebarFolds(other=False), sealed_a) == (False, {ts.ROOM_A})
+    # Leaving keeps that choice; it does not spring back open.
+    assert visible(state.SidebarFolds(other=False), state.PEPPER) == (False, set())
+    # Explicitly unfolded from elsewhere shows both again.
+    assert visible(state.SidebarFolds(other=True), state.PEPPER) == (
+        True,
+        {ts.ROOM_A, ts.ROOM_B},
+    )
+
+
 def test_sidebar_other_section_with_archived_and_inactive_rooms() -> None:
     """#483: the inactive fold counts regular rooms only; the open sealed room opens Other."""
     sealed_archived = "00000000-0000-0000-0000-0000000000a3"

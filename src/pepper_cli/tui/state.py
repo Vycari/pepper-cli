@@ -341,7 +341,9 @@ class SidebarFolds:
 
     archived: AbstractSet[str] = frozenset()
     inactive: bool = False
-    other: bool = False
+    #: The Other conversations fold: ``None`` until the user toggles it (then it follows
+    #: the open room), ``True``/``False`` once they have chosen for themselves.
+    other: bool | None = None
     #: Archived topics read from the topic rail, per room (the rooms list may omit them).
     fetched: Mapping[str, Sequence[GroupTopicSummary]] = field(default_factory=dict)
 
@@ -374,8 +376,9 @@ def build_sidebar(
     With ``now`` given, rooms quiet for over a week fold behind "Show inactive (N)" at the end
     (never the open room, nor one with something unread); without it nothing folds. Sealed
     email/text threads never sit with the regular rooms: they fold into one "Other
-    conversations (N)" entry below them (the section opens on its own when one of them is the
-    open room), and the inactive fold counts only regular rooms.
+    conversations (N)" entry below them (the section follows the open room until the user
+    folds it themselves; the open sealed room stays visible either way), and the inactive
+    fold counts only regular rooms.
     """
     folds = folds or SidebarFolds()
     rows = [own_app_row(slug) for slug in APP_TITLES]
@@ -440,7 +443,14 @@ def build_sidebar(
             )
         )
     if sealed:
-        other_open = folds.other or current.room_id in {r.group_id for r in sealed}
+        # An explicit toggle wins over following the open room: the app negates the
+        # displayed expanded state, so storing that choice here makes the next Enter
+        # visibly fold or unfold. The open sealed room itself stays visible either way.
+        other_open = (
+            folds.other
+            if folds.other is not None
+            else current.room_id in {r.group_id for r in sealed}
+        )
         rows.append(
             SidebarRow(
                 key="other",
@@ -453,9 +463,9 @@ def build_sidebar(
                 mention=any(marks.room_mentioned(r) for r in sealed),
             )
         )
-        if other_open:
-            for room in sealed:
-                rows.extend(room_rows(room))
+        visible = sealed if other_open else [r for r in sealed if r.group_id == current.room_id]
+        for room in visible:
+            rows.extend(room_rows(room))
     return rows
 
 

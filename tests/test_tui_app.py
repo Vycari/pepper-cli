@@ -58,7 +58,7 @@ async def test_other_conversations_entry_folds_and_unfolds_a_sealed_room() -> No
         assert f"room:{ts.ROOM_B}" not in app.sidebar._by_key
         other = app.sidebar._by_key["other"].data
         assert other is not None and other.label == "Other conversations (1)"
-        assert app.folds.other is False
+        assert app.folds.other is None
 
         app.sidebar.select_key("other")
         await pilot.pause()
@@ -67,9 +67,10 @@ async def test_other_conversations_entry_folds_and_unfolds_a_sealed_room() -> No
         await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
 
 
-async def test_other_toggle_while_a_sealed_room_is_open_does_not_pin_it_open() -> None:
-    """Toggling Other conversations while a sealed room is open must follow the
-    displayed expanded state, not flip the stored flag blind."""
+async def test_other_toggle_while_a_sealed_room_is_open_collapses_immediately() -> None:
+    """VR-dc24dd17: Enter on Other conversations folds the section around the open
+    sealed room at once (the other sealed room disappears, the open one stays),
+    Enter again restores it, and leaving keeps the user's chosen fold."""
     server = ts.standard_server()
     server.rooms[0]["kind"] = "sealed"  # ROOM_A becomes an email/text thread
     server.rooms[1]["kind"] = "sealed"  # ROOM_B becomes an email/text thread
@@ -77,15 +78,34 @@ async def test_other_toggle_while_a_sealed_room_is_open_does_not_pin_it_open() -
     async with app.run_test(size=(120, 40)) as pilot:
         await until(pilot, lambda: len(app.rooms) == 2)
         await until(pilot, lambda: "other" in app.sidebar._by_key)
-        assert app.folds.other is False
+        assert app.folds.other is None
         app.open_conversation(state.Conversation(ts.ROOM_A, ts.TOPIC_A1))
+        # Auto-opened by the open sealed room: both sealed rooms are listed.
         await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
         app.sidebar.select_key("other")
         await pilot.pause()
         await pilot.press("enter")
-        app.open_conversation(state.PEPPER)
         await until(pilot, lambda: f"room:{ts.ROOM_B}" not in app.sidebar._by_key)
         assert app.folds.other is False
+        assert f"room:{ts.ROOM_A}" in app.sidebar._by_key
+        assert app.sidebar._by_key["other"].data is not None
+        assert app.sidebar._by_key["other"].data.expanded is False
+
+        app.sidebar.select_key("other")
+        await pilot.pause()
+        await pilot.press("enter")
+        await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
+        assert app.folds.other is True
+        app.open_conversation(state.PEPPER)
+        await pilot.pause()
+        assert f"room:{ts.ROOM_B}" in app.sidebar._by_key
+
+        app.sidebar.select_key("other")
+        await pilot.pause()
+        await pilot.press("enter")
+        await until(pilot, lambda: f"room:{ts.ROOM_B}" not in app.sidebar._by_key)
+        assert app.folds.other is False
+        assert f"room:{ts.ROOM_A}" not in app.sidebar._by_key
 
 
 async def test_selecting_a_topic_shows_its_messages_and_expands_the_room() -> None:
