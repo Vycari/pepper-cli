@@ -411,6 +411,27 @@ def test_read_reports_truncation_at_the_byte_cap(server, capsys, monkeypatch) ->
     assert json.loads(out)["article"]["truncated"] is True
 
 
+def test_read_truncated_with_no_readable_prefix_still_notes_the_cut(
+    server, capsys, monkeypatch
+) -> None:
+    """VR-92182847: the no-readable-text error path must not hide the truncation notice."""
+    monkeypatch.setattr(article_reader, "MAX_BYTES", 512)
+    page = (
+        "<html><head><title>Big Preamble</title></head><body><!--"
+        + "x" * 800
+        + "--><article><p>After the cap paragraph that matters here.</p></article></body></html>"
+    )
+    server.web_routes["news.example"] = lambda r: httpx.Response(
+        200, text=page, headers={"content-type": "text/html"}
+    )
+    n = _numbers(capsys)["Rock & Roll"]
+    rc, out, _ = _run(capsys, "feed", "show", str(n), "--read")
+    assert rc == 0
+    assert "no readable text" in out and "cut off at the read limit" in out
+    rc, out, _ = _run(capsys, "feed", "show", str(n), "--read", "--json")
+    assert json.loads(out)["article"]["truncated"] is True
+
+
 def test_read_degrades_to_one_line_when_the_site_refuses(server, capsys) -> None:
     server.web_routes["news.example"] = lambda r: httpx.Response(403)
     n = _numbers(capsys)["Rock & Roll"]

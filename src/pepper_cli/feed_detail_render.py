@@ -138,9 +138,17 @@ def _transcript(t: dict[str, Any]) -> None:
             _out(_s(ln))
 
 
+_TRUNCATED_NOTE = (
+    "\n[dim](only the first part of the article was fetched; the rest was cut "
+    "off at the read limit)[/dim]"
+)
+
+
 def _article(a: dict[str, Any]) -> None:
     if a.get("error") and not a.get("paragraphs") and not a.get("description"):
         _out(f"\n[yellow]Article: {_s(a['error'])}[/yellow]")
+        if a.get("truncated"):
+            _out(_TRUNCATED_NOTE)
         return
     _out("\n[bold]Article[/bold]")
     if a.get("title"):
@@ -158,10 +166,7 @@ def _article(a: dict[str, Any]) -> None:
         for ln in textwrap.wrap(_text(para).replace("\n", " "), _WRAP):
             _out(f"  {_s(ln)}")
     if a.get("truncated"):
-        _out(
-            "\n[dim](only the first part of the article was fetched; the rest was cut "
-            "off at the read limit)[/dim]"
-        )
+        _out(_TRUNCATED_NOTE)
     if a.get("error"):
         _out(f"\n[yellow]{_s(a['error'])}[/yellow]")
     elif hidden := int(a.get("paragraph_count") or 0) - len(a.get("paragraphs") or []):

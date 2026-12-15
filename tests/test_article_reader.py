@@ -432,6 +432,50 @@ def test_a_body_ending_exactly_at_the_cap_is_not_truncated(web, monkeypatch) -> 
     assert art.paragraphs == [LONG]
 
 
+def test_a_stream_past_the_cap_is_not_read_further(web, monkeypatch) -> None:
+    """VR-17b3dc75: crossing the cap stops the read; a stalled next chunk cannot
+    turn the already-received prefix into a fetch failure."""
+    monkeypatch.setattr(article_reader, "MAX_BYTES", 512)
+    pulled: list[bool] = []
+
+    def gen():
+        yield (f"<article><p>{LONG}</p><p>" + "x" * 600 + "</p></article>").encode()
+        pulled.append(True)
+        raise httpx.ReadTimeout("stalled after cap")
+
+    web.state["handler"] = lambda req: httpx.Response(
+        200, content=gen(), headers={"content-type": "text/html"}
+    )
+    art = article_reader.fetch("https://big.example/")
+    assert art.error is None
+    assert art.truncated is True
+    assert LONG in art.paragraphs
+    assert pulled == []
+
+
+def test_a_timed_out_peek_at_the_exact_cap_keeps_the_prefix(web, monkeypatch) -> None:
+    """Codex P2 on #494: deciding the exact-cap case must not lose the prefix when
+    the deciding read stalls; the kept bytes are reported as truncated instead."""
+    monkeypatch.setattr(article_reader, "MAX_BYTES", 512)
+    head = f"<html><head><title>T</title></head><body><article><p>{LONG}</p>"
+    tail = "</article></body></html>"
+    filler = "x" * (512 - len(head) - len(tail) - len("<!--") - len("-->"))
+    page = (head + f"<!--{filler}-->" + tail).encode()
+    assert len(page) == 512
+
+    def gen():
+        yield page
+        raise httpx.ReadTimeout("stalled at cap")
+
+    web.state["handler"] = lambda req: httpx.Response(
+        200, content=gen(), headers={"content-type": "text/html"}
+    )
+    art = article_reader.fetch("https://big.example/")
+    assert art.error is None
+    assert art.truncated is True
+    assert art.paragraphs == [LONG]
+
+
 def test_parse_truncated_ignores_json_ld_but_keeps_complete_meta() -> None:
     ld = _ld_script(
         {

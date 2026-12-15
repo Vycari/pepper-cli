@@ -424,12 +424,26 @@ def fetch(url: str) -> Article:
                         return art
                     body = bytearray()
                     truncated = False
-                    for chunk in resp.iter_bytes():
-                        if len(body) >= MAX_BYTES:
-                            # More of the page remains past the cap: what we have is a prefix.
+                    chunks = resp.iter_bytes()
+                    for chunk in chunks:
+                        body.extend(chunk)
+                        if len(body) > MAX_BYTES:
+                            # Stop at once: the cap is crossed, and reading further
+                            # could only turn a usable prefix into a fetch failure.
                             truncated = True
                             break
-                        body.extend(chunk)
+                        if len(body) == MAX_BYTES:
+                            # Exactly at the cap, one peek decides (a clean end is not
+                            # truncated). A failed peek keeps the prefix as truncated.
+                            try:
+                                next(chunks)
+                            except StopIteration:
+                                pass
+                            except httpx.HTTPError:
+                                truncated = True
+                            else:
+                                truncated = True
+                            break
                         if time.monotonic() > deadline:
                             raise _TooSlow
                     truncated = truncated or len(body) > MAX_BYTES
