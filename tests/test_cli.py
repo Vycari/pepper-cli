@@ -9,8 +9,11 @@ on-disk path, redirected to a temp dir via ``HOME``.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Self
 
 import httpx
@@ -265,14 +268,17 @@ def test_login_unsearchable_credentials_parent_does_not_crash(
 def test_login_refuses_a_windows_directory_symlink_before_any_request(
     tmp_home: Path, patch_api, capsys, monkeypatch
 ) -> None:
-    """VR-536df7af: a Windows directory symlink at the credentials path refuses login
-    up front (save could never replace it), so no token is minted into a dead end."""
-    target_dir = tmp_home / "target_dir"
-    target_dir.mkdir()
+    """VR-536df7af: a Windows directory symlink (here dangling) at the credentials
+    path refuses login up front, before any API client is constructed, based on
+    the link entry's own directory attribute rather than its target."""
     path = credentials.credentials_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.symlink_to(target_dir, target_is_directory=True)
+    path.symlink_to(tmp_home / "missing_dir", target_is_directory=True)
+    entry = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777, st_file_attributes=stat.FILE_ATTRIBUTE_DIRECTORY
+    )
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "lstat", lambda _p: entry)
     rc = cli.main(["login", "--server", "http://example.com", "--token", "pep_pat_abc"])
     assert rc == 2
     err = capsys.readouterr().err

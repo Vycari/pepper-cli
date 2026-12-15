@@ -10,6 +10,7 @@ import os
 import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -234,18 +235,54 @@ def test_delete_race_file_not_found_returns_false(tmp_home: Path, monkeypatch) -
     assert credentials.delete() is False
 
 
-def test_save_refuses_a_windows_directory_symlink(tmp_home: Path, monkeypatch) -> None:
-    """VR-536df7af: on Windows a directory symlink blocks save() like a directory
-    (os.replace would fail WinError 5 after minting); on POSIX it is replaceable."""
+def _fake_link_entry(*, directory: bool) -> SimpleNamespace:
+    """A Windows lstat result for a symlink entry: mode says link, and the entry's
+    own ``st_file_attributes`` says directory only for a directory symlink."""
+    attrs = stat.FILE_ATTRIBUTE_DIRECTORY if directory else 0
+    return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=attrs)
+
+
+def test_is_blocking_directory_reads_the_link_entrys_own_attribute(
+    tmp_home: Path, monkeypatch
+) -> None:
+    """VR-536df7af: detection never follows the target, so the target's state
+    (live, dangling, looping, inaccessible, or a regular file) cannot matter,
+    and a file symlink pointing at a directory is not blocked."""
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    for entry, expected in [
+        (_fake_link_entry(directory=True), True),
+        (_fake_link_entry(directory=False), False),
+    ]:
+        monkeypatch.setattr(os, "lstat", lambda _p, entry=entry: entry)
+        assert credentials.is_blocking_directory(path) is expected
+
+
+def test_save_refuses_a_windows_directory_link(tmp_home: Path, monkeypatch) -> None:
+    """VR-536df7af: a dangling Windows directory symlink blocks save() up front."""
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(tmp_home / "missing_dir", target_is_directory=True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "lstat", lambda _p: _fake_link_entry(directory=True))
+    with pytest.raises(credentials.CredentialsError, match="rmdir"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX replaces the link itself")
+def test_save_replaces_a_symlink_to_a_directory_on_posix(tmp_home: Path) -> None:
+    """VR-536df7af: off Windows save() still replaces a directory symlink cleanly."""
     target_dir = tmp_home / "target_dir"
     target_dir.mkdir()
     path = credentials.credentials_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.symlink_to(target_dir, target_is_directory=True)
-    assert credentials.is_blocking_directory(path) is (sys.platform.startswith("win"))
-    monkeypatch.setattr(sys, "platform", "win32")
-    with pytest.raises(credentials.CredentialsError, match="rmdir"):
-        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert credentials.is_blocking_directory(path) is False
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert not path.is_symlink()
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+    assert target_dir.is_dir()
 
 
 def test_load_missing_file_errors(tmp_home: Path) -> None:

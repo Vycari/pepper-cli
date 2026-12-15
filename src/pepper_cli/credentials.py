@@ -244,19 +244,24 @@ def is_real_directory(path: Path) -> bool:
 def is_blocking_directory(path: Path) -> bool:
     """Whether ``path`` is a directory ``save()`` can never replace with a file.
 
-    A real directory anywhere, plus on Windows a symlink to a directory: NTFS
-    directory symlinks carry the directory attribute, so ``os.replace`` fails
-    with WinError 5 even though ``lstat`` reports only the link. POSIX replaces
-    the link itself, so there only a real directory blocks.
+    A real directory anywhere, plus on Windows a directory symlink: its own
+    NTFS entry carries ``FILE_ATTRIBUTE_DIRECTORY`` (visible via ``lstat``'s
+    ``st_file_attributes``, whatever its target state), so ``os.replace``
+    fails with WinError 5 even though ``lstat`` reports only the link. The
+    target is never followed to decide this, so dangling, looping, and
+    inaccessible-target directory symlinks block too, while a file symlink
+    (no directory attribute on the link itself) does not. POSIX replaces the
+    link itself, so there only a real directory blocks.
     """
     if is_real_directory(path):
         return True
     if not sys.platform.startswith("win"):
         return False
     try:
-        return stat.S_ISDIR(os.stat(path).st_mode)
-    except OSError:
+        attrs = os.lstat(path).st_file_attributes
+    except (AttributeError, OSError):
         return False
+    return bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY)
 
 
 def _check_mode(mode: int, path: Path) -> None:
