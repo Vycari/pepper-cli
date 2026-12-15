@@ -71,8 +71,8 @@ DM_RECONCILE_WINDOW = 120.0
 #: History cadence while waiting for a dropped turn's reply.
 DM_RECONCILE_INTERVAL = 3.0
 #: A room whose newest topic activity is older than this folds under "Show inactive (N)".
-#: The server's own rail default (``groups_rail_inactive_after_days``); ``/api/v1/groups`` does
-#: not send the ``inactive`` flag, so the client computes it from ``topics[].last_activity_at``.
+#: The server's own rail default (``groups_rail_inactive_after_days``); the client computes
+#: it from ``topics[].last_activity_at`` rather than reading the server's ``inactive`` flag.
 INACTIVE_AFTER = timedelta(days=7)
 #: The reaction picker: key ``1``..``6`` picks the matching emoji.
 EMOJI_CHOICES = ("👍", "❤️", "😂", "🎉", "😮", "🙏")
@@ -282,8 +282,8 @@ class SidebarRow:
     """One line of the Messages tree. ``key`` is stable across rebuilds."""
 
     key: str
-    #: "pepper" | "room" | "topic" | "more" | "archived" | "newtopic" | "inactive" | "app" (a
-    #: room's open app) | "own_app" (your own Todos or Notes) | "rule" (the line under them)
+    #: "pepper" | "room" | "topic" | "more" | "archived" | "newtopic" | "inactive" | "other" |
+    #: "app" (a room's open app) | "own_app" (your own Todos or Notes) | "rule" (under them)
     kind: str
     label: str
     depth: int
@@ -336,10 +336,12 @@ def archived_topics(
 
 @dataclass(frozen=True)
 class SidebarFolds:
-    """What the user has unfolded: archived topics per room, and the inactive rooms."""
+    """What the user has unfolded: archived topics per room, the inactive rooms, and the
+    sealed email/text threads under "Other conversations"."""
 
     archived: AbstractSet[str] = frozenset()
     inactive: bool = False
+    other: bool = False
     #: Archived topics read from the topic rail, per room (the rooms list may omit them).
     fetched: Mapping[str, Sequence[GroupTopicSummary]] = field(default_factory=dict)
 
@@ -365,26 +367,21 @@ def build_sidebar(
     room. An expanded room lists its 5 most recent topics plus a "Show more (N)" row (the
     open topic stays visible even past the fifth), then "Show archived (N)" and "+ New topic".
     With ``now`` given, rooms quiet for over a week fold behind "Show inactive (N)" at the end
-    (never the open room, nor one with something unread); without it nothing folds.
+    (never the open room, nor one with something unread); without it nothing folds. Sealed
+    email/text threads never sit with the regular rooms: they fold into one "Other
+    conversations (N)" entry below them (the section opens on its own when one of them is the
+    open room), and the inactive fold counts only regular rooms.
     """
     folds = folds or SidebarFolds()
     rows = [own_app_row(slug) for slug in APP_TITLES]
     rows.append(SidebarRow(key="rule", kind="rule", label=RULE, depth=0))
     rows.append(SidebarRow(key="pepper", kind="pepper", label="Pepper", depth=0, unread=pepper_dot))
-    folded: set[str] = set()
-    if now is not None:
-        folded = {
-            r.group_id
-            for r in rooms
-            if room_inactive(r, now=now)
-            and r.group_id != current.room_id
-            and not marks.room_unread(r)
-        }
-    for room in rooms:
-        if room.group_id in folded and not folds.inactive:
-            continue
+    regular = [r for r in rooms if r.kind != "sealed"]
+    sealed = [r for r in rooms if r.kind == "sealed"]
+
+    def room_rows(room: GroupSummary) -> list[SidebarRow]:
         expanded = manual.get(room.group_id, room.group_id == current.room_id)
-        rows.append(
+        out = [
             SidebarRow(
                 key=f"room:{room.group_id}",
                 kind="room",
@@ -397,9 +394,9 @@ def build_sidebar(
                 expandable=True,
                 expanded=expanded,
             )
-        )
+        ]
         if expanded:
-            rows.extend(
+            out.extend(
                 _room_children(
                     room,
                     marks,
@@ -409,6 +406,21 @@ def build_sidebar(
                     pane=pane if pane is not None and pane.owner == room.group_id else None,
                 )
             )
+        return out
+
+    folded: set[str] = set()
+    if now is not None:
+        folded = {
+            r.group_id
+            for r in regular
+            if room_inactive(r, now=now)
+            and r.group_id != current.room_id
+            and not marks.room_unread(r)
+        }
+    for room in regular:
+        if room.group_id in folded and not folds.inactive:
+            continue
+        rows.extend(room_rows(room))
     if folded:
         verb = "Hide" if folds.inactive else "Show"
         rows.append(
@@ -421,6 +433,23 @@ def build_sidebar(
                 hidden_count=len(folded),
             )
         )
+    if sealed:
+        other_open = folds.other or current.room_id in {r.group_id for r in sealed}
+        rows.append(
+            SidebarRow(
+                key="other",
+                kind="other",
+                label=f"Other conversations ({len(sealed)})",
+                depth=0,
+                expanded=other_open,
+                hidden_count=len(sealed),
+                unread=any(marks.room_unread(r) for r in sealed),
+                mention=any(marks.room_mentioned(r) for r in sealed),
+            )
+        )
+        if other_open:
+            for room in sealed:
+                rows.extend(room_rows(room))
     return rows
 
 

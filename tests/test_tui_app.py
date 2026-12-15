@@ -46,6 +46,27 @@ async def test_opens_on_the_pepper_dm_and_lists_rooms() -> None:
         await until(pilot, lambda: any(r[1] == "/api/v1/groups" for r in server.requests[3:]))
 
 
+async def test_other_conversations_entry_folds_and_unfolds_a_sealed_room() -> None:
+    """#483: a sealed room sits under "Other conversations (N)" until the entry is opened."""
+    server = ts.standard_server()
+    server.rooms[1]["kind"] = "sealed"  # ROOM_B becomes an email/text thread
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        await until(pilot, lambda: "other" in app.sidebar._by_key)
+        assert f"room:{ts.ROOM_A}" in app.sidebar._by_key
+        assert f"room:{ts.ROOM_B}" not in app.sidebar._by_key
+        other = app.sidebar._by_key["other"].data
+        assert other is not None and other.label == "Other conversations (1)"
+        assert app.folds.other is False
+
+        app.sidebar.select_key("other")
+        await pilot.pause()
+        await pilot.press("enter")
+        await until(pilot, lambda: app.folds.other is True)
+        await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
+
+
 async def test_selecting_a_topic_shows_its_messages_and_expands_the_room() -> None:
     server = ts.standard_server()
     app = tui_app.PepperApp(server.client())

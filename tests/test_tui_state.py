@@ -210,6 +210,111 @@ def test_row_conversation_and_header_text() -> None:
     assert state.header_text(state.Conversation("gone", "x"), rooms) == ""
 
 
+def test_sidebar_groups_sealed_rooms_under_other_conversations() -> None:
+    """#483: sealed rows fold into one "Other conversations (N)" entry below the rooms."""
+    rooms = _rooms(
+        ts.room(ts.ROOM_A, "Trip planning", [ts.topic("t1", "One", "2026-03-01T00:00:00Z")]),
+        ts.room(
+            ts.ROOM_B,
+            "Bea",
+            [ts.topic("t2", "One", "2026-03-01T00:00:00Z")],
+            kind="sealed",
+            dm_label="Bea (email)",
+        ),
+    )
+    marks = state.ReadMarks()
+    marks.merge_unread([_row("t2", 1)], {})
+    kwargs = {"current": state.PEPPER, "manual": {}, "show_all": set(), "pepper_dot": False}
+
+    folded = state.build_sidebar(rooms, marks, **kwargs)
+    assert {r.room_id: r.label for r in folded if r.kind == "room"} == {ts.ROOM_A: "Trip planning"}
+    other = next(r for r in folded if r.kind == "other")
+    assert (other.key, other.label, other.hidden_count, other.expanded) == (
+        "other",
+        "Other conversations (1)",
+        1,
+        False,
+    )
+    assert other.unread is True  # the fold entry carries the sealed room's unread dot
+
+    unfolded = state.build_sidebar(rooms, marks, folds=state.SidebarFolds(other=True), **kwargs)
+    kinds = [(r.kind, r.label) for r in unfolded if r.kind in ("room", "other")]
+    assert kinds == [
+        ("room", "Trip planning"),
+        ("other", "Other conversations (1)"),
+        ("room", "Bea"),
+    ]
+
+
+def test_sidebar_other_section_with_archived_and_inactive_rooms() -> None:
+    """#483: the inactive fold counts regular rooms only; the open sealed room opens Other."""
+    sealed_archived = "00000000-0000-0000-0000-0000000000a3"
+    sealed_inactive = "00000000-0000-0000-0000-0000000000a4"
+    open_inactive = "00000000-0000-0000-0000-0000000000a5"
+    rooms = _rooms(
+        ts.room(
+            ts.ROOM_A,
+            "Open active",
+            [ts.topic("t1", "One", "2026-02-27T00:00:00Z")],
+            kind="open",
+        ),
+        ts.room(
+            sealed_archived,
+            "Sealed archived",
+            [ts.topic("t3", "One", "2026-02-27T00:00:00Z")],
+            kind="sealed",
+            archived=True,
+        ),
+        ts.room(
+            sealed_inactive,
+            "Sealed inactive",
+            [ts.topic("t4", "One", "2026-01-01T00:00:00Z")],
+            kind="sealed",
+        ),
+        ts.room(
+            open_inactive,
+            "Open inactive",
+            [ts.topic("t5", "One", "2026-01-01T00:00:00Z")],
+        ),
+    )
+    now = datetime(2026, 3, 1, tzinfo=UTC)
+    kwargs = {"manual": {}, "show_all": set(), "pepper_dot": False, "now": now}
+    folded = state.build_sidebar(rooms, state.ReadMarks(), current=state.PEPPER, **kwargs)
+    assert {r.room_id for r in folded if r.kind == "room"} == {ts.ROOM_A}
+    assert any(r.kind == "inactive" and r.hidden_count == 1 for r in folded)
+    other = next(r for r in folded if r.kind == "other")
+    assert (other.label, other.hidden_count, other.expanded) == (
+        "Other conversations (2)",
+        2,
+        False,
+    )
+
+    unfolded = state.build_sidebar(
+        rooms,
+        state.ReadMarks(),
+        current=state.PEPPER,
+        folds=state.SidebarFolds(inactive=True, other=True),
+        **kwargs,
+    )
+    assert [(r.kind, r.label) for r in unfolded if r.kind in ("room", "other")] == [
+        ("room", "Open active"),
+        ("room", "Open inactive"),
+        ("other", "Other conversations (2)"),
+        ("room", "Sealed archived"),
+        ("room", "Sealed inactive"),
+    ]
+    assert any(r.kind == "inactive" and r.label == "Hide inactive (1)" for r in unfolded)
+
+    open_sealed = state.build_sidebar(
+        rooms,
+        state.ReadMarks(),
+        current=state.Conversation(sealed_inactive, "t4"),
+        **kwargs,
+    )
+    assert next(r for r in open_sealed if r.kind == "other").expanded is True
+    assert sealed_inactive in {r.room_id for r in open_sealed if r.kind == "room"}
+
+
 def test_archived_topic_header_says_so() -> None:
     rooms = _rooms(
         ts.room(

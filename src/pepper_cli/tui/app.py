@@ -310,7 +310,7 @@ class PepperApp(App[None]):
         self._partial_notice = ""
         self.manual: dict[str, bool] = {}
         self.show_all: set[str] = set()
-        #: Which archived/inactive folds are open, and the topic rails read for the archived ones.
+        #: Which archived/inactive/other folds are open, and the topic rails read for archived.
         self.folds = state.SidebarFolds()
         #: Rooms opened while another room's topic rail was being read; read next, in order.
         self._topics_waiting: list[str] = []
@@ -1859,6 +1859,9 @@ class PepperApp(App[None]):
             self.refresh_chrome()
         elif row.kind == "inactive":
             self.folds = replace(self.folds, inactive=not self.folds.inactive)
+            self.refresh_chrome()
+        elif row.kind == "other":
+            self.folds = replace(self.folds, other=not self.folds.other)
             self.refresh_chrome()
         elif row.kind == "newtopic" and row.room_id:
             self._prompt_topic(row.room_id)

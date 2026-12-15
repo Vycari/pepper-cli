@@ -490,7 +490,8 @@ The composer at the bottom posts to whatever is open:
 - Bodies that look like Markdown are rendered as such; link previews are one line, and app
   cards are boxed with their summary.
 - The sidebar shows the first five topics of a room with a "Show more" row, an archived
-  fold, an "Inactive" fold for rooms quiet for a week, and a "New topic" row.
+  fold, an "Inactive" fold for rooms quiet for a week, and a "New topic" row. Email/text
+  threads fold into one "Other conversations (N)" entry below the regular rooms.
 - Each conversation keeps its own draft while you move around.
 - **Mentions**: a topic (or a collapsed room) with unread activity that mentions you shows `@`
   in place of the dot, and the terminal title reads `@ Pepper`. The server says which topics

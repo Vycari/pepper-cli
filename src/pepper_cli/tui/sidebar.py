@@ -33,7 +33,7 @@ def row_label(row: SidebarRow, *, current: bool) -> Text:
         label.append("▌ ", style="bold")  # an open app: a room's row exists only while open
     if row.kind == "rule":
         label.append(name, style="dim")
-    elif row.kind in ("more", "archived", "newtopic", "inactive"):
+    elif row.kind in ("more", "archived", "newtopic", "inactive", "other"):
         label.append(name, style="dim italic")
     else:
         label.append(name, style="bold reverse" if current else "bold" if row.unread else "")
@@ -98,7 +98,7 @@ class Sidebar(Tree[SidebarRow]):
             if row.kind == "room":
                 node = self.root.add(label, data=row, expand=row.expanded)
                 parent = node
-            elif row.kind in ("pepper", "inactive", "own_app", "rule"):
+            elif row.kind in ("pepper", "inactive", "other", "own_app", "rule"):
                 node = self.root.add_leaf(label, data=row)
             else:
                 node = parent.add_leaf(label, data=row)
