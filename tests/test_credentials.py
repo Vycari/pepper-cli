@@ -75,12 +75,34 @@ def test_load_refuses_a_symlinked_credentials_file(tmp_home: Path) -> None:
         credentials.load()
 
 
-def test_load_broken_symlink_reports_no_credentials(tmp_home: Path) -> None:
+def test_load_refuses_a_broken_symlink_as_a_symlink(tmp_home: Path) -> None:
+    """VR-f04ba5a4: a dangling link is refused as a link, not misreported as missing."""
     path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     path.unlink()
     path.symlink_to(tmp_home / "missing.toml")
-    with pytest.raises(credentials.CredentialsError, match="No credentials"):
+    with pytest.raises(credentials.CredentialsError, match="symbolic link"):
         credentials.load()
+
+
+def test_load_refuses_a_symlink_loop(tmp_home: Path) -> None:
+    """VR-f04ba5a4: a self-referential loop is a symlink refusal, not "no credentials"."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(path)
+    with pytest.raises(credentials.CredentialsError, match="symbolic link"):
+        credentials.load()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory perms")
+def test_load_inaccessible_parent_is_a_credentials_error(tmp_home: Path) -> None:
+    """VR-f04ba5a4: an unsearchable parent fails promptly as CredentialsError, not a crash."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.parent.chmod(0o000)
+    try:
+        with pytest.raises(credentials.CredentialsError, match="Could not read"):
+            credentials.load()
+    finally:
+        path.parent.chmod(0o700)
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only FIFO")
@@ -95,14 +117,30 @@ def test_load_refuses_a_fifo_promptly(tmp_home: Path) -> None:
         credentials.load()
 
 
-@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory open")
 def test_load_refuses_a_directory(tmp_home: Path) -> None:
-    """#428: a directory at the credentials path is a CredentialsError, not a crash."""
+    """#428/VR-62ca2105: a directory says so (with removal guidance) on every platform,
+    never a misleading permission-denied from trying to open it."""
     path = credentials.credentials_path()
     path.mkdir(parents=True)
     path.chmod(0o700)
-    with pytest.raises(credentials.CredentialsError, match="not a regular file"):
+    with pytest.raises(credentials.CredentialsError, match="directory, not a regular file"):
         credentials.load()
+
+
+def test_save_refuses_a_directory_credentials_path(tmp_home: Path) -> None:
+    """VR-366ec487: save fails with removal guidance instead of a raw EISDIR."""
+    path = credentials.credentials_path()
+    path.mkdir(parents=True)
+    with pytest.raises(credentials.CredentialsError, match="rmdir"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+
+
+def test_delete_refuses_a_directory_credentials_path(tmp_home: Path) -> None:
+    """VR-366ec487: logout's delete path refuses a directory the same way."""
+    path = credentials.credentials_path()
+    path.mkdir(parents=True)
+    with pytest.raises(credentials.CredentialsError, match="rmdir"):
+        credentials.delete()
 
 
 def test_load_missing_file_errors(tmp_home: Path) -> None:

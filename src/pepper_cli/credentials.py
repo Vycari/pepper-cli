@@ -258,18 +258,30 @@ def load() -> Credentials:
 
     """
     path = credentials_path()
-    if not path.exists():
-        raise CredentialsError(f"No credentials at {path}. Run 'pepper login' first.")
-    # Refuse symlinks and non-regular files, checking the file actually opened:
-    # O_NOFOLLOW (POSIX) makes the open itself refuse a symlink, and fstat on the
-    # returned fd proves a regular file with the mode we then enforce. Windows has
-    # no O_NOFOLLOW, so there an lstat check narrows the race but a swap between
-    # the check and the open can still redirect the read; the fstat regular-file
-    # check still applies on every platform.
-    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+    # Refuse symlinks and non-regular files, checking the file actually opened.
+    # lstat (never a following stat) classifies the path itself first, so a symlink
+    # loop or an inaccessible target is a prompt CredentialsError rather than a
+    # following stat's PermissionError or a misreported "no credentials". Then
+    # O_NOFOLLOW (POSIX) makes the open itself refuse a swapped-in symlink, and
+    # fstat on the returned fd proves a regular file with the mode we enforce.
+    # Windows has no O_NOFOLLOW, so there the lstat check narrows the race but a
+    # swap between check and open can still redirect the read; the fstat check
+    # still applies on every platform.
+    try:
+        linked = os.lstat(path)
+    except FileNotFoundError:
+        raise CredentialsError(f"No credentials at {path}. Run 'pepper login' first.") from None
+    except OSError as exc:
+        raise CredentialsError(f"Could not read {path}: {exc.strerror or exc}") from exc
+    if stat.S_ISLNK(linked.st_mode):
         raise CredentialsError(
             f"Refusing to read {path}: it is a symbolic link. "
             "Run 'pepper login' to recreate it as a regular file."
+        )
+    if stat.S_ISDIR(linked.st_mode):
+        raise CredentialsError(
+            f"Refusing to read {path}: it is a directory, not a regular file. "
+            f"Remove it (rmdir {path}) and run 'pepper login' to recreate it."
         )
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
@@ -340,6 +352,14 @@ def save(server_url: str, token: SecretStr) -> Path:
     Returns the path that was written for the caller to surface.
     """
     path = credentials_path()
+    if path.is_dir() and not path.is_symlink():
+        # os.replace cannot replace a directory with a file. Refuse before touching
+        # anything (login calls this only after minting/validating a token, and a
+        # directory here must fail with the recovery instruction, not EISDIR).
+        raise CredentialsError(
+            f"Refusing to write {path}: it is a directory. "
+            f"Remove it (rmdir {path}) and run 'pepper login' again."
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     # ``chmod`` the parent too — leaking the directory listing leaks
     # less than the file contents, but a public ``~/.config/pepper/``
@@ -376,6 +396,11 @@ def delete() -> bool:
     and was removed, ``False`` if there was nothing to delete. Doesn't
     touch the parent directory."""
     path = credentials_path()
+    if path.is_dir() and not path.is_symlink():
+        raise CredentialsError(
+            f"Refusing to remove {path}: it is a directory. "
+            f"Remove it (rmdir {path}) to clear the way for 'pepper login'."
+        )
     if not path.exists():
         return False
     path.unlink()

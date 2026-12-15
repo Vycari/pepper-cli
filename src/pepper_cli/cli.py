@@ -3363,6 +3363,18 @@ def cmd_login(args: argparse.Namespace) -> int:
     except ValueError as exc:
         _emit_error(args, "usage", str(exc), soft_wrap=True)
         return 2
+    # A directory at the credentials path can never be replaced by save(), so refuse
+    # before prompting or minting a token that would then have nowhere to go.
+    cred_path = credentials.credentials_path()
+    if cred_path.is_dir() and not cred_path.is_symlink():
+        _emit_error(
+            args,
+            "usage",
+            f"Refusing to log in: {cred_path} is a directory, not a credentials file. "
+            f"Remove it (rmdir {cred_path}) and run 'pepper login' again.",
+            soft_wrap=True,
+        )
+        return 2
 
     if args.token or args.manual:
         if as_json and not args.token:
@@ -3384,7 +3396,7 @@ def _save_login(args: argparse.Namespace, server_url: str, token: SecretStr) -> 
     The message names the file, never the token."""
     try:
         return credentials.save(server_url=server_url, token=token)
-    except OSError as exc:
+    except (OSError, credentials.CredentialsError) as exc:
         _emit_error(args, "server", f"Couldn't save the credentials: {exc}")
         return None
 
@@ -10644,7 +10656,11 @@ def cmd_agents_guide(args: argparse.Namespace) -> int:
 
 def cmd_logout(args: argparse.Namespace) -> int:
     path = credentials.credentials_path()
-    removed = credentials.delete()
+    try:
+        removed = credentials.delete()
+    except credentials.CredentialsError as exc:
+        _emit_error(args, "server", str(exc))
+        return 1
     _forget_listings()
     message = (
         f"Removed credentials at {path}."

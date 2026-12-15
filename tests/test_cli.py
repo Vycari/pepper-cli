@@ -202,6 +202,19 @@ def test_login_with_flags_writes_credentials(tmp_home: Path, patch_api, capsys) 
     assert creds.token.get_secret_value() == "pep_pat_abc"
 
 
+def test_login_refuses_a_directory_credentials_path_before_any_request(
+    tmp_home: Path, patch_api, capsys
+) -> None:
+    """VR-366ec487: a directory at the credentials path fails login up front, before
+    any API client is constructed (nothing minted or validated into a dead end)."""
+    credentials.credentials_path().mkdir(parents=True)
+    rc = cli.main(["login", "--server", "http://example.com", "--token", "pep_pat_abc"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "directory" in err and "rmdir" in err
+    assert _FakeApi.instances == []
+
+
 _WHO = api_client.Whoami(
     user_id="u", email="alice@example.com", display_name="Alice", timezone="UTC"
 )
