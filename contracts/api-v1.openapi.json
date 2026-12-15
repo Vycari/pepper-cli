@@ -8006,6 +8006,70 @@
         },
         "type": "object"
       },
+      "ProfileBooking": {
+        "properties": {
+          "friends": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProfileBookingChoice"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "offered": {
+            "type": "boolean"
+          },
+          "public": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProfileBookingChoice"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "offered",
+          "friends",
+          "public"
+        ],
+        "type": "object"
+      },
+      "ProfileBookingChoice": {
+        "properties": {
+          "live": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "page_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "page_id",
+          "name",
+          "live",
+          "url"
+        ],
+        "type": "object"
+      },
       "ProfileFriendsPage": {
         "properties": {
           "enabled": {
@@ -8056,6 +8120,16 @@
       },
       "ProfileResponse": {
         "properties": {
+          "booking": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProfileBooking"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "friends": {
             "$ref": "#/components/schemas/ProfileFriendsPage"
           },
