@@ -105,7 +105,8 @@ def _block(text: object) -> list[str]:
 def posts_lines(payload: dict[str, Any]) -> list[str]:
     """The room's posts, one line each (title, address, date, tags), then the notes not yet posts.
 
-    Whatever the server sent is printed: ``scheduled_for`` only when it is there.
+    Whatever the server sent is printed: ``scheduled_for`` and the picture only when they are
+    there.
     """
     posts = payload.get("posts")
     lines: list[str] = []
@@ -127,6 +128,10 @@ def posts_lines(payload: dict[str, Any]) -> list[str]:
         post_id = sanitize_line(str(post.get("id") or ""))
         if post_id:
             lines.append(f"  id {post_id}")
+        # The post's picture (``hero_url``): only a server that sends one, for a public blog.
+        picture = sanitize_line(str(post.get("hero_url") or ""))
+        if picture:
+            lines.append(f"  picture {picture}")
     unpublished = payload.get("unpublished")
     rows = [r for r in unpublished if isinstance(r, dict)] if isinstance(unpublished, list) else []
     if rows:

@@ -881,6 +881,18 @@ def test_list_empty_and_json_and_escapes(tmp_home, patch_api, capsys) -> None:
     assert "\x1b" not in capsys.readouterr().out
 
 
+def test_list_shows_a_posts_picture_only_when_the_server_sends_one(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    url = "https://blogs.vycari.ai/abc/card/hero-x.jpg"
+    first, second = _POSTS["posts"][0], _POSTS["posts"][1]
+    patch_api(posts={"posts": [{**first, "hero_url": url}, {**second, "hero_url": None}]})
+    assert cli.main(["blog", "list", "--room", _GID]) == 0
+    out = capsys.readouterr().out
+    assert out.count("  picture ") == 1 and f"  picture {url}" in out
+
+
 def test_list_requires_a_room() -> None:
     with pytest.raises(SystemExit) as exc:
         cli.main(["blog", "list"])
