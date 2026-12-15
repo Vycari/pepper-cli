@@ -13,6 +13,11 @@ if the dotfile accidentally ends up world-readable (e.g. tarred up,
 synced to a shared drive, committed to a public dotfiles repo). The
 write path always creates the file with ``0600``.
 
+The file must also be a regular file, opened without following
+symlinks where the platform supports it: a symlinked, FIFO, or
+directory credentials path is refused before anything is read, and
+the permission check runs on the file descriptor actually opened.
+
 We hand-write the TOML rather than depending on a third-party writer:
 the on-disk shape is two scalar keys, easier to keep stable than to
 import a library for. ``tomllib`` (stdlib) handles the read.
@@ -21,6 +26,7 @@ import a library for. ``tomllib`` (stdlib) handles the read.
 from __future__ import annotations
 
 import contextlib
+import errno
 import ipaddress
 import os
 import re
@@ -221,9 +227,9 @@ def credentials_path() -> Path:
     return _config_dir() / "credentials.toml"
 
 
-def _check_perms(path: Path) -> None:
-    """Raise :class:`CredentialsError` if the file is world- or
-    group-readable on POSIX.
+def _check_mode(mode: int, path: Path) -> None:
+    """Raise :class:`CredentialsError` if ``mode`` (from the opened file's
+    ``fstat``) is world- or group-readable on POSIX.
 
     No-op on Windows — NTFS ACLs don't map cleanly to UNIX mode bits,
     and the equivalent check belongs in a Windows-specific code path
@@ -232,7 +238,7 @@ def _check_perms(path: Path) -> None:
     """
     if sys.platform.startswith("win"):
         return
-    mode = path.stat().st_mode & 0o777
+    mode &= 0o777
     # Anything with the group / world read or write bits set is too
     # permissive. 0o077 == "group + world rwx mask"; non-zero AND
     # means *some* permission bit outside owner-only is set.
@@ -254,9 +260,52 @@ def load() -> Credentials:
     path = credentials_path()
     if not path.exists():
         raise CredentialsError(f"No credentials at {path}. Run 'pepper login' first.")
-    _check_perms(path)
+    # Refuse symlinks and non-regular files, checking the file actually opened:
+    # O_NOFOLLOW (POSIX) makes the open itself refuse a symlink, and fstat on the
+    # returned fd proves a regular file with the mode we then enforce. Windows has
+    # no O_NOFOLLOW, so there an lstat check narrows the race but a swap between
+    # the check and the open can still redirect the read; the fstat regular-file
+    # check still applies on every platform.
+    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+        raise CredentialsError(
+            f"Refusing to read {path}: it is a symbolic link. "
+            "Run 'pepper login' to recreate it as a regular file."
+        )
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        # Without it, opening a FIFO blocks until a writer appears and never reaches
+        # the fstat below; O_NONBLOCK is ignored for regular files.
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
     try:
-        with path.open("rb") as fh:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CredentialsError(
+                f"Refusing to read {path}: it is a symbolic link. "
+                "Run 'pepper login' to recreate it as a regular file."
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise CredentialsError(f"No credentials at {path}. Run 'pepper login' first.") from exc
+        raise CredentialsError(f"Could not read {path}: {exc.strerror or exc}") from exc
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise CredentialsError(
+                f"Refusing to read {path}: not a regular file. "
+                "Run 'pepper login' to recreate it as a regular file."
+            )
+        _check_mode(opened.st_mode, path)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        # Builtin open owns the fd via closefd: same semantics as os.fdopen without
+        # routing through the os module's fdopen attribute.
+        with open(fd, "rb", closefd=True) as fh:
             data = tomllib.load(fh)
     except UnicodeDecodeError as exc:
         raise CredentialsError(f"Credentials file {path} is not valid UTF-8: {exc}") from exc

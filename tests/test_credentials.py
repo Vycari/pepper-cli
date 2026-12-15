@@ -63,6 +63,48 @@ def test_load_refuses_group_readable(tmp_home: Path) -> None:
         credentials.load()
 
 
+def test_load_refuses_a_symlinked_credentials_file(tmp_home: Path) -> None:
+    """#417: a symlink at the credentials path is refused, never followed."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    target = tmp_home / "elsewhere.toml"
+    target.write_text('server_url = "http://example.com"\ntoken = "pep_pat_abcd"\n')
+    target.chmod(0o600)
+    path.unlink()
+    path.symlink_to(target)
+    with pytest.raises(credentials.CredentialsError, match="symbolic link"):
+        credentials.load()
+
+
+def test_load_broken_symlink_reports_no_credentials(tmp_home: Path) -> None:
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(tmp_home / "missing.toml")
+    with pytest.raises(credentials.CredentialsError, match="No credentials"):
+        credentials.load()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only FIFO")
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only FIFO")
+def test_load_refuses_a_fifo_promptly(tmp_home: Path) -> None:
+    """#428: a FIFO at the credentials path fails at once instead of blocking on read."""
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    path.chmod(0o600)
+    with pytest.raises(credentials.CredentialsError, match="not a regular file"):
+        credentials.load()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory open")
+def test_load_refuses_a_directory(tmp_home: Path) -> None:
+    """#428: a directory at the credentials path is a CredentialsError, not a crash."""
+    path = credentials.credentials_path()
+    path.mkdir(parents=True)
+    path.chmod(0o700)
+    with pytest.raises(credentials.CredentialsError, match="not a regular file"):
+        credentials.load()
+
+
 def test_load_missing_file_errors(tmp_home: Path) -> None:
     with pytest.raises(credentials.CredentialsError, match="No credentials"):
         credentials.load()
