@@ -9,7 +9,11 @@ on-disk path, redirected to a temp dir via ``HOME``.
 from __future__ import annotations
 
 import json
+import os
+import stat
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Self
 
 import httpx
@@ -200,6 +204,86 @@ def test_login_with_flags_writes_credentials(tmp_home: Path, patch_api, capsys) 
     creds = credentials.load()
     assert creds.server_url == "http://example.com"
     assert creds.token.get_secret_value() == "pep_pat_abc"
+
+
+def test_login_refuses_a_directory_credentials_path_before_any_request(
+    tmp_home: Path, patch_api, capsys
+) -> None:
+    """VR-366ec487: a directory at the credentials path fails login up front, before
+    any API client is constructed (nothing minted or validated into a dead end)."""
+    credentials.credentials_path().mkdir(parents=True)
+    rc = cli.main(["login", "--server", "http://example.com", "--token", "pep_pat_abc"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "directory" in err and "rmdir" in err
+    assert _FakeApi.instances == []
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only inaccessible target")
+def test_login_replaces_a_symlink_to_an_inaccessible_target(
+    tmp_home: Path, patch_api, capsys
+) -> None:
+    """VR-7db96667/VR-4445c5c1: login replaces the refused symlink instead of crashing
+    on its inaccessible target, exactly as load()'s recovery instruction promises."""
+    locked = tmp_home / "locked"
+    locked.mkdir()
+    secret = locked / "secret.toml"
+    secret.write_text('server_url = "http://example.com"\ntoken = "pep_pat_old"\n')
+    secret.chmod(0o600)
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(secret)
+    locked.chmod(0o000)
+    try:
+        patch_api(whoami=_WHO)
+        rc = cli.main(["login", "--server", "http://example.com", "--token", "pep_pat_abc"])
+    finally:
+        locked.chmod(0o700)
+    assert rc == 0
+    assert "Traceback" not in capsys.readouterr().err
+    assert not path.is_symlink()
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+    assert "pep_pat_old" in secret.read_text()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory perms")
+def test_login_unsearchable_credentials_parent_does_not_crash(
+    tmp_home: Path, patch_api, capsys
+) -> None:
+    """VR-7db96667: an unsearchable config dir must not crash login with a traceback;
+    save() restores the parent mode and the login completes."""
+    parent = credentials.credentials_path().parent
+    parent.mkdir(parents=True, exist_ok=True)
+    parent.chmod(0o000)
+    try:
+        patch_api(whoami=_WHO)
+        rc = cli.main(["login", "--server", "http://example.com", "--token", "pep_pat_abc"])
+    finally:
+        parent.chmod(0o700)
+    assert rc == 0
+    assert "Traceback" not in capsys.readouterr().err
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+
+
+def test_login_refuses_a_windows_directory_symlink_before_any_request(
+    tmp_home: Path, patch_api, capsys, monkeypatch
+) -> None:
+    """VR-536df7af: a Windows directory symlink (here dangling) at the credentials
+    path refuses login up front, before any API client is constructed, based on
+    the link entry's own directory attribute rather than its target."""
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(tmp_home / "missing_dir", target_is_directory=True)
+    entry = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777, st_file_attributes=stat.FILE_ATTRIBUTE_DIRECTORY
+    )
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "lstat", lambda _p: entry)
+    rc = cli.main(["login", "--server", "http://example.com", "--token", "pep_pat_abc"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "directory" in err and "rmdir" in err
+    assert _FakeApi.instances == []
 
 
 _WHO = api_client.Whoami(

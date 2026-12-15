@@ -57,7 +57,8 @@ in the clear.
 Credentials are written to `$XDG_CONFIG_HOME/pepper/credentials.toml` when that
 variable is an absolute path, and to `~/.config/pepper/credentials.toml`
 otherwise (the default), with strict `0600` permissions. The CLI refuses to read
-a world- or group-readable file.
+a world- or group-readable file, a symlinked credentials file, or anything that is
+not a regular file.
 
 To hold a second login next to your own — an agent member's `pep_agt_` token,
 say — give it a profile. `--profile NAME` goes **before** the subcommand and

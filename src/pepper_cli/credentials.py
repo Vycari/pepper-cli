@@ -13,6 +13,11 @@ if the dotfile accidentally ends up world-readable (e.g. tarred up,
 synced to a shared drive, committed to a public dotfiles repo). The
 write path always creates the file with ``0600``.
 
+The file must also be a regular file, opened without following
+symlinks where the platform supports it: a symlinked, FIFO, or
+directory credentials path is refused before anything is read, and
+the permission check runs on the file descriptor actually opened.
+
 We hand-write the TOML rather than depending on a third-party writer:
 the on-disk shape is two scalar keys, easier to keep stable than to
 import a library for. ``tomllib`` (stdlib) handles the read.
@@ -21,6 +26,7 @@ import a library for. ``tomllib`` (stdlib) handles the read.
 from __future__ import annotations
 
 import contextlib
+import errno
 import ipaddress
 import os
 import re
@@ -221,9 +227,46 @@ def credentials_path() -> Path:
     return _config_dir() / "credentials.toml"
 
 
-def _check_perms(path: Path) -> None:
-    """Raise :class:`CredentialsError` if the file is world- or
-    group-readable on POSIX.
+def is_real_directory(path: Path) -> bool:
+    """Whether ``path`` itself (never its symlink target) is a directory.
+
+    ``lstat``-based so a symlink to a directory is not one (``save()``/``delete()``
+    replace or remove the link itself on POSIX), and an inaccessible target or
+    parent reads as "not a directory" instead of raising the following-stat
+    ``PermissionError`` that ``Path.is_dir()`` propagates.
+    """
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def is_blocking_directory(path: Path) -> bool:
+    """Whether ``path`` is a directory ``save()`` can never replace with a file.
+
+    A real directory anywhere, plus on Windows a directory symlink: its own
+    NTFS entry carries ``FILE_ATTRIBUTE_DIRECTORY`` (visible via ``lstat``'s
+    ``st_file_attributes``, whatever its target state), so ``os.replace``
+    fails with WinError 5 even though ``lstat`` reports only the link. The
+    target is never followed to decide this, so dangling, looping, and
+    inaccessible-target directory symlinks block too, while a file symlink
+    (no directory attribute on the link itself) does not. POSIX replaces the
+    link itself, so there only a real directory blocks.
+    """
+    if is_real_directory(path):
+        return True
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        attrs = os.lstat(path).st_file_attributes
+    except (AttributeError, OSError):
+        return False
+    return bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY)
+
+
+def _check_mode(mode: int, path: Path) -> None:
+    """Raise :class:`CredentialsError` if ``mode`` (from the opened file's
+    ``fstat``) is world- or group-readable on POSIX.
 
     No-op on Windows — NTFS ACLs don't map cleanly to UNIX mode bits,
     and the equivalent check belongs in a Windows-specific code path
@@ -232,7 +275,7 @@ def _check_perms(path: Path) -> None:
     """
     if sys.platform.startswith("win"):
         return
-    mode = path.stat().st_mode & 0o777
+    mode &= 0o777
     # Anything with the group / world read or write bits set is too
     # permissive. 0o077 == "group + world rwx mask"; non-zero AND
     # means *some* permission bit outside owner-only is set.
@@ -252,11 +295,66 @@ def load() -> Credentials:
 
     """
     path = credentials_path()
-    if not path.exists():
-        raise CredentialsError(f"No credentials at {path}. Run 'pepper login' first.")
-    _check_perms(path)
+    # Refuse symlinks and non-regular files, checking the file actually opened.
+    # lstat (never a following stat) classifies the path itself first, so a symlink
+    # loop or an inaccessible target is a prompt CredentialsError rather than a
+    # following stat's PermissionError or a misreported "no credentials". Then
+    # O_NOFOLLOW (POSIX) makes the open itself refuse a swapped-in symlink, and
+    # fstat on the returned fd proves a regular file with the mode we enforce.
+    # Windows has no O_NOFOLLOW, so there the lstat check narrows the race but a
+    # swap between check and open can still redirect the read; the fstat check
+    # still applies on every platform.
     try:
-        with path.open("rb") as fh:
+        linked = os.lstat(path)
+    except FileNotFoundError:
+        raise CredentialsError(f"No credentials at {path}. Run 'pepper login' first.") from None
+    except OSError as exc:
+        raise CredentialsError(f"Could not read {path}: {exc.strerror or exc}") from exc
+    if stat.S_ISLNK(linked.st_mode):
+        raise CredentialsError(
+            f"Refusing to read {path}: it is a symbolic link. "
+            "Run 'pepper login' to recreate it as a regular file."
+        )
+    if stat.S_ISDIR(linked.st_mode):
+        raise CredentialsError(
+            f"Refusing to read {path}: it is a directory, not a regular file. "
+            f"Remove it (rmdir {path}) and run 'pepper login' to recreate it."
+        )
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        # Without it, opening a FIFO blocks until a writer appears and never reaches
+        # the fstat below; O_NONBLOCK is ignored for regular files.
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise CredentialsError(
+                f"Refusing to read {path}: it is a symbolic link. "
+                "Run 'pepper login' to recreate it as a regular file."
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise CredentialsError(f"No credentials at {path}. Run 'pepper login' first.") from exc
+        raise CredentialsError(f"Could not read {path}: {exc.strerror or exc}") from exc
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise CredentialsError(
+                f"Refusing to read {path}: not a regular file. "
+                "Run 'pepper login' to recreate it as a regular file."
+            )
+        _check_mode(opened.st_mode, path)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        # Builtin open owns the fd via closefd: same semantics as os.fdopen without
+        # routing through the os module's fdopen attribute.
+        with open(fd, "rb", closefd=True) as fh:
             data = tomllib.load(fh)
     except UnicodeDecodeError as exc:
         raise CredentialsError(f"Credentials file {path} is not valid UTF-8: {exc}") from exc
@@ -291,6 +389,16 @@ def save(server_url: str, token: SecretStr) -> Path:
     Returns the path that was written for the caller to surface.
     """
     path = credentials_path()
+    if is_blocking_directory(path):
+        # os.replace cannot replace a directory with a file. Refuse before touching
+        # anything (login calls this only after minting/validating a token, and a
+        # directory here must fail with the recovery instruction, not EISDIR). A
+        # symlink to a regular file never reaches this: os.replace replaces the
+        # link itself.
+        raise CredentialsError(
+            f"Refusing to write {path}: it is a directory or a symlink to one. "
+            f"Remove it (rmdir {path}) and run 'pepper login' again."
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     # ``chmod`` the parent too — leaking the directory listing leaks
     # less than the file contents, but a public ``~/.config/pepper/``
@@ -327,9 +435,27 @@ def delete() -> bool:
     and was removed, ``False`` if there was nothing to delete. Doesn't
     touch the parent directory."""
     path = credentials_path()
-    if not path.exists():
+    try:
+        linked = os.lstat(path)
+    except FileNotFoundError:
         return False
-    path.unlink()
+    except OSError as exc:
+        raise CredentialsError(f"Could not access {path}: {exc.strerror or exc}") from exc
+    if stat.S_ISDIR(linked.st_mode):
+        raise CredentialsError(
+            f"Refusing to remove {path}: it is a directory. "
+            f"Remove it (rmdir {path}) to clear the way for 'pepper login'."
+        )
+    # Unlink never follows the final component: a broken or looping symlink, and a
+    # symlink into an inaccessible target, are removed as links, like load() refuses.
+    # A failure here (read-only parent, a concurrent logout winning the race) is a
+    # clean CredentialsError or a plain False, never an uncaught OSError traceback.
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise CredentialsError(f"Could not remove {path}: {exc.strerror or exc}") from exc
     return True
 
 

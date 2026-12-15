@@ -10,6 +10,7 @@ import os
 import stat
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,6 +62,305 @@ def test_load_refuses_group_readable(tmp_home: Path) -> None:
     path.chmod(0o640)
     with pytest.raises(credentials.CredentialsError):
         credentials.load()
+
+
+def test_load_refuses_a_symlinked_credentials_file(tmp_home: Path) -> None:
+    """#417: a symlink at the credentials path is refused, never followed."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    target = tmp_home / "elsewhere.toml"
+    target.write_text('server_url = "http://example.com"\ntoken = "pep_pat_abcd"\n')
+    target.chmod(0o600)
+    path.unlink()
+    path.symlink_to(target)
+    with pytest.raises(credentials.CredentialsError, match="symbolic link"):
+        credentials.load()
+
+
+def test_load_refuses_a_broken_symlink_as_a_symlink(tmp_home: Path) -> None:
+    """VR-f04ba5a4: a dangling link is refused as a link, not misreported as missing."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(tmp_home / "missing.toml")
+    with pytest.raises(credentials.CredentialsError, match="symbolic link"):
+        credentials.load()
+
+
+def test_load_refuses_a_symlink_loop(tmp_home: Path) -> None:
+    """VR-f04ba5a4: a self-referential loop is a symlink refusal, not "no credentials"."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(path)
+    with pytest.raises(credentials.CredentialsError, match="symbolic link"):
+        credentials.load()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory perms")
+def test_load_inaccessible_parent_is_a_credentials_error(tmp_home: Path) -> None:
+    """VR-f04ba5a4: an unsearchable parent fails promptly as CredentialsError, not a crash."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.parent.chmod(0o000)
+    try:
+        with pytest.raises(credentials.CredentialsError, match="Could not read"):
+            credentials.load()
+    finally:
+        path.parent.chmod(0o700)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="POSIX-only O_NOFOLLOW")
+def test_load_refuses_a_symlink_swapped_in_after_lstat(tmp_home: Path, monkeypatch) -> None:
+    """Greptile P2 on #495: the symlink exists only after classification, so only
+    O_NOFOLLOW at open time can refuse it; without that flag this loads the
+    swapped-in external token and the test fails."""
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    external = tmp_home / "external.toml"
+    external.write_text('server_url = "http://example.com"\ntoken = "pep_pat_external"\n')
+    external.chmod(0o600)
+    real_lstat = os.lstat
+    swapped: list[bool] = []
+
+    def swapping_lstat(p, *args, **kwargs):
+        result = real_lstat(p, *args, **kwargs)
+        if not swapped:
+            swapped.append(True)
+            Path(p).unlink()
+            Path(p).symlink_to(external)
+        return result
+
+    monkeypatch.setattr(os, "lstat", swapping_lstat)
+    with pytest.raises(credentials.CredentialsError, match="symbolic link") as excinfo:
+        credentials.load()
+    assert swapped
+    assert "pep_pat_external" not in str(excinfo.value)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only perms check")
+def test_load_checks_permissions_on_the_opened_file_not_the_swapped_path(
+    tmp_home: Path, monkeypatch
+) -> None:
+    """Greptile P2 on #495: permissions come from the opened fd's fstat, so swapping
+    a tightened file in at the path after open cannot launder an unsafe original."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.chmod(0o644)
+    real_fstat = os.fstat
+    swapped: list[bool] = []
+
+    def swapping_fstat(fd):
+        result = real_fstat(fd)
+        if not swapped:
+            swapped.append(True)
+            path.unlink()
+            path.write_text('server_url = "http://example.com"\ntoken = "pep_pat_other"\n')
+            path.chmod(0o600)
+        return result
+
+    monkeypatch.setattr(os, "fstat", swapping_fstat)
+    with pytest.raises(credentials.CredentialsError, match="0600"):
+        credentials.load()
+    assert swapped
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only perms check")
+def test_load_reads_the_opened_file_when_the_path_is_swapped_after_open(
+    tmp_home: Path, monkeypatch
+) -> None:
+    """Greptile P2 on #495, other direction: a tightened original still loads its own
+    bytes even when the path is replaced with a looser file after the open."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    real_fstat = os.fstat
+    swapped: list[bool] = []
+
+    def swapping_fstat(fd):
+        result = real_fstat(fd)
+        if not swapped:
+            swapped.append(True)
+            path.unlink()
+            path.write_text('server_url = "http://example.com"\ntoken = "pep_pat_other"\n')
+            path.chmod(0o644)
+        return result
+
+    monkeypatch.setattr(os, "fstat", swapping_fstat)
+    creds = credentials.load()
+    assert swapped
+    assert creds.token.get_secret_value() == "pep_pat_abc"
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only FIFO")
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only FIFO")
+def test_load_refuses_a_fifo_promptly(tmp_home: Path) -> None:
+    """#428: a FIFO at the credentials path fails at once instead of blocking on read."""
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+    path.chmod(0o600)
+    with pytest.raises(credentials.CredentialsError, match="not a regular file"):
+        credentials.load()
+
+
+def test_load_refuses_a_directory(tmp_home: Path) -> None:
+    """#428/VR-62ca2105: a directory says so (with removal guidance) on every platform,
+    never a misleading permission-denied from trying to open it."""
+    path = credentials.credentials_path()
+    path.mkdir(parents=True)
+    path.chmod(0o700)
+    with pytest.raises(credentials.CredentialsError, match="directory, not a regular file"):
+        credentials.load()
+
+
+def test_save_refuses_a_directory_credentials_path(tmp_home: Path) -> None:
+    """VR-366ec487: save fails with removal guidance instead of a raw EISDIR."""
+    path = credentials.credentials_path()
+    path.mkdir(parents=True)
+    with pytest.raises(credentials.CredentialsError, match="rmdir"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+
+
+def test_delete_refuses_a_directory_credentials_path(tmp_home: Path) -> None:
+    """VR-366ec487: logout's delete path refuses a directory the same way."""
+    path = credentials.credentials_path()
+    path.mkdir(parents=True)
+    with pytest.raises(credentials.CredentialsError, match="rmdir"):
+        credentials.delete()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only inaccessible target")
+def test_save_replaces_a_symlink_to_an_inaccessible_target(tmp_home: Path) -> None:
+    """VR-4445c5c1: save replaces the link itself; the locked target is never touched."""
+    locked = tmp_home / "locked"
+    locked.mkdir()
+    secret = locked / "secret.toml"
+    secret.write_text('server_url = "http://example.com"\ntoken = "pep_pat_old"\n')
+    secret.chmod(0o600)
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(secret)
+    locked.chmod(0o000)
+    try:
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_new"))
+    finally:
+        locked.chmod(0o700)
+    assert not path.is_symlink()
+    assert credentials.load().token.get_secret_value() == "pep_pat_new"
+    assert "pep_pat_old" in secret.read_text()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only inaccessible target")
+def test_delete_removes_a_symlink_to_an_inaccessible_target(tmp_home: Path) -> None:
+    """VR-1a810805: logout removes the link without traversing its locked target."""
+    locked = tmp_home / "locked"
+    locked.mkdir()
+    secret = locked / "secret.toml"
+    secret.write_text('server_url = "http://example.com"\ntoken = "pep_pat_old"\n')
+    secret.chmod(0o600)
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(secret)
+    locked.chmod(0o000)
+    try:
+        assert credentials.delete() is True
+    finally:
+        locked.chmod(0o700)
+    assert not path.is_symlink() and not path.exists()
+    assert secret.exists()
+
+
+def test_delete_removes_broken_and_looping_symlinks(tmp_home: Path) -> None:
+    """VR-1a810805: logout removes dangling and looping links instead of leaving them."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(tmp_home / "missing.toml")
+    assert credentials.delete() is True
+    assert not path.is_symlink()
+
+    path.symlink_to(path)
+    assert credentials.delete() is True
+    assert not path.is_symlink()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory perms")
+def test_delete_inaccessible_parent_is_a_credentials_error(tmp_home: Path) -> None:
+    """VR-1a810805: an unsearchable parent is a prompt CredentialsError, not a crash."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.parent.chmod(0o000)
+    try:
+        with pytest.raises(credentials.CredentialsError, match="Could not access"):
+            credentials.delete()
+    finally:
+        path.parent.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory perms")
+def test_delete_in_readonly_parent_is_a_credentials_error(tmp_home: Path) -> None:
+    """VR-1a810805: an unlink failure in a read-only parent is a clean refusal."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(tmp_home / "missing.toml")
+    path.parent.chmod(0o500)
+    try:
+        with pytest.raises(credentials.CredentialsError, match="Could not remove"):
+            credentials.delete()
+    finally:
+        path.parent.chmod(0o700)
+
+
+def test_delete_race_file_not_found_returns_false(tmp_home: Path, monkeypatch) -> None:
+    """VR-1a810805: losing a concurrent-delete race reads as nothing to remove."""
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+
+    def gone(self: Path) -> None:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(Path, "unlink", gone)
+    assert credentials.delete() is False
+
+
+def _fake_link_entry(*, directory: bool) -> SimpleNamespace:
+    """A Windows lstat result for a symlink entry: mode says link, and the entry's
+    own ``st_file_attributes`` says directory only for a directory symlink."""
+    attrs = stat.FILE_ATTRIBUTE_DIRECTORY if directory else 0
+    return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_file_attributes=attrs)
+
+
+def test_is_blocking_directory_reads_the_link_entrys_own_attribute(
+    tmp_home: Path, monkeypatch
+) -> None:
+    """VR-536df7af: detection never follows the target, so the target's state
+    (live, dangling, looping, inaccessible, or a regular file) cannot matter,
+    and a file symlink pointing at a directory is not blocked."""
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    for entry, expected in [
+        (_fake_link_entry(directory=True), True),
+        (_fake_link_entry(directory=False), False),
+    ]:
+        monkeypatch.setattr(os, "lstat", lambda _p, entry=entry: entry)
+        assert credentials.is_blocking_directory(path) is expected
+
+
+def test_save_refuses_a_windows_directory_link(tmp_home: Path, monkeypatch) -> None:
+    """VR-536df7af: a dangling Windows directory symlink blocks save() up front."""
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(tmp_home / "missing_dir", target_is_directory=True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "lstat", lambda _p: _fake_link_entry(directory=True))
+    with pytest.raises(credentials.CredentialsError, match="rmdir"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX replaces the link itself")
+def test_save_replaces_a_symlink_to_a_directory_on_posix(tmp_home: Path) -> None:
+    """VR-536df7af: off Windows save() still replaces a directory symlink cleanly."""
+    target_dir = tmp_home / "target_dir"
+    target_dir.mkdir()
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target_dir, target_is_directory=True)
+    assert credentials.is_blocking_directory(path) is False
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert not path.is_symlink()
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+    assert target_dir.is_dir()
 
 
 def test_load_missing_file_errors(tmp_home: Path) -> None:
