@@ -227,6 +227,20 @@ def credentials_path() -> Path:
     return _config_dir() / "credentials.toml"
 
 
+def is_real_directory(path: Path) -> bool:
+    """Whether ``path`` itself (never its symlink target) is a directory.
+
+    ``lstat``-based so a symlink to a directory is not one (``save()``/``delete()``
+    replace or remove the link itself), and an inaccessible target or parent
+    reads as "not a directory" instead of raising the following-stat
+    ``PermissionError`` that ``Path.is_dir()`` propagates.
+    """
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _check_mode(mode: int, path: Path) -> None:
     """Raise :class:`CredentialsError` if ``mode`` (from the opened file's
     ``fstat``) is world- or group-readable on POSIX.
@@ -352,10 +366,11 @@ def save(server_url: str, token: SecretStr) -> Path:
     Returns the path that was written for the caller to surface.
     """
     path = credentials_path()
-    if path.is_dir() and not path.is_symlink():
+    if is_real_directory(path):
         # os.replace cannot replace a directory with a file. Refuse before touching
         # anything (login calls this only after minting/validating a token, and a
-        # directory here must fail with the recovery instruction, not EISDIR).
+        # directory here must fail with the recovery instruction, not EISDIR). A
+        # symlink never reaches this: os.replace replaces the link itself.
         raise CredentialsError(
             f"Refusing to write {path}: it is a directory. "
             f"Remove it (rmdir {path}) and run 'pepper login' again."
@@ -396,13 +411,19 @@ def delete() -> bool:
     and was removed, ``False`` if there was nothing to delete. Doesn't
     touch the parent directory."""
     path = credentials_path()
-    if path.is_dir() and not path.is_symlink():
+    try:
+        linked = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise CredentialsError(f"Could not access {path}: {exc.strerror or exc}") from exc
+    if stat.S_ISDIR(linked.st_mode):
         raise CredentialsError(
             f"Refusing to remove {path}: it is a directory. "
             f"Remove it (rmdir {path}) to clear the way for 'pepper login'."
         )
-    if not path.exists():
-        return False
+    # Unlink never follows the final component: a broken or looping symlink, and a
+    # symlink into an inaccessible target, are removed as links, like load() refuses.
     path.unlink()
     return True
 

@@ -3366,7 +3366,7 @@ def cmd_login(args: argparse.Namespace) -> int:
     # A directory at the credentials path can never be replaced by save(), so refuse
     # before prompting or minting a token that would then have nowhere to go.
     cred_path = credentials.credentials_path()
-    if cred_path.is_dir() and not cred_path.is_symlink():
+    if credentials.is_real_directory(cred_path):
         _emit_error(
             args,
             "usage",

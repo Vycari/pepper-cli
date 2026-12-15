@@ -143,6 +143,72 @@ def test_delete_refuses_a_directory_credentials_path(tmp_home: Path) -> None:
         credentials.delete()
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only inaccessible target")
+def test_save_replaces_a_symlink_to_an_inaccessible_target(tmp_home: Path) -> None:
+    """VR-4445c5c1: save replaces the link itself; the locked target is never touched."""
+    locked = tmp_home / "locked"
+    locked.mkdir()
+    secret = locked / "secret.toml"
+    secret.write_text('server_url = "http://example.com"\ntoken = "pep_pat_old"\n')
+    secret.chmod(0o600)
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(secret)
+    locked.chmod(0o000)
+    try:
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_new"))
+    finally:
+        locked.chmod(0o700)
+    assert not path.is_symlink()
+    assert credentials.load().token.get_secret_value() == "pep_pat_new"
+    assert "pep_pat_old" in secret.read_text()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only inaccessible target")
+def test_delete_removes_a_symlink_to_an_inaccessible_target(tmp_home: Path) -> None:
+    """VR-1a810805: logout removes the link without traversing its locked target."""
+    locked = tmp_home / "locked"
+    locked.mkdir()
+    secret = locked / "secret.toml"
+    secret.write_text('server_url = "http://example.com"\ntoken = "pep_pat_old"\n')
+    secret.chmod(0o600)
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(secret)
+    locked.chmod(0o000)
+    try:
+        assert credentials.delete() is True
+    finally:
+        locked.chmod(0o700)
+    assert not path.is_symlink() and not path.exists()
+    assert secret.exists()
+
+
+def test_delete_removes_broken_and_looping_symlinks(tmp_home: Path) -> None:
+    """VR-1a810805: logout removes dangling and looping links instead of leaving them."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(tmp_home / "missing.toml")
+    assert credentials.delete() is True
+    assert not path.is_symlink()
+
+    path.symlink_to(path)
+    assert credentials.delete() is True
+    assert not path.is_symlink()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory perms")
+def test_delete_inaccessible_parent_is_a_credentials_error(tmp_home: Path) -> None:
+    """VR-1a810805: an unsearchable parent is a prompt CredentialsError, not a crash."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.parent.chmod(0o000)
+    try:
+        with pytest.raises(credentials.CredentialsError, match="Could not access"):
+            credentials.delete()
+    finally:
+        path.parent.chmod(0o700)
+
+
 def test_load_missing_file_errors(tmp_home: Path) -> None:
     with pytest.raises(credentials.CredentialsError, match="No credentials"):
         credentials.load()
