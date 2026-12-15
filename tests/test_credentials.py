@@ -209,6 +209,45 @@ def test_delete_inaccessible_parent_is_a_credentials_error(tmp_home: Path) -> No
         path.parent.chmod(0o700)
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only directory perms")
+def test_delete_in_readonly_parent_is_a_credentials_error(tmp_home: Path) -> None:
+    """VR-1a810805: an unlink failure in a read-only parent is a clean refusal."""
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    path.unlink()
+    path.symlink_to(tmp_home / "missing.toml")
+    path.parent.chmod(0o500)
+    try:
+        with pytest.raises(credentials.CredentialsError, match="Could not remove"):
+            credentials.delete()
+    finally:
+        path.parent.chmod(0o700)
+
+
+def test_delete_race_file_not_found_returns_false(tmp_home: Path, monkeypatch) -> None:
+    """VR-1a810805: losing a concurrent-delete race reads as nothing to remove."""
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+
+    def gone(self: Path) -> None:
+        raise FileNotFoundError(2, "No such file or directory")
+
+    monkeypatch.setattr(Path, "unlink", gone)
+    assert credentials.delete() is False
+
+
+def test_save_refuses_a_windows_directory_symlink(tmp_home: Path, monkeypatch) -> None:
+    """VR-536df7af: on Windows a directory symlink blocks save() like a directory
+    (os.replace would fail WinError 5 after minting); on POSIX it is replaceable."""
+    target_dir = tmp_home / "target_dir"
+    target_dir.mkdir()
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target_dir, target_is_directory=True)
+    assert credentials.is_blocking_directory(path) is (sys.platform.startswith("win"))
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(credentials.CredentialsError, match="rmdir"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+
+
 def test_load_missing_file_errors(tmp_home: Path) -> None:
     with pytest.raises(credentials.CredentialsError, match="No credentials"):
         credentials.load()

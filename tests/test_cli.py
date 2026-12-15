@@ -262,6 +262,24 @@ def test_login_unsearchable_credentials_parent_does_not_crash(
     assert credentials.load().token.get_secret_value() == "pep_pat_abc"
 
 
+def test_login_refuses_a_windows_directory_symlink_before_any_request(
+    tmp_home: Path, patch_api, capsys, monkeypatch
+) -> None:
+    """VR-536df7af: a Windows directory symlink at the credentials path refuses login
+    up front (save could never replace it), so no token is minted into a dead end."""
+    target_dir = tmp_home / "target_dir"
+    target_dir.mkdir()
+    path = credentials.credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target_dir, target_is_directory=True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    rc = cli.main(["login", "--server", "http://example.com", "--token", "pep_pat_abc"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "directory" in err and "rmdir" in err
+    assert _FakeApi.instances == []
+
+
 _WHO = api_client.Whoami(
     user_id="u", email="alice@example.com", display_name="Alice", timezone="UTC"
 )

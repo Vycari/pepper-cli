@@ -3366,11 +3366,12 @@ def cmd_login(args: argparse.Namespace) -> int:
     # A directory at the credentials path can never be replaced by save(), so refuse
     # before prompting or minting a token that would then have nowhere to go.
     cred_path = credentials.credentials_path()
-    if credentials.is_real_directory(cred_path):
+    if credentials.is_blocking_directory(cred_path):
         _emit_error(
             args,
             "usage",
-            f"Refusing to log in: {cred_path} is a directory, not a credentials file. "
+            f"Refusing to log in: {cred_path} is a directory or a symlink to one, "
+            "not a credentials file. "
             f"Remove it (rmdir {cred_path}) and run 'pepper login' again.",
             soft_wrap=True,
         )

@@ -231,12 +231,30 @@ def is_real_directory(path: Path) -> bool:
     """Whether ``path`` itself (never its symlink target) is a directory.
 
     ``lstat``-based so a symlink to a directory is not one (``save()``/``delete()``
-    replace or remove the link itself), and an inaccessible target or parent
-    reads as "not a directory" instead of raising the following-stat
+    replace or remove the link itself on POSIX), and an inaccessible target or
+    parent reads as "not a directory" instead of raising the following-stat
     ``PermissionError`` that ``Path.is_dir()`` propagates.
     """
     try:
         return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def is_blocking_directory(path: Path) -> bool:
+    """Whether ``path`` is a directory ``save()`` can never replace with a file.
+
+    A real directory anywhere, plus on Windows a symlink to a directory: NTFS
+    directory symlinks carry the directory attribute, so ``os.replace`` fails
+    with WinError 5 even though ``lstat`` reports only the link. POSIX replaces
+    the link itself, so there only a real directory blocks.
+    """
+    if is_real_directory(path):
+        return True
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
     except OSError:
         return False
 
@@ -366,13 +384,14 @@ def save(server_url: str, token: SecretStr) -> Path:
     Returns the path that was written for the caller to surface.
     """
     path = credentials_path()
-    if is_real_directory(path):
+    if is_blocking_directory(path):
         # os.replace cannot replace a directory with a file. Refuse before touching
         # anything (login calls this only after minting/validating a token, and a
         # directory here must fail with the recovery instruction, not EISDIR). A
-        # symlink never reaches this: os.replace replaces the link itself.
+        # symlink to a regular file never reaches this: os.replace replaces the
+        # link itself.
         raise CredentialsError(
-            f"Refusing to write {path}: it is a directory. "
+            f"Refusing to write {path}: it is a directory or a symlink to one. "
             f"Remove it (rmdir {path}) and run 'pepper login' again."
         )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -424,7 +443,14 @@ def delete() -> bool:
         )
     # Unlink never follows the final component: a broken or looping symlink, and a
     # symlink into an inaccessible target, are removed as links, like load() refuses.
-    path.unlink()
+    # A failure here (read-only parent, a concurrent logout winning the race) is a
+    # clean CredentialsError or a plain False, never an uncaught OSError traceback.
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise CredentialsError(f"Could not remove {path}: {exc.strerror or exc}") from exc
     return True
 
 
