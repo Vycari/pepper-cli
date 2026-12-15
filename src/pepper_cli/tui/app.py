@@ -1861,7 +1861,7 @@ class PepperApp(App[None]):
             self.folds = replace(self.folds, inactive=not self.folds.inactive)
             self.refresh_chrome()
         elif row.kind == "other":
-            self.folds = replace(self.folds, other=not self.folds.other)
+            self.folds = replace(self.folds, other=not row.expanded)
             self.refresh_chrome()
         elif row.kind == "newtopic" and row.room_id:
             self._prompt_topic(row.room_id)

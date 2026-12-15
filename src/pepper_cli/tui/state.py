@@ -346,6 +346,11 @@ class SidebarFolds:
     fetched: Mapping[str, Sequence[GroupTopicSummary]] = field(default_factory=dict)
 
 
+def _sidebar_room_order(rooms: list[GroupSummary]) -> list[GroupSummary]:
+    """Rooms in sidebar order: regular rooms first, sealed threads last."""
+    return [r for r in rooms if r.kind != "sealed"] + [r for r in rooms if r.kind == "sealed"]
+
+
 def build_sidebar(
     rooms: list[GroupSummary],
     marks: ReadMarks,
@@ -358,8 +363,8 @@ def build_sidebar(
     now: datetime | None = None,
     pane: AppPaneState | None = None,
 ) -> list[SidebarRow]:
-    """The Messages tree as flat rows: your own Todos and Notes, a rule, Pepper, then rooms in
-    server (recency) order.
+    """The Messages tree as flat rows: your own Todos and Notes, a rule, Pepper, then regular
+    rooms in server (recency) order, then sealed threads under Other conversations.
 
     The two top-level app rows are always there (they need no rooms) and carry no unread dot.
 
@@ -376,8 +381,9 @@ def build_sidebar(
     rows = [own_app_row(slug) for slug in APP_TITLES]
     rows.append(SidebarRow(key="rule", kind="rule", label=RULE, depth=0))
     rows.append(SidebarRow(key="pepper", kind="pepper", label="Pepper", depth=0, unread=pepper_dot))
-    regular = [r for r in rooms if r.kind != "sealed"]
-    sealed = [r for r in rooms if r.kind == "sealed"]
+    ordered = _sidebar_room_order(rooms)
+    regular = [r for r in ordered if r.kind != "sealed"]
+    sealed = [r for r in ordered if r.kind == "sealed"]
 
     def room_rows(room: GroupSummary) -> list[SidebarRow]:
         expanded = manual.get(room.group_id, room.group_id == current.room_id)
@@ -538,7 +544,7 @@ def unread_conversations(
 ) -> list[Conversation]:
     """Every unread conversation in sidebar order, whether or not its room is expanded."""
     found = [PEPPER] if pepper_dot else []
-    for room in rooms:
+    for room in _sidebar_room_order(rooms):
         found.extend(
             Conversation(room.group_id, t.topic_id)
             for t in topics_by_recency(room)
@@ -558,7 +564,9 @@ def next_unread(
     """The next (``step=1``) or previous (``-1``) unread conversation, wrapping; ``None`` if
     nothing is unread."""
     order = [PEPPER] + [
-        Conversation(room.group_id, t.topic_id) for room in rooms for t in topics_by_recency(room)
+        Conversation(room.group_id, t.topic_id)
+        for room in _sidebar_room_order(rooms)
+        for t in topics_by_recency(room)
     ]
     unread = set(unread_conversations(rooms, marks, current=current, pepper_dot=pepper_dot))
     if not unread:
@@ -1173,7 +1181,7 @@ def jump_targets(rooms: list[GroupSummary]) -> list[JumpTarget]:
     topic, in sidebar order. A room's own copy is not listed: its shelf is read lazily."""
     targets = [JumpTarget(title, OwnApp(slug)) for slug, title in APP_TITLES.items()]
     targets.append(JumpTarget("Pepper", PEPPER))
-    for room in rooms:
+    for room in _sidebar_room_order(rooms):
         topics = topics_by_recency(room)
         if topics:
             newest = Conversation(room.group_id, topics[0].topic_id)

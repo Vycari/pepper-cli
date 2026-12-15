@@ -346,6 +346,31 @@ def test_next_unread_wraps_both_ways_and_reports_none() -> None:
     assert not state.any_unread(rooms, marks, pepper_dot=False)
 
 
+def test_unread_and_jump_follow_the_regular_before_sealed_sidebar_order() -> None:
+    """Sealed threads sit below regular rooms in the sidebar, so unread
+    navigation and Ctrl+K must walk regular rooms first even when a sealed
+    thread has newer activity and arrives first from the server."""
+    rooms = _rooms(
+        ts.room(
+            ts.ROOM_B,
+            "Bea",
+            [ts.topic("b1", "B1", "2026-03-02T00:00:00Z")],
+            kind="sealed",
+        ),
+        ts.room(ts.ROOM_A, "Trip planning", [ts.topic("a1", "A1", "2026-03-01T00:00:00Z")]),
+    )
+    marks = state.ReadMarks()
+    marks.merge_unread([_row("b1", 1), _row("a1", 1)], {})
+    a1, b1 = state.Conversation(ts.ROOM_A, "a1"), state.Conversation(ts.ROOM_B, "b1")
+    kwargs = {"pepper_dot": False}
+    assert state.unread_conversations(rooms, marks, current=state.PEPPER, **kwargs) == [a1, b1]
+    assert state.next_unread(rooms, marks, current=state.PEPPER, **kwargs) == a1
+    assert state.next_unread(rooms, marks, current=a1, **kwargs) == b1
+    assert state.next_unread(rooms, marks, current=state.PEPPER, step=-1, **kwargs) == b1
+    labels = [t.label for t in state.jump_targets(rooms) if t.label in ("Trip planning", "Bea")]
+    assert labels == ["Trip planning", "Bea"]
+
+
 def test_message_store_orders_by_time_then_id_and_dedupes() -> None:
     store = state.MessageStore()
     assert store.since() is None

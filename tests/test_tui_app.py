@@ -67,6 +67,27 @@ async def test_other_conversations_entry_folds_and_unfolds_a_sealed_room() -> No
         await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
 
 
+async def test_other_toggle_while_a_sealed_room_is_open_does_not_pin_it_open() -> None:
+    """Toggling Other conversations while a sealed room is open must follow the
+    displayed expanded state, not flip the stored flag blind."""
+    server = ts.standard_server()
+    server.rooms[0]["kind"] = "sealed"  # ROOM_A becomes an email/text thread
+    server.rooms[1]["kind"] = "sealed"  # ROOM_B becomes an email/text thread
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        await until(pilot, lambda: "other" in app.sidebar._by_key)
+        assert app.folds.other is False
+        app.open_conversation(state.Conversation(ts.ROOM_A, ts.TOPIC_A1))
+        await until(pilot, lambda: f"room:{ts.ROOM_B}" in app.sidebar._by_key)
+        app.sidebar.select_key("other")
+        await pilot.pause()
+        await pilot.press("enter")
+        app.open_conversation(state.PEPPER)
+        await until(pilot, lambda: f"room:{ts.ROOM_B}" not in app.sidebar._by_key)
+        assert app.folds.other is False
+
+
 async def test_selecting_a_topic_shows_its_messages_and_expands_the_room() -> None:
     server = ts.standard_server()
     app = tui_app.PepperApp(server.client())
