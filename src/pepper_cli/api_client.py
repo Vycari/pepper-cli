@@ -2462,14 +2462,39 @@ class ProfileVanityNames:
     names: list[ProfileVanityName] = field(default_factory=list)
 
 
+# MIRROR: src/pepper/api/profile.py::ProfileBookingChoice
+@dataclass(frozen=True)
+class ProfileBookingChoice:
+    """The booking page chosen for one version of the profile. ``live`` means the profile draws
+    its Book time button now; ``url`` is ``None`` while it is not live."""
+
+    page_id: str
+    name: str
+    live: bool
+    url: str | None = None
+
+
+# MIRROR: src/pepper/api/profile.py::ProfileBooking
+@dataclass(frozen=True)
+class ProfileBooking:
+    """The Book time buttons. ``offered`` is ``False`` until the server's ``profile-booking``
+    rollout reaches the person and they have a profile; a version with no page is ``None``."""
+
+    offered: bool
+    friends: ProfileBookingChoice | None = None
+    public: ProfileBookingChoice | None = None
+
+
 # MIRROR: src/pepper/api/profile.py::ProfileResponse
 @dataclass(frozen=True)
 class ProfileResponse:
-    """``GET /api/v1/profile``: the token owner's profile links."""
+    """``GET /api/v1/profile``: the token owner's profile links. ``booking`` is ``None`` from a
+    server that predates it."""
 
     friends: ProfileFriendsPage
     public: ProfilePublicPage
     vanity: ProfileVanityNames
+    booking: ProfileBooking | None = None
 
 
 def _profile_from_dict(raw: object) -> ProfileResponse:
@@ -2485,6 +2510,27 @@ def _profile_from_dict(raw: object) -> ProfileResponse:
             url=_wire_opt(row, "url", what, None, str),
             short_url=_wire_opt(row, "short_url", what, None, str),
             primary=bool(_wire_opt(row, "primary", what, False, bool)),
+        )
+
+    def choice(raw_choice: object) -> ProfileBookingChoice | None:
+        if raw_choice is None:
+            return None
+        row = _wire_row(raw_choice, what)
+        return ProfileBookingChoice(
+            page_id=str(_wire_get(row, "page_id", what, str)),
+            name=str(_wire_get(row, "name", what, str)),
+            live=bool(_wire_opt(row, "live", what, False, bool)),
+            url=_wire_opt(row, "url", what, None, str),
+        )
+
+    booking: ProfileBooking | None = None
+    raw_booking = _wire_opt(body, "booking", what, None, dict)
+    if raw_booking is not None:
+        booking_row = _wire_row(raw_booking, what)
+        booking = ProfileBooking(
+            offered=bool(_wire_opt(booking_row, "offered", what, False, bool)),
+            friends=choice(booking_row.get("friends")),
+            public=choice(booking_row.get("public")),
         )
 
     return ProfileResponse(
@@ -2503,6 +2549,7 @@ def _profile_from_dict(raw: object) -> ProfileResponse:
             max=int(_wire_opt(vanity, "max", what, 0, int)),
             names=_wire_rows(_wire_opt(vanity, "names", what, [], list), what, name),
         ),
+        booking=booking,
     )
 
 

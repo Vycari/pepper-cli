@@ -12,15 +12,28 @@ from pepper_cli.render import one_line as _s
 from pepper_cli.render import out_line as _line
 
 if TYPE_CHECKING:
-    from pepper_cli.api_client import ProfileResponse
+    from pepper_cli.api_client import ProfileBookingChoice, ProfileResponse
 
 
 def _state(enabled: bool) -> str:
     return "on" if enabled else "off"
 
 
+def _booking_line(label: str, choice: ProfileBookingChoice | None) -> None:
+    if choice is None:
+        _line(f"  {label}: [dim]no button[/dim]")
+        return
+    if not choice.live:
+        _line(f"  {label}: {_s(choice.name)}  [dim](not taking bookings, so no button)[/dim]")
+        return
+    _line(f"  {label}: {_s(choice.name)}")
+    if choice.url:
+        _line(f"    {_s(choice.url)}")
+
+
 def show(profile: ProfileResponse) -> None:
-    """The friends page, the public page (when offered), then the vanity names (when offered)."""
+    """The friends page, the public page (when offered), the Book time buttons (when offered),
+    then the vanity names (when offered)."""
     friends = profile.friends
     _line(f"[bold]Friends page[/bold]  {_state(friends.enabled)}")
     if friends.url:
@@ -31,6 +44,13 @@ def show(profile: ProfileResponse) -> None:
         _line(f"[bold]Public page[/bold]  {_state(public.enabled)}")
         if public.url:
             _line(f"  {_s(public.url)}")
+
+    booking = profile.booking
+    if booking is not None and booking.offered:
+        _line("[bold]Book time buttons[/bold]")
+        _booking_line("Friends page", booking.friends)
+        if public.offered:
+            _booking_line("Public page", booking.public)
 
     vanity = profile.vanity
     if not vanity.offered:
