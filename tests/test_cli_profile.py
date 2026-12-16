@@ -150,3 +150,70 @@ def test_a_malformed_body_is_an_error(server, capsys) -> None:
 def test_hidden_from_help_until_the_rollout_lists_it() -> None:
     _parser, names = cli._build_parser(hidden=frozenset({"profile"}))
     assert "profile" in names
+
+
+def _choice(name: str, *, live: bool = True, url: str | None = "https://x.test/b/tok") -> dict:
+    return {
+        "page_id": "8f0c6d4e-0000-4000-8000-000000000001",
+        "name": name,
+        "live": live,
+        "url": url,
+    }
+
+
+def test_no_booking_section_from_an_older_server(server, capsys) -> None:
+    server.reply(_body())
+    assert cli.main(["profile"]) == 0
+    assert "Book time" not in capsys.readouterr().out
+
+
+def test_no_booking_section_while_not_offered(server, capsys) -> None:
+    server.reply(_body(booking={"offered": False, "friends": None, "public": None}))
+    assert cli.main(["profile"]) == 0
+    assert "Book time" not in capsys.readouterr().out
+
+
+def test_booking_buttons_for_each_page(server, capsys) -> None:
+    server.reply(
+        _body(
+            booking={
+                "offered": True,
+                "friends": _choice("Coffee chat"),
+                "public": _choice("Office hours", live=False, url=None),
+                "future": 1,
+            }
+        )
+    )
+    assert cli.main(["profile"]) == 0
+    out = capsys.readouterr().out
+    assert "Book time buttons" in out
+    assert "Friends page: Coffee chat" in out and "https://x.test/b/tok" in out
+    assert "Public page: Office hours" in out and "not taking bookings, so no button" in out
+
+
+def test_no_public_booking_line_without_a_public_page(server, capsys) -> None:
+    server.reply(
+        _body(
+            public={"offered": False, "enabled": False, "url": None},
+            booking={"offered": True, "friends": None, "public": None},
+        )
+    )
+    assert cli.main(["profile"]) == 0
+    out = capsys.readouterr().out
+    assert "Friends page: no button" in out
+    assert "Public page:" not in out
+
+
+def test_booking_in_json(server, capsys) -> None:
+    server.reply(
+        _body(booking={"offered": True, "friends": _choice("Coffee chat"), "public": None})
+    )
+    assert cli.main(["profile", "--json"]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["booking"]["friends"]["name"] == "Coffee chat"
+    assert body["booking"]["public"] is None
+
+
+def test_a_malformed_booking_choice_is_an_error(server, capsys) -> None:
+    server.reply(_body(booking={"offered": True, "friends": {"name": "x"}, "public": None}))
+    assert cli.main(["profile"]) == 1
