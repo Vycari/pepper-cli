@@ -7744,6 +7744,14 @@
       },
       "PhoneStartResult": {
         "properties": {
+          "channel": {
+            "default": "sms",
+            "enum": [
+              "sms",
+              "whatsapp"
+            ],
+            "type": "string"
+          },
           "phone": {
             "type": "string"
           }
