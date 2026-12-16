@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from pepper_cli import api_client
 from pepper_cli.tui import state
 from tests import tui_support as ts
@@ -603,3 +605,167 @@ def test_a_dropped_turn_shows_its_bubble_until_its_own_user_row_lands() -> None:
     assert not turn.user_landed(other)  # another device's row is not this turn's
     mine = {**other, "u1": _entry("u1", "user", "q", "2026-09-16T10:01:01Z")}
     assert turn.user_landed(mine)
+
+
+@pytest.mark.parametrize(
+    (
+        "groups_enabled",
+        "fatal",
+        "current",
+        "pane",
+        "highlighted_row",
+        "sidebar_focused",
+        "sidebar_visible",
+        "expected",
+    ),
+    [
+        # Disabled or fatal always returns None, even with a room open or highlighted.
+        (
+            False,
+            False,
+            state.Conversation("r1", "t1"),
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            True,
+            None,
+        ),
+        (
+            True,
+            True,
+            state.Conversation("r1", "t1"),
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            True,
+            None,
+        ),
+        # Any open AppPane (personal or group-owned) returns None.
+        (
+            True,
+            False,
+            state.PEPPER,
+            state.AppPaneState(owner=None, slug="todo"),
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            True,
+            None,
+        ),
+        (
+            True,
+            False,
+            state.Conversation("r1", "t1"),
+            state.AppPaneState(owner="r1", slug="todo"),
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            True,
+            None,
+        ),
+        # Pepper DM with no room highlighted -> None.
+        (True, False, state.PEPPER, None, None, True, True, None),
+        (
+            True,
+            False,
+            state.PEPPER,
+            None,
+            state.SidebarRow(key="pepper", kind="pepper", label="Pepper", depth=0),
+            True,
+            True,
+            None,
+        ),
+        # Pepper DM with a focused visible room row -> highlighted room; hidden/unfocused -> None.
+        (
+            True,
+            False,
+            state.PEPPER,
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            True,
+            "r2",
+        ),
+        (
+            True,
+            False,
+            state.PEPPER,
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            False,
+            True,
+            None,
+        ),
+        (
+            True,
+            False,
+            state.PEPPER,
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            False,
+            None,
+        ),
+        # Open room (topic or topicless) uses focused visible cursor room, else current.room_id.
+        (
+            True,
+            False,
+            state.Conversation("r1", "t1"),
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            True,
+            "r2",
+        ),
+        (
+            True,
+            False,
+            state.Conversation("r1", None),
+            None,
+            state.SidebarRow(key="pepper", kind="pepper", label="Pepper", depth=0),
+            True,
+            True,
+            "r1",
+        ),
+        (
+            True,
+            False,
+            state.Conversation("r1", "t1"),
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            False,
+            True,
+            "r1",
+        ),
+        (
+            True,
+            False,
+            state.Conversation("r1", "t1"),
+            None,
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            True,
+            False,
+            "r1",
+        ),
+    ],
+)
+def test_room_action_target(
+    groups_enabled: bool,
+    fatal: bool,
+    current: state.Conversation,
+    pane: state.AppPaneState | None,
+    highlighted_row: state.SidebarRow | None,
+    sidebar_focused: bool,
+    sidebar_visible: bool,
+    expected: str | None,
+) -> None:
+    assert (
+        state.room_action_target(
+            groups_enabled=groups_enabled,
+            fatal=fatal,
+            current=current,
+            pane=pane,
+            highlighted_row=highlighted_row,
+            sidebar_focused=sidebar_focused,
+            sidebar_visible=sidebar_visible,
+        )
+        == expected
+    )

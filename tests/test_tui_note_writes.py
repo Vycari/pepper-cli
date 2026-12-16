@@ -20,6 +20,7 @@ from tests import tui_support as ts
 from tests.test_tui_apps import (
     SIZE,
     header,
+    open_a1,
     open_notes,
     open_todos,
     pane_text,
@@ -445,7 +446,7 @@ async def test_a_topicless_rooms_notes_pane_writes_to_that_room(monkeypatch) -> 
     fake_editor(monkeypatch, "Book ideas\n\nDune\n")
     app = tui_app.PepperApp(server.client())
     async with app.run_test(size=SIZE) as pilot:
-        await open_todos(app, pilot)
+        await open_a1(app, pilot)
         app.sidebar.focus()
         app.sidebar.select_key(f"room:{ts.ROOM_B}")
         await pilot.pause()

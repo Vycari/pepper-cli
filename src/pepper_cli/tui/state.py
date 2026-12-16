@@ -129,6 +129,27 @@ def sidebar_key(conv: Conversation) -> str:
     return f"topic:{conv.topic_id}"
 
 
+def room_action_target(
+    *,
+    groups_enabled: bool,
+    fatal: bool,
+    current: Conversation,
+    pane: AppPaneState | None,
+    highlighted_row: SidebarRow | None,
+    sidebar_focused: bool,
+    sidebar_visible: bool = True,
+) -> str | None:
+    """Room id targeted by ``room_info`` (``i``) and ``room_apps`` (``a``), or ``None``."""
+    if not groups_enabled or fatal or pane is not None:
+        return None
+    cursor_room = (
+        highlighted_row.room_id
+        if sidebar_focused and sidebar_visible and highlighted_row is not None
+        else None
+    )
+    return cursor_room or current.room_id
+
+
 # ---------------------------------------------------------------------------
 # Read marks and unread
 

@@ -8,12 +8,15 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 from textual import events
-from textual.widgets import Static
+from textual.widgets import Footer, Static
+from textual.widgets._footer import FooterKey
 
 from pepper_cli.tui import app as tui_app
 from pepper_cli.tui import state
+from pepper_cli.tui.apps_pane import AppPane
+from pepper_cli.tui.screens import InfoScreen, PickerScreen
 from tests import tui_support as ts
-from tests.tui_support import body_text, plain, until
+from tests.tui_support import body_text, notices, plain, until
 
 if TYPE_CHECKING:
     from textual.drivers.linux_driver import LinuxDriver
@@ -499,3 +502,260 @@ async def test_a_staged_draft_is_boxed_under_its_reply_and_s_sends_it_after_a_co
         await pilot.press("s", "y")
         await until(pilot, lambda: server.drafts_sent == ["d1"])
         await until(pilot, lambda: "Draft, not sent" not in body_text(app))
+
+
+def _footer_keys(app: tui_app.PepperApp) -> list[str]:
+    return [fk.key for fk in app.screen_stack[0].query_one(Footer).query(FooterKey) if fk.display]
+
+
+def _room_calls(server: ts.FakeServer) -> list[str]:
+    return [
+        path
+        for _m, path, _q in server.requests
+        if path.startswith("/api/v1/groups/")
+        and (len(path.split("/")) == 5 or path.endswith("/apps/launcher"))
+    ]
+
+
+async def test_pepper_dm_hides_and_disables_room_info_and_apps_bindings() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(220, 40)) as pilot:
+        await until(
+            pilot,
+            lambda: (
+                len(app.rooms) == 2
+                and len(app.dm.entries) == 2
+                and app.sidebar.highlighted_row is not None
+                and app.sidebar.highlighted_row.key == "pepper"
+            ),
+        )
+        await pilot.pause()
+        said = notices(app)
+        assert "i" not in app.screen.active_bindings
+        assert "a" not in app.screen.active_bindings
+        assert "i" not in _footer_keys(app)
+        assert "a" not in _footer_keys(app)
+        assert app.check_action("room_info", ()) is False
+        assert app.check_action("room_apps", ()) is False
+        before = len(_room_calls(server))
+        await pilot.press("i")
+        await pilot.press("a")
+        await pilot.pause()
+        assert not isinstance(app.screen, InfoScreen | PickerScreen)
+        assert _room_calls(server)[before:] == []
+        assert "Open a room first." not in said
+        app.action_room_info()
+        app.action_room_apps()
+        await pilot.pause()
+        assert _room_calls(server)[before:] == []
+        assert "Open a room first." not in said
+
+
+async def test_sidebar_cursor_and_visibility_toggle_room_bindings() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(220, 40)) as pilot:
+        await until(
+            pilot,
+            lambda: (
+                len(app.rooms) == 2
+                and app.sidebar.highlighted_row is not None
+                and app.sidebar.highlighted_row.key == "pepper"
+            ),
+        )
+        await pilot.pause()
+        assert "i" not in _footer_keys(app)
+        assert "a" not in _footer_keys(app)
+
+        app.sidebar.select_key(f"room:{ts.ROOM_A}")
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+        assert "i" in app.screen.active_bindings
+        assert "a" in app.screen.active_bindings
+
+        app.sidebar.select_key("pepper")
+        await until(pilot, lambda: "i" not in _footer_keys(app) and "a" not in _footer_keys(app))
+
+        app.sidebar.select_key("app:me:todo")
+        await pilot.pause()
+        assert "i" not in _footer_keys(app)
+        assert "a" not in _footer_keys(app)
+
+        app.sidebar.select_key(f"room:{ts.ROOM_A}")
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+        await pilot.press("ctrl+b")
+        await until(pilot, lambda: "i" not in _footer_keys(app) and "a" not in _footer_keys(app))
+        assert "i" not in app.screen.active_bindings
+        assert "a" not in app.screen.active_bindings
+
+        await pilot.press("ctrl+b")
+        app.sidebar.focus()
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+
+
+async def test_app_pane_hides_room_bindings_until_closed_with_escape() -> None:
+    server = ts.standard_server()
+    server.launchers[ts.ROOM_A] = [
+        ts.tile("todo", "Todos", ts.ROOM_A),
+        ts.tile("notes", "Notes", ts.ROOM_A),
+    ]
+    server.todos[ts.ROOM_A] = [ts.todo("t1", "Pack bags")]
+    server.notes[ts.ROOM_A] = [ts.note_item("n1", "Trip list", "2026-10-20T10:00:00+00:00")]
+    server.note_details["n1"] = {
+        "id": "n1",
+        "name": "Trip list",
+        "kind": "inline_text",
+        "updated_at": "2026-10-20T10:00:00+00:00",
+        "etag": '"n1-1"',
+        "shared": True,
+        "body": "Passport\n",
+        "labels": [],
+        "summary": None,
+    }
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(220, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        app._open_own_pane("todo")
+        await until(pilot, lambda: app.pane is not None and app.pane.owner is None)
+        app.sidebar.focus()
+        app.sidebar.select_key(f"room:{ts.ROOM_A}")
+        await pilot.pause()
+        assert "i" not in _footer_keys(app)
+        assert "a" not in _footer_keys(app)
+        assert app.check_action("room_info", ()) is False
+        assert app.check_action("room_apps", ()) is False
+
+        app.query_one(AppPane).focus_scroller()
+        await pilot.press("escape")
+        await until(pilot, lambda: app.pane is None)
+
+        app.open_conversation(state.Conversation(ts.ROOM_A, ts.TOPIC_A1))
+        await until(pilot, lambda: "flight options" in body_text(app))
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+
+        await pilot.press("a")
+        await until(pilot, lambda: isinstance(app.screen, PickerScreen))
+        await pilot.press("1")
+        await until(pilot, lambda: app.pane is not None and app.pane.slug == "todo")
+        await until(pilot, lambda: "i" not in _footer_keys(app) and "a" not in _footer_keys(app))
+
+        await pilot.press("escape")
+        await until(pilot, lambda: app.pane is None)
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+
+        await pilot.press("a")
+        await until(pilot, lambda: isinstance(app.screen, PickerScreen))
+        await pilot.press("2")
+        await until(pilot, lambda: app.pane is not None and "Trip list" in plain(app, "#pane-body"))
+        await pilot.press("enter")
+        await until(pilot, lambda: app.pane is not None and app.pane.note_id == "n1")
+        assert "i" not in _footer_keys(app)
+        assert "a" not in _footer_keys(app)
+
+        await pilot.press("escape")
+        await until(pilot, lambda: app.pane is not None and app.pane.note_id is None)
+        assert "i" not in _footer_keys(app)
+        assert "a" not in _footer_keys(app)
+
+        await pilot.press("escape")
+        await until(pilot, lambda: app.pane is None)
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+
+
+async def test_sealed_degraded_disabled_modal_and_fatal_room_binding_states() -> None:
+    server = ts.standard_server()
+    server.rooms = [
+        ts.room(
+            ts.ROOM_A,
+            "SMS Thread",
+            [ts.topic(ts.TOPIC_A1, "Chat", "2026-09-16T17:30:00+00:00")],
+            kind="sealed",
+        )
+    ]
+    server.launchers[ts.ROOM_A] = [ts.tile("todo", "Todos", ts.ROOM_A)]
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(220, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 1)
+        app.open_conversation(state.Conversation(ts.ROOM_A, ts.TOPIC_A1))
+        await until(pilot, lambda: "flight options" in body_text(app))
+
+        server.degraded = True
+        server.bump()
+        await until(pilot, lambda: app.groups_degraded)
+        assert "i" in _footer_keys(app)
+        assert "a" in _footer_keys(app)
+
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+        await pilot.press("a")
+        await until(pilot, lambda: isinstance(app.screen, PickerScreen))
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, PickerScreen))
+
+        # Background groups_enabled flip while a modal is open refreshes the base screen Footer.
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        server.enabled = False
+        server.bump()
+        await until(pilot, lambda: not app.groups_enabled)
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+        await until(pilot, lambda: "i" not in _footer_keys(app) and "a" not in _footer_keys(app))
+        assert "i" not in app.screen.active_bindings
+        assert "a" not in app.screen.active_bindings
+
+        # Fatal state disables i/a so pressing i hits on_key and exits 1 without fetching info.
+        server.enabled = True
+        server.bump()
+        await until(pilot, lambda: app.groups_enabled)
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+        info_calls = sum(1 for _m, p, _q in server.requests if p == f"/api/v1/groups/{ts.ROOM_A}")
+        app.fail_fatal("401 unauthorized")
+        await pilot.pause()
+        assert app.check_action("room_info", ()) is False
+        assert app.check_action("room_apps", ()) is False
+        assert "i" not in app.screen.active_bindings
+        assert "a" not in app.screen.active_bindings
+        assert "i" not in _footer_keys(app)
+        assert "a" not in _footer_keys(app)
+        await pilot.press("i")
+        assert (
+            sum(1 for _m, p, _q in server.requests if p == f"/api/v1/groups/{ts.ROOM_A}")
+            == info_calls
+        )
+    assert app.return_code == 1
+
+
+async def test_base_screen_refresh_bindings_called_on_chrome_highlight_and_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(220, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        base = app.screen_stack[0]
+        calls = 0
+        orig = base.refresh_bindings
+
+        def tracked(*args: object, **kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            orig(*args, **kwargs)
+
+        monkeypatch.setattr(base, "refresh_bindings", tracked)
+
+        before = calls
+        app.groups_enabled = False
+        app.refresh_chrome()
+        assert calls > before
+
+        before = calls
+        app.sidebar.select_key(f"room:{ts.ROOM_A}")
+        await until(pilot, lambda: calls > before)
+
+        before = calls
+        app.action_toggle_sidebar()
+        assert calls > before

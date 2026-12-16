@@ -621,6 +621,9 @@ async def test_opening_another_rooms_app_moves_to_that_room_and_the_old_pane_goe
     app = tui_app.PepperApp(server.client())
     async with app.run_test(size=SIZE) as pilot:
         await open_todos(app, pilot)
+        assert not app.check_action("room_apps", ())
+        await pilot.press("escape")
+        await until(pilot, lambda: app.pane is None)
         app.sidebar.focus()
         app.sidebar.select_key(f"room:{ts.ROOM_B}")
         await pilot.pause()
@@ -643,7 +646,7 @@ async def test_a_room_with_only_archived_topics_opens_its_pane_in_that_room_and_
     server.notes[ts.ROOM_B] = [ts.note_item("b1", "Reading list", "2026-10-20T10:00:00+00:00")]
     app = tui_app.PepperApp(server.client())
     async with app.run_test(size=SIZE) as pilot:
-        await open_todos(app, pilot)
+        await open_a1(app, pilot)
         app.sidebar.focus()
         app.sidebar.select_key(f"room:{ts.ROOM_B}")
         await pilot.pause()
@@ -698,10 +701,7 @@ async def test_moving_from_one_rooms_pane_to_anothers_does_not_mark_the_hidden_t
             ts.message("m-new", "2026-09-16T18:30:00+00:00", "arrived while hidden")
         )
         await until(pilot, lambda: "m-new" in app.store.rows)
-        app.sidebar.focus()
-        app.sidebar.select_key(f"room:{ts.ROOM_B}")
-        await pilot.pause()
-        await pick(pilot, app, "1")
+        app._open_pane(ts.ROOM_B, "notes")
         await until(pilot, lambda: "Reading list" in pane_text(app))
         await pilot.pause(0.3)
         assert (ts.TOPIC_A1, "2026-09-16T18:30:00+00:00") not in server.puts

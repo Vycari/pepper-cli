@@ -113,7 +113,7 @@ The open room is Family. Its Todos app is open:
 │ Work                     ● ││                                                           │
 │ 4 people · active 2m ago   ││                                                           │
 └────────────────────────────┘└───────────────────────────────────────────────────────────┘
- space done  d dismiss  n add  m asks of me  a apps  Esc back to topic  ^Q quit
+ space done  d dismiss  n add  m asks of me  Esc back to topic  ^Q quit
 ```
 
 Your own Todos, with your rooms' open items below your own. The Pepper composer stays, and the
@@ -179,7 +179,7 @@ don't collide.
 | Key | Where | Action | Web analogue |
 |---|---|---|---|
 | `Enter` | top-level Todos or Notes row | Open your own pane | Notes nav row (Todos: a departure) |
-| `a` | outside the composer, scoped as `i` is, with a room open or highlighted | Open the room's launcher: a picker of its installed apps. Todos and Notes open the pane, and anything else opens `/groups/{gid}?open=<slug>` in the browser | The waffle |
+| `a` | outside the composer and outside `AppPane` views, scoped as `i` is, with a room open or highlighted (`Esc` closes a room pane back to the conversation first) | Open the room's launcher: a picker of its installed apps. Todos and Notes open the pane, and anything else opens `/groups/{gid}?open=<slug>` in the browser | The waffle |
 | `/todo`, `/notes` + `Enter` | room composer | Open that room's pane (only when installed; otherwise a notice) | `/{slug}` |
 | `/todo`, `/notes` + `Enter` | Pepper DM composer | Open your own pane, the same as the top-level row | `/{slug}` in `/chat` |
 | `Ctrl+K` | anywhere | The jump list gains "Todos" and "Notes" (your own), first, before Pepper | — |
@@ -469,7 +469,7 @@ Optional, all additive under `/api/v1`. None is filed now (§12 decisions 6 and 
 |---|---|
 | 1 | **2026-10-28, Allen.** Model it as the web does. A room's notes and todos are reached **through the room** (its launcher, its `/` commands, its nested rail row), not as top-level tabs. Mirror the web's entry points, ordering and what it shows. Departures are listed in §3, each with its reason. |
 | 2 | **2026-10-28, Allen (was question A).** Your own items get **two top-level rows, Todos and Notes**, above Pepper, where the web's Primary nav sits above Messages. Notes matches the web's Notes row. Todos is a stated departure, since the web has no To-dos row. Your Todos also lists your rooms' open items, a section per room, as the web's does. They open the same pane as a room's app, with the header `Todos`/`Notes` (the composer rule is decision 10). The Pepper DM row gets no `a` launcher, but `/todo` and `/notes` in its composer open the same panes (§5). `Ctrl+K` lists both. Both are in P1, read-only, alongside the room panes. |
-| 3 | **2026-10-28, Allen (was B).** A room's entry points stay at parity: `a`, `/todo` and `/notes`, with the room's app row shown only while it's open. The footer shows `a apps` whenever a room is open. |
+| 3 | **2026-10-28, Allen (was B).** A room's entry points stay at parity: `a`, `/todo` and `/notes`, with the room's app row shown only while it's open. The footer shows `a apps` whenever a room is open. **2026-12-16 (#485):** Updated so `a apps` (along with `i Room info`) is hidden while an `AppPane` is open (`Esc` returns to the conversation first); sidebar-highlight targeting changes are tracked separately in [#491](https://github.com/Vycari/pepper-cli/issues/491). |
 | 4 | **2026-10-28, Allen (was C).** Rooms without Todos or Notes installed aren't offered them. `a` lists only what's installed, and `/todo` in such a room says "Todos isn't installed in this room. Install it from Room info on the web." |
 | 5 | **2026-10-28, Allen (was D).** Show asks: a dim "asked of X by Y" line and the `m` filter in P1; asking a member in P2 (§6.5). A departure from the web todo page, which draws neither. |
 | 6 | **2026-10-28, Allen (was E).** A 30s poll while a pane is open (§6.6). Server event frames are revisited after P1 is in daily use. |
