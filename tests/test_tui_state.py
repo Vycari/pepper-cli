@@ -210,6 +210,159 @@ def test_row_conversation_and_header_text() -> None:
     assert state.header_text(state.Conversation("gone", "x"), rooms) == ""
 
 
+def test_sidebar_groups_sealed_rooms_under_other_conversations() -> None:
+    """#483: sealed rows fold into one "Other conversations (N)" entry below the rooms."""
+    rooms = _rooms(
+        ts.room(ts.ROOM_A, "Trip planning", [ts.topic("t1", "One", "2026-03-01T00:00:00Z")]),
+        ts.room(
+            ts.ROOM_B,
+            "Bea",
+            [ts.topic("t2", "One", "2026-03-01T00:00:00Z")],
+            kind="sealed",
+            dm_label="Bea (email)",
+        ),
+    )
+    marks = state.ReadMarks()
+    marks.merge_unread([_row("t2", 1)], {})
+    kwargs = {"current": state.PEPPER, "manual": {}, "show_all": set(), "pepper_dot": False}
+
+    folded = state.build_sidebar(rooms, marks, **kwargs)
+    assert {r.room_id: r.label for r in folded if r.kind == "room"} == {ts.ROOM_A: "Trip planning"}
+    other = next(r for r in folded if r.kind == "other")
+    assert (other.key, other.label, other.hidden_count, other.expanded) == (
+        "other",
+        "Show other conversations (1)",
+        1,
+        False,
+    )
+    assert other.unread is True  # the fold entry carries the sealed room's unread dot
+
+    unfolded = state.build_sidebar(rooms, marks, folds=state.SidebarFolds(other=True), **kwargs)
+    kinds = [(r.kind, r.label) for r in unfolded if r.kind in ("room", "other")]
+    assert kinds == [
+        ("room", "Trip planning"),
+        ("other", "Hide other conversations (1)"),
+        ("room", "Bea"),
+    ]
+
+
+def test_sidebar_explicit_other_collapse_keeps_only_the_open_sealed_room() -> None:
+    """VR-dc24dd17: an explicit fold wins over following the open room, without
+    hiding the open sealed room itself; leaving it keeps the chosen fold."""
+    rooms = _rooms(
+        ts.room(
+            ts.ROOM_A, "A sealed", [ts.topic("t1", "One", "2026-03-01T00:00:00Z")], kind="sealed"
+        ),
+        ts.room(
+            ts.ROOM_B, "B sealed", [ts.topic("t2", "One", "2026-03-01T00:00:00Z")], kind="sealed"
+        ),
+    )
+    sealed_a = state.Conversation(ts.ROOM_A, "t1")
+    kwargs = {"manual": {}, "show_all": set(), "pepper_dot": False}
+
+    def visible(
+        folds: state.SidebarFolds, current: state.Conversation
+    ) -> tuple[bool, str, set[str]]:
+        rows = state.build_sidebar(rooms, state.ReadMarks(), current=current, folds=folds, **kwargs)
+        other = next(r for r in rows if r.kind == "other")
+        return other.expanded, other.label, {r.room_id for r in rows if r.kind == "room"}
+
+    # Untouched: the section follows the open sealed room and shows both, labelled Hide.
+    assert visible(state.SidebarFolds(), sealed_a) == (
+        True,
+        "Hide other conversations (2)",
+        {ts.ROOM_A, ts.ROOM_B},
+    )
+    # Explicitly folded (what Enter on the auto-opened entry now stores): only the
+    # open sealed room stays, the other sealed room disappears at once, labelled Show.
+    assert visible(state.SidebarFolds(other=False), sealed_a) == (
+        False,
+        "Show other conversations (2)",
+        {ts.ROOM_A},
+    )
+    # Leaving keeps that choice; it does not spring back open.
+    assert visible(state.SidebarFolds(other=False), state.PEPPER) == (
+        False,
+        "Show other conversations (2)",
+        set(),
+    )
+    # Explicitly unfolded from elsewhere shows both again, labelled Hide.
+    assert visible(state.SidebarFolds(other=True), state.PEPPER) == (
+        True,
+        "Hide other conversations (2)",
+        {ts.ROOM_A, ts.ROOM_B},
+    )
+
+
+def test_sidebar_other_section_with_archived_and_inactive_rooms() -> None:
+    """#483: the inactive fold counts regular rooms only; the open sealed room opens Other."""
+    sealed_archived = "00000000-0000-0000-0000-0000000000a3"
+    sealed_inactive = "00000000-0000-0000-0000-0000000000a4"
+    open_inactive = "00000000-0000-0000-0000-0000000000a5"
+    rooms = _rooms(
+        ts.room(
+            ts.ROOM_A,
+            "Open active",
+            [ts.topic("t1", "One", "2026-02-27T00:00:00Z")],
+            kind="open",
+        ),
+        ts.room(
+            sealed_archived,
+            "Sealed archived",
+            [ts.topic("t3", "One", "2026-02-27T00:00:00Z")],
+            kind="sealed",
+            archived=True,
+        ),
+        ts.room(
+            sealed_inactive,
+            "Sealed inactive",
+            [ts.topic("t4", "One", "2026-01-01T00:00:00Z")],
+            kind="sealed",
+        ),
+        ts.room(
+            open_inactive,
+            "Open inactive",
+            [ts.topic("t5", "One", "2026-01-01T00:00:00Z")],
+        ),
+    )
+    now = datetime(2026, 3, 1, tzinfo=UTC)
+    kwargs = {"manual": {}, "show_all": set(), "pepper_dot": False, "now": now}
+    folded = state.build_sidebar(rooms, state.ReadMarks(), current=state.PEPPER, **kwargs)
+    assert {r.room_id for r in folded if r.kind == "room"} == {ts.ROOM_A}
+    assert any(r.kind == "inactive" and r.hidden_count == 1 for r in folded)
+    other = next(r for r in folded if r.kind == "other")
+    assert (other.label, other.hidden_count, other.expanded) == (
+        "Show other conversations (2)",
+        2,
+        False,
+    )
+
+    unfolded = state.build_sidebar(
+        rooms,
+        state.ReadMarks(),
+        current=state.PEPPER,
+        folds=state.SidebarFolds(inactive=True, other=True),
+        **kwargs,
+    )
+    assert [(r.kind, r.label) for r in unfolded if r.kind in ("room", "other")] == [
+        ("room", "Open active"),
+        ("room", "Open inactive"),
+        ("other", "Hide other conversations (2)"),
+        ("room", "Sealed archived"),
+        ("room", "Sealed inactive"),
+    ]
+    assert any(r.kind == "inactive" and r.label == "Hide inactive (1)" for r in unfolded)
+
+    open_sealed = state.build_sidebar(
+        rooms,
+        state.ReadMarks(),
+        current=state.Conversation(sealed_inactive, "t4"),
+        **kwargs,
+    )
+    assert next(r for r in open_sealed if r.kind == "other").expanded is True
+    assert sealed_inactive in {r.room_id for r in open_sealed if r.kind == "room"}
+
+
 def test_archived_topic_header_says_so() -> None:
     rooms = _rooms(
         ts.room(
@@ -239,6 +392,31 @@ def test_next_unread_wraps_both_ways_and_reports_none() -> None:
     assert state.next_unread(rooms, marks, current=a1, pepper_dot=True) == state.PEPPER
     assert state.next_unread(rooms, marks, current=a1, **kwargs) is None
     assert not state.any_unread(rooms, marks, pepper_dot=False)
+
+
+def test_unread_and_jump_follow_the_regular_before_sealed_sidebar_order() -> None:
+    """Sealed threads sit below regular rooms in the sidebar, so unread
+    navigation and Ctrl+K must walk regular rooms first even when a sealed
+    thread has newer activity and arrives first from the server."""
+    rooms = _rooms(
+        ts.room(
+            ts.ROOM_B,
+            "Bea",
+            [ts.topic("b1", "B1", "2026-03-02T00:00:00Z")],
+            kind="sealed",
+        ),
+        ts.room(ts.ROOM_A, "Trip planning", [ts.topic("a1", "A1", "2026-03-01T00:00:00Z")]),
+    )
+    marks = state.ReadMarks()
+    marks.merge_unread([_row("b1", 1), _row("a1", 1)], {})
+    a1, b1 = state.Conversation(ts.ROOM_A, "a1"), state.Conversation(ts.ROOM_B, "b1")
+    kwargs = {"pepper_dot": False}
+    assert state.unread_conversations(rooms, marks, current=state.PEPPER, **kwargs) == [a1, b1]
+    assert state.next_unread(rooms, marks, current=state.PEPPER, **kwargs) == a1
+    assert state.next_unread(rooms, marks, current=a1, **kwargs) == b1
+    assert state.next_unread(rooms, marks, current=state.PEPPER, step=-1, **kwargs) == b1
+    labels = [t.label for t in state.jump_targets(rooms) if t.label in ("Trip planning", "Bea")]
+    assert labels == ["Trip planning", "Bea"]
 
 
 def test_message_store_orders_by_time_then_id_and_dedupes() -> None:
