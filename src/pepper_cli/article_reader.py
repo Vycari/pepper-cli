@@ -2,7 +2,8 @@
 
 Pepper keeps only a feed item's title and url, so the CLI fetches the page itself. This is a
 plain third-party GET: a browser-like ``User-Agent``, a per-read timeout and an overall
-deadline, a redirect cap and a byte cap, only to public internet addresses (a feed item's link
+deadline, a redirect cap and a byte cap (a page cut at the cap is reported as truncated,
+never presented as complete), only to public internet addresses (a feed item's link
 is third-party text, so a link or redirect to loopback, a private network or a link-local
 metadata address is refused before anything is sent), and never the Pepper token, cookies or
 any other credential, including username or password user information in the link itself or
@@ -176,6 +177,9 @@ class Article:
     site: str | None = None
     paragraphs: list[str] = dataclasses.field(default_factory=list)
     error: str | None = None
+    #: True when the response body was cut at :data:`MAX_BYTES` before its end, so the
+    #: paragraphs (and any metadata) come from a prefix of the page, not the whole page.
+    truncated: bool = False
 
     def as_json(self, *, limit: int | None = None) -> dict[str, Any]:
         shown = self.paragraphs if limit is None else self.paragraphs[:limit]
@@ -190,6 +194,7 @@ class Article:
             "paragraphs": shown,
             "paragraph_count": len(self.paragraphs),
             "error": self.error,
+            "truncated": self.truncated,
         }
 
 
@@ -305,20 +310,27 @@ def _name(value: Any) -> str | None:
     return ", ".join(names) or None
 
 
-def parse(url: str, text: str) -> Article:
-    """An :class:`Article` from page HTML."""
+def parse(url: str, text: str, *, truncated: bool = False) -> Article:
+    """An :class:`Article` from page HTML.
+
+    ``truncated`` says the text is a byte-limited prefix of the page. JSON-LD is then
+    ignored entirely: a block cut by the limit can look complete while the structured
+    data around it is not, so only complete meta tags and the title from the accepted
+    bytes are used. A complete document parses JSON-LD exactly as before.
+    """
     page = _Page()
     with contextlib.suppress(Exception):  # lenient parser; a bad page must not crash the command
         page.feed(text)
         page.close()
     ld: list[Any] = []
-    for block in page.jsonld:
-        try:
-            ld.append(json.loads(block))
-        except (ValueError, RecursionError):
-            # Malformed or too deeply nested JSON-LD is metadata we cannot use. The page's
-            # title and paragraphs do not depend on it.
-            continue
+    if not truncated:
+        for block in page.jsonld:
+            try:
+                ld.append(json.loads(block))
+            except (ValueError, RecursionError):
+                # Malformed or too deeply nested JSON-LD is metadata we cannot use. The page's
+                # title and paragraphs do not depend on it.
+                continue
     m = page.meta
     author = m.get("author") or m.get("article:author") or m.get("twitter:creator")
     if not author or author.startswith(("http://", "https://")):
@@ -334,6 +346,7 @@ def parse(url: str, text: str) -> Article:
         or (_name(_walk(ld, "datePublished"))),
         site=m.get("og:site_name"),
         paragraphs=page.scoped if len(page.scoped) >= 2 else page.loose,
+        truncated=truncated,
     )
 
 
@@ -410,12 +423,35 @@ def fetch(url: str) -> Article:
                         art.error = f"the link is not a web page ({ctype.split(';')[0].strip()})"
                         return art
                     body = bytearray()
-                    for chunk in resp.iter_bytes():
+                    truncated = False
+                    chunks = resp.iter_bytes()
+                    for chunk in chunks:
                         body.extend(chunk)
-                        if len(body) >= MAX_BYTES:
+                        if len(body) > MAX_BYTES:
+                            # Stop at once: the cap is crossed, and reading further
+                            # could only turn a usable prefix into a fetch failure.
+                            truncated = True
+                            break
+                        if len(body) == MAX_BYTES:
+                            # Exactly at the cap, one peek decides (a clean end is not
+                            # truncated). A failed peek keeps the prefix as truncated.
+                            # Past the deadline the peek is not even attempted: the
+                            # kept prefix is far more useful than another stall.
+                            if time.monotonic() > deadline:
+                                truncated = True
+                                break
+                            try:
+                                next(chunks)
+                            except StopIteration:
+                                pass
+                            except httpx.HTTPError:
+                                truncated = True
+                            else:
+                                truncated = True
                             break
                         if time.monotonic() > deadline:
                             raise _TooSlow
+                    truncated = truncated or len(body) > MAX_BYTES
                     break
     except _NotPublic as exc:
         art.error = f"the link points at {exc.host}, which is not a public web address"
@@ -448,7 +484,7 @@ def fetch(url: str) -> Article:
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         art.error = f"could not fetch the page ({type(exc).__name__})"
         return art
-    parsed = parse(url, _decode(bytes(body[:MAX_BYTES]), ctype))
+    parsed = parse(url, _decode(bytes(body[:MAX_BYTES]), ctype), truncated=truncated)
     parsed.final_url = art.final_url
     if not parsed.paragraphs and not parsed.description:
         parsed.error = "no readable text on the page (it may need JavaScript or a login)"
