@@ -5167,6 +5167,21 @@
       },
       "FunctionCallRequest": {
         "properties": {
+          "confirm": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decline": {
+            "default": false,
+            "type": "boolean"
+          },
           "input": {
             "anyOf": [
               {
