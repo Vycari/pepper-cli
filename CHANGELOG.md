@@ -6,11 +6,68 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ## Unreleased
 
-- `pepper messages card --room ROOM --topic TOPIC [FILE | -]` posts Card Atom (an Atom feed of
-  cards, or one entry) straight into a room topic and prints one line per card. It needs the
-  server's `POST /api/v1/groups/{group_id}/topics/{topic_id}/cards`
-  (Vycari/pepper#7745), which is behind the room-scoped `room-card-atom-direct` rollout.
-- `pepper research-projects steer PROJECT --withdraw NOTE_ID` takes back a steering note no run has read yet, for personal and room projects. The server's refusals (already read, gone, not yours in a room) print as its own sentence. Fixes #345.
+## 0.12.0 — 2026-12-17
+
+The People page comes to the terminal (`pepper graph person`, `activity`, `labels`, `meeting`,
+`list --reach-out`), along with news stories (`pepper graph stories`), Card Atom posting into a room
+topic (`pepper messages card`) and withdrawing an unread research steering note. Email and text threads
+are labelled in `pepper rooms list` and the TUI, and the article reader, credentials loading and streams
+are stricter about hostile input. Every PR merged since 0.11.0 is listed below.
+
+Upgrade notes:
+
+- The credentials file must be a regular file: a symlinked `credentials.toml` is no longer followed, and a
+  directory or FIFO at that path is a plain error (#495, fixes #417, #428).
+- `$XDG_CONFIG_HOME` is used only when it is an absolute path; a relative, empty or blank value falls back
+  to `~/.config` (#445, closes #418).
+- `pepper graph person`, `activity`, `labels`, `meeting` and `list --reach-out` need the server's
+  `people-page` rollout; `pepper messages card` needs `room-card-atom-direct`.
+
+### Added
+
+- `pepper graph person ID` shows one person's page (addresses, tie and trend, meetings, projects, shared
+  rooms, notes), and `pepper graph activity ID` lists your mail, meetings and room messages with them; a
+  person marked sensitive shows only the header and meetings until `--reveal` (#462).
+- `pepper graph list --reach-out` lists who you are overdue to get back in touch with, rows show labels and
+  what is outstanding, `pepper graph person` leads with Where things stand, and `pepper graph labels` and
+  `pepper graph meeting EVENT_ID` are new (#480).
+- `pepper graph stories` and `pepper graph story`: the news stories you opened, then active ones in your
+  feeds, and one story's items and names; both take `--room` (#461).
+- `pepper messages card --room ROOM --topic TOPIC [FILE | -]` posts Card Atom (an Atom feed of cards, or
+  one entry) straight into a room topic and prints one line per card; the same Atom `id` edits its card
+  (#475, server Vycari/pepper#7745).
+- `pepper research-projects steer PROJECT --withdraw NOTE_ID` takes back a steering note no run has read
+  yet, for personal and room projects. The server's refusals print as its own sentence (#474, fixes #345).
+- `pepper blog list` shows each post's picture address on a public blog (#498), and `pepper profile` shows
+  the Book time buttons when the server offers them (#501).
+
+### Changed
+
+- `pepper rooms list` labels email and text threads, and `--json` carries `kind`, `dm_label` and
+  `inactive` (#482, fixes #481). The TUI sidebar folds them into one "Other conversations (N)" entry
+  below the regular rooms (#484, refs #483).
+- The TUI hides the `i` (Room info) and `a` (Apps) shortcuts when no room is targeted, such as in the
+  Pepper DM or a personal Todos or Notes pane (#503).
+- Room features that have shipped to everyone show in the CLI help for every reader (#447).
+
+### Fixed
+
+- `pepper feed show N --read`: a redirect with no usable `Location` is an error, not the article (#439,
+  fixes #429); an HTTPS to HTTP redirect is refused (#468, closes #412); a link or redirect carrying
+  `user:password@` is refused before any request, so no credentials are sent (#476); and a page cut off at
+  the 2 MB cap says so, with `truncated` in `--json` (#494, fixes #411, #430).
+- An unexpected 3xx response from the server is an error, not success (#449, fixes #414).
+- Streams bound each SSE line, frame and field count as bytes arrive, so an endless line can no longer
+  grow without limit (#469).
+- Note image references match nested and escaped parentheses in local picture paths (#450, fixes #425),
+  and rewriting them no longer does quadratic work on large notes (#448, fixes #421).
+
+### Maintenance
+
+- Dependency bumps: ty 1.4.0, ruff 0.17.7, pytest-xdist, setup-uv 10.4.2 (#451, #452, #496, #497).
+- Twenty-eight vendored `/api/v1` contract syncs from Vycari/pepper.
+- Article reader inline-text tests (#444), DeepWiki badge (#465), Markdown-only local check scope (#467),
+  VR-only review for small PRs (#487).
 
 ## 0.11.0 — 2026-12-03
 
