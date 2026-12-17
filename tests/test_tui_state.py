@@ -640,7 +640,7 @@ def test_a_dropped_turn_shows_its_bubble_until_its_own_user_row_lands() -> None:
             True,
             None,
         ),
-        # Any open AppPane (personal or group-owned) returns None.
+        # Personal AppPane (owner=None) returns None; room-owned AppPane stays active.
         (
             True,
             False,
@@ -659,7 +659,17 @@ def test_a_dropped_turn_shows_its_bubble_until_its_own_user_row_lands() -> None:
             state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
             True,
             True,
-            None,
+            "r2",
+        ),
+        (
+            True,
+            False,
+            state.Conversation("r1", "t1"),
+            state.AppPaneState(owner="r1", slug="todo"),
+            state.SidebarRow(key="room:r2", kind="room", label="R2", depth=0, room_id="r2"),
+            False,
+            True,
+            "r1",
         ),
         # Pepper DM with no room highlighted -> None.
         (True, False, state.PEPPER, None, None, True, True, None),

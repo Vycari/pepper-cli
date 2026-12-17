@@ -140,7 +140,7 @@ def room_action_target(
     sidebar_visible: bool = True,
 ) -> str | None:
     """Room id targeted by ``room_info`` (``i``) and ``room_apps`` (``a``), or ``None``."""
-    if not groups_enabled or fatal or pane is not None:
+    if not groups_enabled or fatal or (pane is not None and pane.owner is None):
         return None
     cursor_room = (
         highlighted_row.room_id

@@ -1992,7 +1992,7 @@ class PepperApp(App[None]):
             self.groups_enabled,
             bool(self.fatal),
             self.current.room_id,
-            self.pane is not None,
+            self.pane is not None and self.pane.owner is None,
             row.room_id if row is not None else None,
             self.sidebar.has_focus,
             not self.query_one("#left").has_class("hidden"),

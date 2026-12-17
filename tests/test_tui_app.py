@@ -593,7 +593,7 @@ async def test_sidebar_cursor_and_visibility_toggle_room_bindings() -> None:
         await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
 
 
-async def test_app_pane_hides_room_bindings_until_closed_with_escape() -> None:
+async def test_personal_pane_hides_room_bindings_while_room_pane_keeps_them() -> None:
     server = ts.standard_server()
     server.launchers[ts.ROOM_A] = [
         ts.tile("todo", "Todos", ts.ROOM_A),
@@ -637,25 +637,33 @@ async def test_app_pane_hides_room_bindings_until_closed_with_escape() -> None:
         await until(pilot, lambda: isinstance(app.screen, PickerScreen))
         await pilot.press("1")
         await until(pilot, lambda: app.pane is not None and app.pane.slug == "todo")
-        await until(pilot, lambda: "i" not in _footer_keys(app) and "a" not in _footer_keys(app))
+        assert app.pane is not None and app.pane.owner == ts.ROOM_A
+        assert app.check_action("room_info", ()) is True
+        assert app.check_action("room_apps", ()) is True
+        assert "i" in _footer_keys(app)
+        assert "a" in _footer_keys(app)
 
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
         await pilot.press("escape")
-        await until(pilot, lambda: app.pane is None)
-        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
 
+        # Switch directly from room Todos pane to room Notes pane via `a`.
         await pilot.press("a")
         await until(pilot, lambda: isinstance(app.screen, PickerScreen))
         await pilot.press("2")
         await until(pilot, lambda: app.pane is not None and "Trip list" in plain(app, "#pane-body"))
+        assert "i" in _footer_keys(app)
+        assert "a" in _footer_keys(app)
         await pilot.press("enter")
         await until(pilot, lambda: app.pane is not None and app.pane.note_id == "n1")
-        assert "i" not in _footer_keys(app)
-        assert "a" not in _footer_keys(app)
+        assert "i" in _footer_keys(app)
+        assert "a" in _footer_keys(app)
 
         await pilot.press("escape")
         await until(pilot, lambda: app.pane is not None and app.pane.note_id is None)
-        assert "i" not in _footer_keys(app)
-        assert "a" not in _footer_keys(app)
+        assert "i" in _footer_keys(app)
+        assert "a" in _footer_keys(app)
 
         await pilot.press("escape")
         await until(pilot, lambda: app.pane is None)
