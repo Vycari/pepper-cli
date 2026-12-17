@@ -332,6 +332,7 @@ class PepperApp(App[None]):
         self.hour24 = False
         self.loaded_topic = False
         self.fatal: str | None = None
+        self._bindings_sig: tuple[object, ...] | None = None
         self._loops = {kind: _Loop() for kind in _LOOPS + _ON_DEMAND}
         self._topic_error: str | None = None
         self._last_input = time.monotonic()
@@ -1813,6 +1814,7 @@ class PepperApp(App[None]):
         unread = state.any_unread(shown, self.marks, pepper_dot=self.dm.dot)
         mention = state.any_mention(shown, self.marks)
         self.title = ("@ " if mention else "● " if unread else "") + "Pepper"
+        self._refresh_base_bindings(only_if_changed=True)
 
     def _notice(self) -> str:
         if self.fatal:
@@ -1839,7 +1841,10 @@ class PepperApp(App[None]):
     # ------------------------------------------------------------------ navigation
 
     def on_tree_node_highlighted(self, _event: Tree.NodeHighlighted[state.SidebarRow]) -> None:
+        if not self._mounted():
+            return
         self._update_subline()
+        self._refresh_base_bindings()
 
     def on_tree_node_selected(self, event: Tree.NodeSelected[state.SidebarRow]) -> None:
         row = event.node.data
@@ -1969,7 +1974,10 @@ class PepperApp(App[None]):
         self._jump_unread(-1)
 
     def action_toggle_sidebar(self) -> None:
+        if not self._mounted():
+            return
         self.query_one("#left").toggle_class("hidden")
+        self._refresh_base_bindings()
 
     def action_page_up(self) -> None:
         (self.query_one(AppPane) if self.pane is not None else self.thread).scroll_page(down=False)
@@ -1980,9 +1988,48 @@ class PepperApp(App[None]):
     def action_quit_app(self) -> None:
         self.exit(return_code=0)
 
+    def _binding_signature(self) -> tuple[object, ...]:
+        row = self.sidebar.highlighted_row
+        return (
+            bool(self.update_version),
+            self.groups_enabled,
+            bool(self.fatal),
+            self.current.room_id,
+            self.pane is not None and self.pane.owner is None,
+            row.room_id if row is not None else None,
+            self.sidebar.has_focus,
+            not self.query_one("#left").has_class("hidden"),
+        )
+
+    def _refresh_base_bindings(self, *, only_if_changed: bool = False) -> None:
+        if not self._mounted():
+            return
+        sig = self._binding_signature()
+        if only_if_changed and sig == self._bindings_sig:
+            return
+        self._bindings_sig = sig
+        base_screen = self.screen_stack[0] if self.screen_stack else self.screen
+        base_screen.refresh_bindings()
+
+    def _room_action_target(self) -> str | None:
+        """Room id for ``room_info`` and ``room_apps``, or ``None`` when hidden/disabled."""
+        if not self._mounted():
+            return None
+        return state.room_action_target(
+            groups_enabled=self.groups_enabled,
+            fatal=bool(self.fatal),
+            current=self.current,
+            pane=self.pane,
+            highlighted_row=self.sidebar.highlighted_row,
+            sidebar_focused=self.sidebar.has_focus,
+            sidebar_visible=not self.query_one("#left").has_class("hidden"),
+        )
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "upgrade":
             return bool(self.update_version)
+        if action in ("room_info", "room_apps"):
+            return self._room_action_target() is not None
         return super().check_action(action, parameters)
 
     def action_upgrade(self) -> None:
@@ -2032,7 +2079,6 @@ class PepperApp(App[None]):
         self._upgrade_target = None
         self._upgrade_is_426 = False
         self.update_version = version
-        self.refresh_bindings()
         self.refresh_chrome()
 
     def action_focus_composer(self) -> None:
@@ -2061,10 +2107,8 @@ class PepperApp(App[None]):
         """``i``: members, topics and apps of the room under the cursor (or the open one)."""
         if isinstance(self.screen, ModalScreen):
             return
-        row = self.sidebar.highlighted_row if self.sidebar.has_focus else None
-        room_id = (row.room_id if row is not None else None) or self.current.room_id
+        room_id = self._room_action_target()
         if room_id is None:
-            self.notify("Open a room first.", timeout=2)
             return
         if self._loops["info"].busy:
             return
@@ -2893,12 +2937,10 @@ class PepperApp(App[None]):
 
     def action_room_apps(self) -> None:
         """``a``: a picker of the installed apps of the room under the cursor (or the open one)."""
-        if self.fatal or isinstance(self.screen, ModalScreen):
+        if isinstance(self.screen, ModalScreen):
             return
-        row = self.sidebar.highlighted_row if self.sidebar.has_focus else None
-        room_id = (row.room_id if row is not None else None) or self.current.room_id
+        room_id = self._room_action_target()
         if room_id is None:
-            self.notify("Open a room first.", timeout=2)
             return
         self._with_shelf(
             room_id, lambda tiles, unavailable: self._launcher(room_id, tiles, unavailable)
