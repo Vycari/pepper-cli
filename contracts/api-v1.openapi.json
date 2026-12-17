@@ -5033,6 +5033,47 @@
         ],
         "type": "object"
       },
+      "FirstRunCard": {
+        "properties": {
+          "card": {
+            "$ref": "#/components/schemas/AppCardResponse"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "card"
+        ],
+        "type": "object"
+      },
+      "FirstRunResponse": {
+        "properties": {
+          "anchor_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cards": {
+            "items": {
+              "$ref": "#/components/schemas/FirstRunCard"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "cards",
+          "anchor_at"
+        ],
+        "type": "object"
+      },
       "FollowAgainIn": {
         "properties": {
           "undo_token": {
@@ -23250,6 +23291,67 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ChatEmojiUsageResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api"
+        ]
+      }
+    },
+    "/api/v1/chat/first-run": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "onboarded",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FirstRunResponse"
                 }
               }
             },
