@@ -106,7 +106,8 @@
       "maxRounds": 3,
       "vrOnlyMaxLines": 100,
       "unavailableMinutes": 45,
-      "disputePrefix": "Disputed:"
+      "disputePrefix": "Disputed:",
+      "verifyGateFixes": true
     }
   },
   "release": null,
