@@ -6916,7 +6916,8 @@ def cmd_rooms_create(args: argparse.Namespace) -> int:
             _emit_error(args, "network", f"No answer from the server ({exc}): {unconfirmed}")
             return 1
         except api_client.ApiError as exc:
-            if exc.status < 500:
+            # A 2xx here is an unreadable success body: the room was made, the reply was not.
+            if exc.status < 500 and not 200 <= exc.status < 300:
                 raise
             unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
             _emit_error(
@@ -6925,6 +6926,10 @@ def cmd_rooms_create(args: argparse.Namespace) -> int:
                 f"Server returned {exc.status}: {unconfirmed}",
                 status=exc.status,
             )
+            return 1
+        if not isinstance(made, dict) or not isinstance(made.get("group_id"), str):
+            unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
+            _emit_error(args, "server", f"The server's reply had no room id: {unconfirmed}")
             return 1
 
         def human() -> None:

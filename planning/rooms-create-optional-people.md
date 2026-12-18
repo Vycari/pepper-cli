@@ -78,6 +78,7 @@ request could have reached the server.
 | Connection never opened (refused, DNS, connect timeout, proxy) | No, nothing was sent | The usual "Couldn't reach &lt;server&gt;" line, exit 1; safe to run again |
 | Sent, but no answer (read timeout, dropped connection) | Maybe | Exit 1, `network` error saying the room may or may not have been created and to check `pepper rooms list` before running it again |
 | The server or a proxy in front of it answered 5xx | Maybe (a 500 can come after the write; a 502 or 503 usually means it never arrived, but the CLI can't tell) | Exit 1, `server` error with the same advice |
+| A 2xx whose body is unreadable or has no room id | Yes, most likely | Exit 1, `server` error with the same advice |
 | 4xx (403, 422, ...) | No | The usual room error |
 
 The advice names the room, so a person who sees it twice knows which duplicate to archive.

@@ -309,6 +309,27 @@ def test_create_server_error_says_the_room_may_exist_under_json(api, capsys, sta
     assert [call[0] for call in api.calls] == ["create_group"]
 
 
+def test_create_with_an_unreadable_success_reply_says_the_room_may_exist(api, capsys) -> None:
+    api.canned["create_group"] = api_client.ApiError(
+        status=201, body="", detail="malformed response: body is not valid JSON"
+    )
+    assert cli.main(["rooms", "create", "--name", "Trip"]) == 1
+    err = capsys.readouterr().err
+    assert "may or may not have been created" in err
+    assert "pepper rooms list" in err
+
+
+@pytest.mark.parametrize("reply", [{}, {"group_id": None}, []])
+def test_create_reply_without_a_room_id_says_the_room_may_exist(api, capsys, reply) -> None:
+    api.canned["create_group"] = reply
+    assert cli.main(["rooms", "create", "--name", "Trip", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    error = json.loads(captured.err)["error"]
+    assert error["code"] == "server"
+    assert "pepper rooms list" in error["message"]
+
+
 def test_create_that_never_connected_is_the_usual_network_line(api, capsys) -> None:
     api.canned["create_group"] = httpx.ConnectError("connection refused")
     assert cli.main(["rooms", "create", "--name", "Trip", "--json"]) == 1
