@@ -318,7 +318,12 @@ ever want to look back at a specific conversation in detail.
   `pepper rooms list` shows the rooms you're in (an email or text thread is
   labelled as one) and `pepper rooms show <room>`
   gives one room's info; `rooms create`, `edit`, `archive`, `unarchive`, `leave`,
-  `mute`, `unmute` and `activity` do what they say. `pepper topics list --room
+  `mute`, `unmute` and `activity` do what they say. `pepper rooms create --name
+  <name>` on its own makes a room with just you and Pepper; add emails, phone
+  numbers or contact names after it to invite people now, or invite them later
+  with `members invite`. If the connection drops before the server answers,
+  check `pepper rooms list` before trying again, since the room may already
+  exist. `pepper topics list --room
   <room>` lists its topics (also `create`, `edit`, `archive`, `unarchive` and
   `search`), and `pepper messages list --room <room> --topic <topic>` prints a
   topic's messages oldest to newest (`--limit`, `--before`, `--since`; `--mark`

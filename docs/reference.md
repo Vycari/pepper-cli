@@ -191,7 +191,7 @@ Every command except the interactive REPL takes `--json`, and also switches to J
 | `pepper todos dismiss <todo> [--room R] [--reason TEXT]` | Close a todo without completing it. On an ask, the person asked is declining and the person who asked is withdrawing. `--reason` is optional and sent as given. |
 | `pepper rooms list [--archived] [--json]` | List your rooms. `--json` is `{"items": [...], "next_before": null, "enabled", "degraded", "total", "archived_total"}`. |
 | `pepper rooms show ROOM` | One room's info: kind, members + roles, topics, installed apps. |
-| `pepper rooms create [--name N] PERSON…` | Create a named room. `--name` is required (an unnamed create fails locally, before any request). `PERSON` is an email, a phone, or a Contacts name. Prints the id. |
+| `pepper rooms create --name N [PERSON…]` | Create a named room. `--name` is required (an unnamed create fails locally, before any request). `PERSON` is optional: an email, a phone, or a Contacts name to invite; leave them out for a room with just you and Pepper (a blank `PERSON` fails locally). Prints the id. Never retried: if the request went out but no answer came back (a timeout, a dropped connection, a 5xx), it exits 1 and says the room may exist, so check `pepper rooms list` before running it again. |
 | `pepper rooms edit ROOM --name NAME` | Rename a room. |
 | `pepper rooms archive\|unarchive ROOM` | Hide a room from your list (your view only), or restore it. |
 | `pepper rooms leave ROOM [--yes]` | Leave an open room; asks on a terminal unless `--yes`. |

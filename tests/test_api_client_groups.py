@@ -617,6 +617,19 @@ def test_create_group_without_a_name_omits_the_name_field() -> None:
         api.create_group(people=["dana@example.com"])
 
 
+def test_create_group_with_no_people_sends_an_empty_list() -> None:
+    """A solo room (just the caller and Pepper) still sends ``people``, as ``[]``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert api_client._json.loads(request.content) == {"people": [], "name": "Trip"}
+        return httpx.Response(201, json={"group_id": _GID, "display_name": "Trip", "created": True})
+
+    with _client(handler) as api:
+        made = api.create_group(people=[], name="Trip")
+
+    assert made == {"group_id": _GID, "display_name": "Trip", "created": True}
+
+
 def test_roster_parses_pepper_first() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
