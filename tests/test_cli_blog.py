@@ -1197,6 +1197,28 @@ def test_an_older_server_without_the_routes_says_so(tmp_home, patch_api, capsys)
     assert "doesn't support choosing a post's picture" in capsys.readouterr().err
 
 
+def test_a_404_finding_the_post_is_not_mistaken_for_an_older_server(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    gone = _err(404, "Publishing is not available yet.")
+    patch_api(posts=gone)
+    assert cli.main(["blog", "picture", "--room", _GID, "hello"]) == 2
+    err = capsys.readouterr().err
+    assert "Publishing is not available yet." in err
+    assert "doesn't support choosing a post's picture" not in err
+    assert _api().sent("get_picture") == []
+
+
+@pytest.mark.parametrize("post", ["", "   "])
+def test_a_blank_post_names_nothing_and_changes_nothing(tmp_home, patch_api, capsys, post) -> None:
+    _login(tmp_home)
+    patch_api(posts={"posts": [{"id": _PID, "title": "Hello", "slug": "hello"}]})
+    assert cli.main(["blog", "picture", "--room", _GID, post, "--use-drawn"]) == 2
+    assert "name the post" in capsys.readouterr().err
+    assert _api().sent("set_picture") == []
+
+
 def test_an_agent_token_and_a_non_owner_are_refused(tmp_home, patch_api, capsys) -> None:
     _login(tmp_home)
     patch_api(picture=_err(401, "Agent tokens can't do this."))

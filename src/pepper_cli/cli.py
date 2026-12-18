@@ -10625,6 +10625,9 @@ def _resolve_blog_post_prefix(
     if by_id:
         return by_id[0]
     wanted = " ".join(value.split()).casefold()
+    if not wanted:
+        _emit_error(args, "not_found", "name the post: its title, address or id (see 'blog list')")
+        return None
 
     def title(p: dict[str, Any]) -> str:
         return " ".join(str(p.get("title") or "").split()).casefold()
@@ -10635,7 +10638,7 @@ def _resolve_blog_post_prefix(
         if wanted in (title(p), str(p.get("slug") or "").casefold())
         or wanted == str(p.get("address") or "").casefold()
     ]
-    if not found and wanted:
+    if not found:
         found = [p for p in rows if title(p).startswith(wanted)]
     if len(found) == 1:
         return found[0]
@@ -10658,11 +10661,15 @@ _PICTURE_UNSUPPORTED = (
 
 
 def _report_blog_picture_error(
-    exc: api_client.ApiError, args: argparse.Namespace | None = None
+    exc: api_client.ApiError,
+    args: argparse.Namespace | None = None,
+    *,
+    from_picture_route: bool = True,
 ) -> int:
     """A refusal from the picture routes carries ``reason`` and a sentence: print the sentence.
 
-    A 404 or 405 without one is a server older than the routes. Anything else is the blog
+    A 404 or 405 without one from a picture route is a server older than the routes. Anything
+    else, including every error from finding the room and the post first, is the blog
     commands' usual reporting.
     """
     try:
@@ -10673,7 +10680,7 @@ def _report_blog_picture_error(
     if isinstance(reason, str) and exc.detail:
         _emit_error(args, _error_code_for_status(exc.status), exc.detail, status=exc.status)
         return 1
-    if exc.status in (404, 405):
+    if from_picture_route and exc.status in (404, 405):
         _emit_error(args, "not_found", _PICTURE_UNSUPPORTED, status=exc.status)
         return 1
     return _report_blog_api_error(exc, args)
@@ -10688,8 +10695,10 @@ def cmd_blog_picture(args: argparse.Namespace) -> int:
     prints the server's answer unchanged (``{"picture": ...}``, plus ``changed`` after a choice).
     A refusal prints the server's sentence and exits 1.
     """
+    reached_picture = False
 
     def run(api: api_client.ApiClient) -> int:
+        nonlocal reached_picture
         group_id = _need_group(api, args.room, args=args)
         if _valid_uuid(args.post):
             post_id = args.post
@@ -10700,6 +10709,7 @@ def cmd_blog_picture(args: argparse.Namespace) -> int:
             if post is None:
                 return 2
             post_id = str(post.get("id"))
+        reached_picture = True
         if args.use_first:
             result = api.set_blog_post_picture(group_id, post_id, use="first")
         elif args.use_drawn:
@@ -10736,7 +10746,10 @@ def cmd_blog_picture(args: argparse.Namespace) -> int:
         _emit(result, args, human)
         return 0
 
-    return _with_api(run, _report_blog_picture_error, args)
+    def report(exc: api_client.ApiError, args: argparse.Namespace | None = None) -> int:
+        return _report_blog_picture_error(exc, args, from_picture_route=reached_picture)
+
+    return _with_api(run, report, args)
 
 
 def cmd_takeout(args: argparse.Namespace) -> int:

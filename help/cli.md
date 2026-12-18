@@ -421,9 +421,13 @@ ever want to look back at a specific conversation in detail.
   `--published-at 2014-03-02T09:00:00-08:00`. The post keeps that date and
   its address uses that day, and no card goes into the room's comments, so an
   archive doesn't flood them. The date only works the first time a note is
-  published. If the old post has its own picture at the top, keep it as the
-  first thing in the note before you publish: a post that opens with its own
-  picture uses it when its link is shared, and Pepper doesn't draw one.
+  published.
+<!-- /rollout -->
+<!-- rollout: blog-hero-images -->
+- **An old post's own picture:** if the old post has its own picture at the
+  top, keep it as the first thing in the note before you publish: a post that
+  opens with its own picture uses it when its link is shared, and Pepper
+  doesn't draw one.
 <!-- /rollout -->
 <!-- rollout: blog-hero-images -->
 - **A post's picture:** on a public blog, each post has a picture that shows
