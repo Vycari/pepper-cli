@@ -40,7 +40,8 @@ maintainers chose making `people` optional (`nargs="*"`) over a new flag or comm
 - TUI room creation.
 - Server changes, or edits to the vendored contract: `CreateGroupRequest.people` is already an
   array with no minimum length, and the server accepts an empty list with a name.
-- Unpacking FastAPI 422 list `detail` bodies, or guarding a 201 without `group_id`.
+- Unpacking FastAPI 422 list `detail` bodies. (A 2xx reply without a usable `group_id` is
+  handled, as part of the server-down cases below.)
 
 ## Design
 

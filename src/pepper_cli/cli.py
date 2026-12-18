@@ -6927,7 +6927,8 @@ def cmd_rooms_create(args: argparse.Namespace) -> int:
                 status=exc.status,
             )
             return 1
-        if not isinstance(made, dict) or not isinstance(made.get("group_id"), str):
+        room_id = made.get("group_id") if isinstance(made, dict) else None
+        if not isinstance(room_id, str) or not sanitize_line(room_id).strip():
             unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
             _emit_error(args, "server", f"The server's reply had no room id: {unconfirmed}")
             return 1

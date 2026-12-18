@@ -319,7 +319,10 @@ def test_create_with_an_unreadable_success_reply_says_the_room_may_exist(api, ca
     assert "pepper rooms list" in err
 
 
-@pytest.mark.parametrize("reply", [{}, {"group_id": None}, []])
+@pytest.mark.parametrize(
+    "reply",
+    [{}, {"group_id": None}, [], {"group_id": ""}, {"group_id": "   "}, {"group_id": "\x1b[31m"}],
+)
 def test_create_reply_without_a_room_id_says_the_room_may_exist(api, capsys, reply) -> None:
     api.canned["create_group"] = reply
     assert cli.main(["rooms", "create", "--name", "Trip", "--json"]) == 1
