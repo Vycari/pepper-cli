@@ -158,13 +158,15 @@ def test_help_read_stops_at_an_overall_deadline(rollout_server, monkeypatch) -> 
             finished.set()
 
     rollout_server.body = slow
-    monkeypatch.setattr(cli, "_HELP_ROLLOUT_TIMEOUT", 0.02)
+    # Long enough for the worker to start and send on a slow runner (a 20 ms budget ran out
+    # before the request on Windows, #510), and well under the handler's 2 s block.
+    monkeypatch.setattr(cli, "_HELP_ROLLOUT_TIMEOUT", 0.5)
     started = time.monotonic()
     hidden = cli._hidden_gated_commands()
     elapsed = time.monotonic() - started
     assert entered.wait(timeout=2)
     assert hidden == frozenset()
-    assert elapsed < 1.0
+    assert elapsed < 1.5
     release.set()
     assert finished.wait(timeout=2)
 

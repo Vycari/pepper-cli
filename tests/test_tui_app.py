@@ -758,8 +758,8 @@ async def test_sealed_degraded_disabled_modal_and_fatal_room_binding_states() ->
         server.degraded = True
         server.bump()
         await until(pilot, lambda: app.groups_degraded)
-        assert "i" in _footer_keys(app)
-        assert "a" in _footer_keys(app)
+        # The footer recomposes on a later refresh than the flag flips, so wait for it.
+        await until(pilot, lambda: "i" in _footer_keys(app) and "a" in _footer_keys(app))
 
         await pilot.press("i")
         await until(pilot, lambda: isinstance(app.screen, InfoScreen))
