@@ -6,6 +6,14 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ## Unreleased
 
+### Added
+
+- `pepper blog picture --room ROOM POST` shows a post's picture and numbers the post's images that
+  can be it (SVG and outside images are left out and counted); `--use-image N`, `--use-first` and
+  `--use-drawn` choose one, the image the post opens with, or Pepper's drawing again. `POST` is an
+  id or a title (a unique prefix is enough). Needs the server's `blog-hero-images` rollout and the
+  new `/api/v1` picture routes (Vycari/pepper#8034); an older server says it does not support it.
+
 ## 0.12.0 — 2026-12-17
 
 The People page comes to the terminal (`pepper graph person`, `activity`, `labels`, `meeting`,

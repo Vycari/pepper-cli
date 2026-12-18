@@ -5600,6 +5600,29 @@ class ApiClient:
         body = self._request("GET", f"/api/v1/groups/{group_id}/blog/posts").json()
         return _wire_row(body, "blog response")
 
+    def get_blog_post_picture(self, group_id: str, post_id: str) -> dict[str, Any]:
+        """``GET /api/v1/groups/{group_id}/blog/posts/{post_id}/picture`` — where the post's
+        picture comes from (``source``), its ``card_url``, the ``images`` that can be it (in the
+        post's order), ``opens_with`` and ``left_out`` (``svg`` and ``external`` counts)."""
+        body = self._request("GET", self._blog_picture_path(group_id, post_id)).json()
+        return _wire_row(body, "blog response")
+
+    def set_blog_post_picture(
+        self, group_id: str, post_id: str, *, use: str, image: str | None = None
+    ) -> dict[str, Any]:
+        """``POST .../picture/image`` (``use="image"``, with the image's public name),
+        ``.../picture/first`` or ``.../picture/drawn``. Answers ``{"picture", "changed"}``."""
+        if use not in ("image", "first", "drawn"):
+            raise ValueError(f"unknown picture choice {use!r}")
+        path = f"{self._blog_picture_path(group_id, post_id)}/{use}"
+        payload = {"image": image} if use == "image" else None
+        body = self._request("POST", path, json=payload).json()
+        return _wire_row(body, "blog response")
+
+    @staticmethod
+    def _blog_picture_path(group_id: str, post_id: str) -> str:
+        return f"/api/v1/groups/{group_id}/blog/posts/{post_id}/picture"
+
     def withdraw_blog_post(self, group_id: str, post_id: str) -> dict[str, Any]:
         """``POST /api/v1/groups/{group_id}/blog/posts/{post_id}/withdraw`` — take a post down.
         Answers ``post_id``, ``already`` (it was withdrawn before), ``card`` and ``copy``."""

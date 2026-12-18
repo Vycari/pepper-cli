@@ -117,6 +117,8 @@ VERBS = frozenset(
         "publish",
         # `blog withdraw POST` takes a published post down (it asks, so it takes `--yes`).
         "withdraw",
+        # `blog picture POST` shows a post's picture, or chooses it with a `--use-*` flag.
+        "picture",
         "search",
         "watch",
         # `poll` is `watch` as one bounded read (`rooms poll`): the page, the cursor, exit.
@@ -993,6 +995,9 @@ ROUTES: dict[str, object] = {
     "/api/v1/skills/triage": _SKILL_FULL,
     f"/api/v1/groups/{_G}/blog/notes/{_NOTE}/stage": _BLOG_STAGE,
     f"/api/v1/groups/{_G}/blog/posts": {"posts": [], "unpublished": []},
+    f"/api/v1/groups/{_G}/blog/posts/{_P}/picture": {
+        "picture": {"source": "drawn", "images": [], "left_out": {"svg": 0, "external": 0}}
+    },
     f"/api/v1/groups/{_G}/skills": [_GRANT_ROW],
     f"/api/v1/groups/{_G}/skills/{_GRANT}": {**_GRANT_ROW, "skill": _SKILL_FULL},
     "/api/v1/scheduled-tasks": [_TASK_ROW],
@@ -1546,6 +1551,7 @@ JSON_CASES: dict[str, list[str]] = {
     "blog publish": ["blog", "publish", _NOTE, "--room", _G, "--yes"],
     "blog list": ["blog", "list", "--room", _G],
     "blog withdraw": ["blog", "withdraw", _P, "--room", _G, "--yes"],
+    "blog picture": ["blog", "picture", _P, "--room", _G],
     "comments list": ["comments", "list", "--note", _NOTE],
     "comments resolve": ["comments", "resolve", "--note", _NOTE, "m1"],
     "comments reopen": ["comments", "reopen", "--note", _NOTE, "m1"],

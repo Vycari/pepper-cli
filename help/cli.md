@@ -421,7 +421,21 @@ ever want to look back at a specific conversation in detail.
   `--published-at 2014-03-02T09:00:00-08:00`. The post keeps that date and
   its address uses that day, and no card goes into the room's comments, so an
   archive doesn't flood them. The date only works the first time a note is
-  published.
+  published. If the old post has its own picture at the top, keep it as the
+  first thing in the note before you publish: a post that opens with its own
+  picture uses it when its link is shared, and Pepper doesn't draw one.
+<!-- /rollout -->
+<!-- rollout: blog-hero-images -->
+- **A post's picture:** on a public blog, each post has a picture that shows
+  when its link is shared, either one Pepper drew or one of the post's own
+  images. `pepper blog picture --room <room> "<title>"` shows which, and lists
+  the post's images that can be its picture, numbered (a drawing in SVG or an
+  image from another site can't be, so those are left out and counted). Add
+  `--use-image 2` to use the second one, `--use-first` to use the image the
+  post opens with (it says so if the post doesn't open with one), or
+  `--use-drawn` to go back to Pepper's drawing. The title can be just its first
+  few words, as long as only one post starts that way. Asking Pepper for a new
+  drawing is in the Blog app. These need your own login, not an agent's.
 <!-- /rollout -->
 <!-- rollout: blog-hero-images -->
 - **Post pictures:** on a public blog, `pepper blog list` also shows the
