@@ -3932,6 +3932,17 @@
         ],
         "type": "object"
       },
+      "DashCount": {
+        "properties": {
+          "count": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "count"
+        ],
+        "type": "object"
+      },
       "DecideIn": {
         "properties": {
           "answer": {
@@ -8327,6 +8338,20 @@
             "default": false,
             "type": "boolean"
           },
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "post",
+                  "page"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "published_at": {
             "anyOf": [
               {
@@ -8397,6 +8422,10 @@
                 "type": "null"
               }
             ]
+          },
+          "kind": {
+            "default": "post",
+            "type": "string"
           },
           "post_id": {
             "format": "uuid",
@@ -24053,6 +24082,52 @@
         ]
       }
     },
+    "/api/v1/dash/count": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashCount"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-dash"
+        ]
+      }
+    },
     "/api/v1/devices": {
       "delete": {
         "parameters": [
@@ -28053,6 +28128,25 @@
               "anyOf": [
                 {
                   "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "post",
+                    "page"
+                  ],
                   "type": "string"
                 },
                 {
