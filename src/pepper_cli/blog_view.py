@@ -186,7 +186,9 @@ def picture_lines(picture: object) -> list[str]:
             if source == "picked" and image.get("name") == picked:
                 tags.append("in use")
             suffix = f"  [{', '.join(tags)}]" if tags else ""
-            lines.append(f"  {n}. {alt}{suffix}")
+            # The address tells apart images with no description, or the same one.
+            where = sanitize_line(str(image.get("url") or image.get("name") or ""))
+            lines.append(f"  {n}. {alt}" + (f"  {where}" if where else "") + suffix)
     else:
         lines.append("The post has no images of its own that can be its picture.")
     left = picture.get("left_out")

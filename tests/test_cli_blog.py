@@ -1070,11 +1070,24 @@ def test_picture_shows_the_source_and_numbers_only_usable_images(
     out = capsys.readouterr().out
     assert "Picture: Pepper's drawing" in out
     assert "card https://blogs.example/t/card/hero-abc.jpg" in out
-    assert "1. My own hero  [opens the post]" in out
+    assert "1. My own hero  /blog-assets/myhero  [opens the post]" in out
     assert "2. A later shot" in out
     assert "3." not in out
     assert "1 SVG drawing and 1 image from another site" in out
     assert _api().calls == [("get_picture", _GID, _PID)]
+
+
+def test_images_without_descriptions_are_told_apart_by_address(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    blank = [
+        {"name": "one", "url": "/blog-assets/one", "alt": ""},
+        {"name": "two", "url": "/blog-assets/two", "alt": ""},
+    ]
+    patch_api(picture={"picture": _picture(images=blank, opens_with="one")})
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 0
+    out = capsys.readouterr().out
+    assert "1. (no description)  /blog-assets/one  [opens the post]" in out
+    assert "2. (no description)  /blog-assets/two" in out
 
 
 def test_picture_resolves_a_unique_title_prefix_among_live_posts(tmp_home, patch_api) -> None:
