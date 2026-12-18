@@ -611,6 +611,8 @@ is changed. That covers:
 - `pepper --profile <name> messages edit` and `pepper --profile <name> messages delete`: an
   agent member cannot change or remove a message, including its own.
 - `pepper --profile <name> rooms show`: room details.
+- `pepper --profile <name> rooms create`: making a room, named with `--name`, with or without
+  people to invite.
 - Two flags on commands that otherwise work: `--mark` on a read and `--attach` on a post.
 - `pepper --profile <name> notes delete`: an agent member cannot delete a note, including one it
   created. Personal notes (any `notes` command without `--room`) and

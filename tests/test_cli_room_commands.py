@@ -230,6 +230,124 @@ def test_create_without_a_name_json_error_is_a_usage_error(api, capsys) -> None:
     assert not any(call[0] == "create_group" for call in api.calls)
 
 
+def test_create_with_only_a_name_makes_a_solo_room(api, capsys) -> None:
+    api.canned["create_group"] = {"group_id": GID, "display_name": "Trip", "created": True}
+    assert cli.main(["rooms", "create", "--name", "Trip"]) == 0
+    assert api.calls == [("create_group", {"people": [], "name": "Trip"})]
+    assert capsys.readouterr().out.strip() == GID
+
+
+def test_create_with_only_a_name_prints_the_room_under_json(api, capsys) -> None:
+    made = {"group_id": GID, "display_name": "Trip", "created": True}
+    api.canned["create_group"] = made
+    assert cli.main(["rooms", "create", "--name", "Trip", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == made
+    assert not any(call[0] == "search_contacts" for call in api.calls)
+
+
+@pytest.mark.parametrize("argv", [["rooms", "create"], ["rooms", "create", "--json"]])
+def test_create_with_no_arguments_asks_for_a_name(api, capsys, argv) -> None:
+    assert cli.main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    if "--json" in argv:
+        assert json.loads(captured.err)["error"]["code"] == "usage"
+    assert "--name" in captured.err
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("person", ["", "   "])
+def test_create_refuses_a_blank_person_before_any_request(api, capsys, person) -> None:
+    assert cli.main(["rooms", "create", "--name", "Trip", "dana@x.co", person]) == 2
+    assert "can't be blank" in capsys.readouterr().err
+    assert api.calls == []
+
+
+def test_create_never_takes_punctuation_for_a_phone(api, capsys) -> None:
+    api.canned["search_contacts"] = []
+    assert cli.main(["rooms", "create", "--name", "Trip", "(. - .)"]) == 2
+    assert [call[0] for call in api.calls] == ["search_contacts"]
+    assert "no contact" in capsys.readouterr().err
+
+
+def test_create_help_shows_the_name_as_required(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["rooms", "create", "--help"])
+    out = capsys.readouterr().out
+    assert "--name NAME [PERSON ...]" in out
+    assert "[--name NAME]" not in out
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ReadTimeout("timed out"),
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
+    ],
+)
+def test_create_without_an_answer_says_the_room_may_exist(api, capsys, exc) -> None:
+    api.canned["create_group"] = exc
+    assert cli.main(["rooms", "create", "--name", "Trip"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "may or may not have been created" in captured.err
+    assert "pepper rooms list" in captured.err
+    # Never retried: a second POST would make a second room.
+    assert [call[0] for call in api.calls] == ["create_group"]
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_create_server_error_says_the_room_may_exist_under_json(api, capsys, status) -> None:
+    api.canned["create_group"] = api_client.ApiError(status=status, body="")
+    assert cli.main(["rooms", "create", "--name", "Trip", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    error = json.loads(captured.err)["error"]
+    assert error["code"] == "server"
+    assert error["status"] == status
+    assert "pepper rooms list" in error["message"]
+    assert [call[0] for call in api.calls] == ["create_group"]
+
+
+def test_create_with_an_unreadable_success_reply_says_the_room_may_exist(api, capsys) -> None:
+    api.canned["create_group"] = api_client.ApiError(
+        status=201, body="", detail="malformed response: body is not valid JSON"
+    )
+    assert cli.main(["rooms", "create", "--name", "Trip"]) == 1
+    err = capsys.readouterr().err
+    assert "may or may not have been created" in err
+    assert "pepper rooms list" in err
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{}, {"group_id": None}, [], {"group_id": ""}, {"group_id": "   "}, {"group_id": "\x1b[31m"}],
+)
+def test_create_reply_without_a_room_id_says_the_room_may_exist(api, capsys, reply) -> None:
+    api.canned["create_group"] = reply
+    assert cli.main(["rooms", "create", "--name", "Trip", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    error = json.loads(captured.err)["error"]
+    assert error["code"] == "server"
+    assert "pepper rooms list" in error["message"]
+
+
+def test_create_that_never_connected_is_the_usual_network_line(api, capsys) -> None:
+    api.canned["create_group"] = httpx.ConnectError("connection refused")
+    assert cli.main(["rooms", "create", "--name", "Trip", "--json"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert error["code"] == "network"
+    assert "Couldn't reach" in error["message"]
+    assert "may or may not" not in error["message"]
+
+
+def test_create_client_error_keeps_its_usual_report(api, capsys) -> None:
+    api.canned["create_group"] = api_client.ApiError(status=403, body="", detail="nope")
+    assert cli.main(["rooms", "create", "--name", "Trip"]) == 1
+    assert "not allowed" in capsys.readouterr().err
+
+
 def test_list_mark_marks_through_the_newest_message(api) -> None:
     api.canned["list_group_messages"] = api_client.GroupMessagePage(
         [

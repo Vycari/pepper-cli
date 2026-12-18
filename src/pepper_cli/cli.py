@@ -263,8 +263,19 @@ _ROOM_SKILL_SEALED = (
 
 #: ``rooms create`` without a name, refused before any request is sent.
 _ROOM_CREATE_NAME_REQUIRED = (
-    "a room needs a name: pass --name NAME. "
+    "a room needs a name: pass --name NAME, as in 'pepper rooms create --name \"Trip\"'. "
+    "Anything after it is a person to invite, not the name. "
     "Email and text threads are created by the system, not by you."
+)
+#: ``rooms create`` with an empty person (an unset shell variable), refused before any request.
+_ROOM_CREATE_BLANK_PERSON = (
+    "a person to invite can't be blank: leave it out to create a room with just you and "
+    "Pepper, or give an email, phone or contact's name."
+)
+#: ``rooms create`` sent but unanswered: the room may exist, and a re-run makes a second one.
+_ROOM_CREATE_UNCONFIRMED = (
+    "the room may or may not have been created. Check 'pepper rooms list' before running "
+    "this again, or you may end up with two rooms named {name!r}."
 )
 #: ``skills create|edit|delete --room``: there is no such thing to do.
 _ROOM_OWNS_NO_SKILL = (
@@ -2330,14 +2341,23 @@ def _build_parser(
     p = sub_rooms.add_parser(
         "create",
         parents=[_json_parent],
-        help="Create a named room with these people (--name is required).",
+        # ``--name`` is checked in the handler (so a missing one is a J8 usage error under
+        # --json), which leaves argparse thinking it is optional: say it is required here.
+        usage="%(prog)s [-h] [--json] --name NAME [PERSON ...]",
+        help="Create a named room, optionally inviting people (--name is required).",
     )
     p.add_argument(
         "--name",
         help="Room name. Required: email and text threads are created by the system, not here.",
     )
     p.add_argument(
-        "people", nargs="+", help="Email, phone, or a contact's name (looked up in your Contacts)."
+        "people",
+        nargs="*",
+        metavar="PERSON",
+        help=(
+            "Email, phone, or a contact's name (looked up in your Contacts). Optional: leave "
+            "them out to create a room with just you and Pepper."
+        ),
     )
     p.set_defaults(handler=cmd_rooms_create)
 
@@ -6867,19 +6887,51 @@ def cmd_rooms_show(args: argparse.Namespace) -> int:
 
 
 def cmd_rooms_create(args: argparse.Namespace) -> int:
-    """``pepper rooms create [--name N] PERSON... [--json]``; prints the room's id.
+    """``pepper rooms create --name N [PERSON...] [--json]``; prints the room's id.
 
     A name is required. The check is local, so an unnamed create never reaches the service
-    (which answers 422 for it).
+    (which answers 422 for it). People are optional: none makes a room with just the caller
+    and Pepper (``people: []``), and a blank one (an unset shell variable) is refused locally.
+
+    The create is never retried, because the service makes a new room on every call. When
+    the request went out but no answer came back (a timeout, a dropped connection, a 5xx),
+    the room may exist, so the error says to check ``rooms list`` before running it again.
+    A connection that never opened sent nothing and keeps the usual "Couldn't reach" line.
     """
     if not (args.name or "").strip():
         _emit_error(args, "usage", _ROOM_CREATE_NAME_REQUIRED)
         return 2
+    if any(not p.strip() for p in args.people):
+        _emit_error(args, "usage", _ROOM_CREATE_BLANK_PERSON)
+        return 2
 
     def run(api: api_client.ApiClient) -> int:
-        made = api.create_group(
-            people=[_handle_of(api, p, args=args) for p in args.people], name=args.name
-        )
+        people = [_handle_of(api, p, args=args) for p in args.people]
+        try:
+            made = api.create_group(people=people, name=args.name)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
+            raise  # nothing reached the service: the shared "Couldn't reach" line is right
+        except httpx.RequestError as exc:
+            unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
+            _emit_error(args, "network", f"No answer from the server ({exc}): {unconfirmed}")
+            return 1
+        except api_client.ApiError as exc:
+            # A 2xx here is an unreadable success body: the room was made, the reply was not.
+            if exc.status < 500 and not 200 <= exc.status < 300:
+                raise
+            unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
+            _emit_error(
+                args,
+                "server",
+                f"Server returned {exc.status}: {unconfirmed}",
+                status=exc.status,
+            )
+            return 1
+        room_id = made.get("group_id") if isinstance(made, dict) else None
+        if not isinstance(room_id, str) or not sanitize_line(room_id).strip():
+            unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
+            _emit_error(args, "server", f"The server's reply had no room id: {unconfirmed}")
+            return 1
 
         def human() -> None:
             if not made.get("created", True):
@@ -9086,7 +9138,7 @@ def _handle_of(
     api: api_client.ApiClient, person: str, *, args: argparse.Namespace | None = None
 ) -> str:
     """An email or phone as given, else the single Contacts match's handle."""
-    if "@" in person or re.fullmatch(r"\+?[\d\s().-]{7,}", person):
+    if "@" in person or re.fullmatch(r"\+?(?=.*\d)[\d\s().-]{7,}", person):
         return person
     matches = [c for c in api.search_contacts(person) if c.get("handle")]
     match, found = _match_by_name(person, matches, name_of=lambda c: c.get("name") or "")
