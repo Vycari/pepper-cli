@@ -10668,19 +10668,23 @@ def _report_blog_picture_error(
 ) -> int:
     """A refusal from the picture routes carries ``reason`` and a sentence: print the sentence.
 
-    A 404 or 405 without one from a picture route is a server older than the routes. Anything
-    else, including every error from finding the room and the post first, is the blog
-    commands' usual reporting.
+    A bare 404 or 405 from a picture route (the framework's "Not Found") is a server older than
+    the routes. Anything else, including every error from finding the room and the post first,
+    is the blog commands' usual reporting.
     """
     try:
         body = json.loads(exc.body)
     except ValueError:
         body = None
     reason = body.get("reason") if isinstance(body, dict) else None
+    if not from_picture_route:
+        return _report_blog_api_error(exc, args)
     if isinstance(reason, str) and exc.detail:
         _emit_error(args, _error_code_for_status(exc.status), exc.detail, status=exc.status)
         return 1
-    if from_picture_route and exc.status in (404, 405):
+    # A route the server doesn't have answers with the framework's own words; a room or blog
+    # refusal on a route it does have says what is wrong, and is reported as such.
+    if exc.status in (404, 405) and (exc.detail or "") in ("", "Not Found", "Method Not Allowed"):
         _emit_error(args, "not_found", _PICTURE_UNSUPPORTED, status=exc.status)
         return 1
     return _report_blog_api_error(exc, args)

@@ -1210,6 +1210,20 @@ def test_a_404_finding_the_post_is_not_mistaken_for_an_older_server(
     assert _api().sent("get_picture") == []
 
 
+def test_a_blog_refusal_on_a_picture_route_is_not_mistaken_for_an_older_server(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    off = _err(404, "Publishing is not available yet.")
+    patch_api(picture=off, chosen=off)
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 2
+    err = capsys.readouterr().err
+    assert "Publishing is not available yet." in err
+    assert "doesn't support choosing a post's picture" not in err
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-drawn"]) == 2
+    assert "Publishing is not available yet." in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("post", ["", "   "])
 def test_a_blank_post_names_nothing_and_changes_nothing(tmp_home, patch_api, capsys, post) -> None:
     _login(tmp_home)
