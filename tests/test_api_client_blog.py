@@ -158,3 +158,29 @@ def test_get_stage_sends_published_at_as_typed_only_when_given() -> None:
     assert queries[0] == ""
     assert httpx.QueryParams(queries[1])["published_at"] == "2014-03-02 17:00+01:00"
     assert dict(httpx.QueryParams(queries[2])) == {"publish_at": "2026-12-01 09:00"}
+
+
+def test_post_picture_wire_shapes() -> None:
+    seen: list[tuple] = []
+    pid = "00000000-0000-0000-0000-0000000000f1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.content))
+        return httpx.Response(200, json={"picture": {"source": "picked"}, "changed": True})
+
+    with _client(handler) as api:
+        shown = api.get_blog_post_picture(_GID, pid)
+        api.set_blog_post_picture(_GID, pid, use="image", image="myhero")
+        api.set_blog_post_picture(_GID, pid, use="first")
+        api.set_blog_post_picture(_GID, pid, use="drawn")
+        with pytest.raises(ValueError, match="unknown picture choice"):
+            api.set_blog_post_picture(_GID, pid, use="new")
+
+    base = f"/api/v1/groups/{_GID}/blog/posts/{pid}/picture"
+    assert shown["picture"] == {"source": "picked"}
+    assert seen == [
+        ("GET", base, b""),
+        ("POST", f"{base}/image", b'{"image":"myhero"}'),
+        ("POST", f"{base}/first", b""),
+        ("POST", f"{base}/drawn", b""),
+    ]

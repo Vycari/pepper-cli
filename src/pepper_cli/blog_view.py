@@ -142,6 +142,88 @@ def posts_lines(payload: dict[str, Any]) -> list[str]:
     return lines or ["No posts yet."]
 
 
+_SOURCES = {
+    "drawn": "Pepper's drawing",
+    "picked": "one of the post's own images",
+    "post_image": "the post's first image (until Pepper draws one)",
+    "blog_card": "the blog's own card",
+    "none": "none: a members-only blog has no pictures",
+}
+
+
+def picture_images(picture: object) -> list[dict[str, Any]]:
+    """The images the server says can be the post's picture, in its order: what N numbers."""
+    images = picture.get("images") if isinstance(picture, dict) else None
+    return [i for i in images if isinstance(i, dict)] if isinstance(images, list) else []
+
+
+def picture_lines(picture: object) -> list[str]:
+    """A post's picture: where it comes from, its card, then its usable images numbered.
+
+    Only the images that can be the picture are numbered, so ``--use-image N`` means one thing;
+    the SVG drawings and outside images left out are counted under the list.
+    """
+    if not isinstance(picture, dict):
+        return ["This post has no picture to show."]
+    source = str(picture.get("source") or "")
+    label = _SOURCES.get(source, sanitize_line(source) or "unknown")
+    lines = [f"Picture: {label}"]
+    if picture.get("drawing"):
+        lines.append("  Pepper is drawing one now.")
+    card = sanitize_line(str(picture.get("card_url") or ""))
+    if card:
+        lines.append(f"  card {card}")
+    images = picture_images(picture)
+    opens_with = picture.get("opens_with")
+    picked = picture.get("picked")
+    if images:
+        lines.append("Images in the post that can be its picture:")
+        for n, image in enumerate(images, start=1):
+            alt = sanitize_line(str(image.get("alt") or "")) or "(no description)"
+            tags = []
+            if image.get("name") == opens_with:
+                tags.append("opens the post")
+            if source == "picked" and image.get("name") == picked:
+                tags.append("in use")
+            suffix = f"  [{', '.join(tags)}]" if tags else ""
+            # The address tells apart images with no description, or the same one.
+            where = sanitize_line(str(image.get("url") or image.get("name") or ""))
+            lines.append(f"  {n}. {alt}" + (f"  {where}" if where else "") + suffix)
+    else:
+        lines.append("The post has no images of its own that can be its picture.")
+    left = picture.get("left_out")
+    if isinstance(left, dict):
+        parts = []
+        svg = left.get("svg")
+        external = left.get("external")
+        if isinstance(svg, int) and svg > 0:
+            parts.append(f"{svg} SVG drawing{'' if svg == 1 else 's'}")
+        if isinstance(external, int) and external > 0:
+            parts.append(f"{external} image{'' if external == 1 else 's'} from another site")
+        if parts:
+            lines.append(
+                f"Left out of the list: {' and '.join(parts)} (these can't be a post's picture)."
+            )
+    if images and opens_with is None:
+        lines.append("The post doesn't open with one of these, so --use-first would be refused.")
+    return lines
+
+
+def picture_chosen_lines(result: dict[str, Any]) -> list[str]:
+    """The answer to a choice: what the picture is now, or that it already was."""
+    picture = result.get("picture")
+    source = str(picture.get("source") or "") if isinstance(picture, dict) else ""
+    label = _SOURCES.get(source, sanitize_line(source) or "unknown")
+    if result.get("changed") is False:
+        lines = [f"Already using {label}; nothing changed."]
+    else:
+        lines = [f"The post's picture is now {label}. New shares of the post show it."]
+    card = sanitize_line(str(picture.get("card_url") or "")) if isinstance(picture, dict) else ""
+    if card:
+        lines.append(f"  card {card}")
+    return lines
+
+
 def withdrawn_lines(result: dict[str, Any]) -> list[str]:
     """The result of a withdraw."""
     lines = ["Already withdrawn." if result.get("already") else "Withdrawn."]

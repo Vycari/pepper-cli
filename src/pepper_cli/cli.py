@@ -69,11 +69,14 @@ Subcommands:
   ``edit`` sends nothing when the text is unchanged and runs the
   conflict flow (save + diff + re-open/overwrite/quit) on a stale
   ``If-Match``. ``delete`` asks before deleting unless ``--yes``.
-- ``pepper blog list | stage | unschedule | unstage | publish | withdraw --room ROOM`` — a room's
-  blog. ``list`` shows its posts; ``stage`` shows the publish check and the saved stage, or saves
-  a slug, summary or ``--at`` time; ``publish`` shows the check, asks y/N (``--yes`` skips it) and
-  publishes with the check's ``source`` token (``--published-at`` backdates an import);
-  ``withdraw POST`` takes a post down (asks first). A person's token only.
+- ``pepper blog list | stage | unschedule | unstage | publish | withdraw | picture --room ROOM``
+  — a room's blog. ``list`` shows its posts; ``stage`` shows the publish check and the saved
+  stage, or saves a slug, summary or ``--at`` time; ``publish`` shows the check, asks y/N
+  (``--yes`` skips it) and publishes with the check's ``source`` token (``--published-at``
+  backdates an import);
+  ``withdraw POST`` takes a post down (asks first); ``picture POST`` shows or chooses the
+  picture its shares show (``--use-image N``, ``--use-first``, ``--use-drawn``). A person's token
+  only.
 - ``pepper brief [--date YYYY-MM-DD | --now]`` — your morning brief, read from the server's
   Brief document in the order it sends; ``--now`` runs a fresh one.
 - ``pepper feed list | show`` and ``pepper following list | show | search | create | delete`` — the
@@ -3125,6 +3128,38 @@ def _build_parser(
     )
     p_blog_withdraw.add_argument("--room", required=True, help=_ROOM_ARG_HELP)
     p_blog_withdraw.set_defaults(handler=cmd_blog_withdraw)
+
+    p_blog_picture = sub_blog.add_parser(
+        "picture",
+        help="Show or choose the picture a post's shares show (its own image, or Pepper's).",
+        description=(
+            "Show a post's picture and the post's own images that can be it, numbered. With a "
+            "--use flag, choose one: an image by its number, the image the post opens with, or "
+            "Pepper's drawing. Choosing what is already in use changes nothing. A new drawing "
+            "is not asked for from here. Needs your own token and a public blog."
+        ),
+        parents=[_json_parent],
+    )
+    p_blog_picture.add_argument(
+        "post",
+        metavar="POST",
+        help="The post's id, or its title (a prefix that names one post is enough).",
+    )
+    p_blog_picture.add_argument("--room", required=True, help=_ROOM_ARG_HELP)
+    use = p_blog_picture.add_mutually_exclusive_group()
+    use.add_argument(
+        "--use-image",
+        type=int,
+        metavar="N",
+        help="Use image N of the list this command shows.",
+    )
+    use.add_argument(
+        "--use-first",
+        action="store_true",
+        help="Use the image the post opens with; refused if it doesn't open with one.",
+    )
+    use.add_argument("--use-drawn", action="store_true", help="Go back to the picture Pepper drew.")
+    p_blog_picture.set_defaults(handler=cmd_blog_picture)
 
     p_comments = sub.add_parser(
         "comments",
@@ -10630,6 +10665,147 @@ def cmd_blog_withdraw(args: argparse.Namespace) -> int:
         return 0
 
     return _with_api(run, _report_blog_api_error, args)
+
+
+def _resolve_blog_post_prefix(
+    posts: list[Any], value: str, args: argparse.Namespace
+) -> dict[str, Any] | None:
+    """A live post named by ``value``: its id, its exact title or address (any case), else the
+    one live post whose title starts with it. Withdrawn posts have no picture to change."""
+    rows = [p for p in posts if isinstance(p, dict) and not p.get("withdrawn")]
+    by_id = [p for p in rows if str(p.get("id")) == value]
+    if by_id:
+        return by_id[0]
+    wanted = " ".join(value.split()).casefold()
+    if not wanted:
+        _emit_error(args, "not_found", "name the post: its title, address or id (see 'blog list')")
+        return None
+
+    def title(p: dict[str, Any]) -> str:
+        return " ".join(str(p.get("title") or "").split()).casefold()
+
+    found = [
+        p
+        for p in rows
+        if wanted in (title(p), str(p.get("slug") or "").casefold())
+        or wanted == str(p.get("address") or "").casefold()
+    ]
+    if not found:
+        found = [p for p in rows if title(p).startswith(wanted)]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        listed = "; ".join(
+            f"{sanitize_line(str(p.get('title') or ''))} ({p.get('id')})" for p in found
+        )
+        _emit_error(args, "ambiguous", f"more than one post matches {value!r}: {listed}")
+    else:
+        _emit_error(
+            args, "not_found", f"no live post {value!r} in this room's blog (see 'blog list')"
+        )
+    return None
+
+
+_PICTURE_UNSUPPORTED = (
+    "This Pepper server doesn't support choosing a post's picture from the command line yet. "
+    "Use the Blog app's post menu instead."
+)
+
+
+def _report_blog_picture_error(
+    exc: api_client.ApiError,
+    args: argparse.Namespace | None = None,
+    *,
+    from_picture_route: bool = True,
+) -> int:
+    """A refusal from the picture routes carries ``reason`` and a sentence: print the sentence.
+
+    A bare 404 or 405 from a picture route (the framework's "Not Found") is a server older than
+    the routes. Anything else, including every error from finding the room and the post first,
+    is the blog commands' usual reporting.
+    """
+    try:
+        body = json.loads(exc.body)
+    except ValueError:
+        body = None
+    reason = body.get("reason") if isinstance(body, dict) else None
+    if not from_picture_route:
+        return _report_blog_api_error(exc, args)
+    if isinstance(reason, str) and exc.detail:
+        _emit_error(args, _error_code_for_status(exc.status), exc.detail, status=exc.status)
+        return 1
+    # A route the server doesn't have answers with the framework's own words; a room or blog
+    # refusal on a route it does have says what is wrong, and is reported as such.
+    if exc.status in (404, 405) and (exc.detail or "") in ("", "Not Found", "Method Not Allowed"):
+        _emit_error(args, "not_found", _PICTURE_UNSUPPORTED, status=exc.status)
+        return 1
+    return _report_blog_api_error(exc, args)
+
+
+def cmd_blog_picture(args: argparse.Namespace) -> int:
+    """``pepper blog picture --room ROOM POST [--use-image N | --use-first | --use-drawn]
+    [--json]``: ``GET .../posts/{id}/picture``, then ``POST .../picture/image|first|drawn``.
+
+    N numbers only the images the server says can be the picture (``images``), so it is never
+    ambiguous; the SVG and external images left out are counted under the list. ``--json``
+    prints the server's answer unchanged (``{"picture": ...}``, plus ``changed`` after a choice).
+    A refusal prints the server's sentence and exits 1.
+    """
+    reached_picture = False
+
+    def run(api: api_client.ApiClient) -> int:
+        nonlocal reached_picture
+        group_id = _need_group(api, args.room, args=args)
+        if _valid_uuid(args.post):
+            post_id = args.post
+        else:
+            post = _resolve_blog_post_prefix(
+                api.list_blog_posts(group_id).get("posts") or [], args.post, args
+            )
+            if post is None:
+                return 2
+            post_id = str(post.get("id"))
+        reached_picture = True
+        if args.use_first:
+            result = api.set_blog_post_picture(group_id, post_id, use="first")
+        elif args.use_drawn:
+            result = api.set_blog_post_picture(group_id, post_id, use="drawn")
+        elif args.use_image is not None:
+            shown = api.get_blog_post_picture(group_id, post_id)
+            images = blog_view.picture_images(shown.get("picture"))
+            if not 1 <= args.use_image <= len(images):
+                count = len(images)
+                _emit_error(
+                    args,
+                    "usage",
+                    f"there is no image {args.use_image}: the post has {count} image"
+                    f"{'' if count == 1 else 's'} that can be its picture (run 'pepper blog "
+                    "picture' without --use-image to see them)",
+                )
+                return 2
+            name = str(images[args.use_image - 1].get("name"))
+            result = api.set_blog_post_picture(group_id, post_id, use="image", image=name)
+        else:
+            shown = api.get_blog_post_picture(group_id, post_id)
+
+            def show() -> None:
+                for line in blog_view.picture_lines(shown.get("picture")):
+                    render.out_text(line, soft_wrap=True)
+
+            _emit(shown, args, show)
+            return 0
+
+        def human() -> None:
+            for line in blog_view.picture_chosen_lines(result):
+                render.out_text(line, soft_wrap=True)
+
+        _emit(result, args, human)
+        return 0
+
+    def report(exc: api_client.ApiError, args: argparse.Namespace | None = None) -> int:
+        return _report_blog_picture_error(exc, args, from_picture_route=reached_picture)
+
+    return _with_api(run, report, args)
 
 
 def cmd_takeout(args: argparse.Namespace) -> int:

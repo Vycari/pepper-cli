@@ -158,6 +158,14 @@ class _FakeBlogApi:
         self.calls.append(("withdraw", group_id, post_id))
         return self._result("withdrawn")
 
+    def get_blog_post_picture(self, group_id, post_id):
+        self.calls.append(("get_picture", group_id, post_id))
+        return self._result("picture")
+
+    def set_blog_post_picture(self, group_id, post_id, *, use, image=None):
+        self.calls.append(("set_picture", group_id, post_id, use, image))
+        return self._result("chosen")
+
     def publish_blog_note(self, group_id, note_id, **kwargs):
         self.calls.append(("publish", group_id, note_id, kwargs))
         return self._result("publish")
@@ -178,6 +186,8 @@ def patch_api(monkeypatch):
         canned.setdefault("deleted", None)
         canned.setdefault("posts", _POSTS)
         canned.setdefault("withdrawn", {"post_id": _PID, "already": False, "card": "posted"})
+        canned.setdefault("picture", {"picture": _picture()})
+        canned.setdefault("chosen", {"picture": _picture(source="picked"), "changed": True})
         monkeypatch.setattr(api_client, "ApiClient", lambda **kw: _FakeBlogApi(**canned, **kw))
 
     return install
@@ -1021,3 +1031,248 @@ def test_withdraw_errors_are_one_line(tmp_home, patch_api, capsys) -> None:
     patch_api(withdrawn=_err(401))
     assert cli.main(["blog", "withdraw", "--room", _GID, _PID, "--yes"]) == 1
     assert "need your own token" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# picture
+
+
+def _picture(**over) -> dict:
+    base = {
+        "card_url": "https://blogs.example/t/card/hero-abc.jpg",
+        "thumb_url": None,
+        "source": "drawn",
+        "drawing": False,
+        "has_drawn": True,
+        "picked": None,
+        "images": [
+            {"name": "myhero", "url": "/blog-assets/myhero", "alt": "My own hero"},
+            {"name": "later", "url": "/blog-assets/later", "alt": "A later shot"},
+        ],
+        "new_left": 5,
+        "opens_with": "myhero",
+        "left_out": {"svg": 1, "external": 1},
+    }
+    base.update(over)
+    return base
+
+
+def _refusal(status: int, reason: str, detail: str) -> api_client.ApiError:
+    return _err(status, detail, json.dumps({"detail": detail, "reason": reason}))
+
+
+def test_picture_shows_the_source_and_numbers_only_usable_images(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 0
+    out = capsys.readouterr().out
+    assert "Picture: Pepper's drawing" in out
+    assert "card https://blogs.example/t/card/hero-abc.jpg" in out
+    assert "1. My own hero  /blog-assets/myhero  [opens the post]" in out
+    assert "2. A later shot" in out
+    assert "3." not in out
+    assert "1 SVG drawing and 1 image from another site" in out
+    assert _api().calls == [("get_picture", _GID, _PID)]
+
+
+def test_images_without_descriptions_are_told_apart_by_address(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    blank = [
+        {"name": "one", "url": "/blog-assets/one", "alt": ""},
+        {"name": "two", "url": "/blog-assets/two", "alt": ""},
+    ]
+    patch_api(picture={"picture": _picture(images=blank, opens_with="one")})
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 0
+    out = capsys.readouterr().out
+    assert "1. (no description)  /blog-assets/one  [opens the post]" in out
+    assert "2. (no description)  /blog-assets/two" in out
+
+
+def test_picture_resolves_a_unique_title_prefix_among_live_posts(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api()
+    # A prefix of one live post's title names it; "Old News" is withdrawn and never matches.
+    assert cli.main(["blog", "picture", "--room", _GID, "hel"]) == 0
+    assert _api().sent("get_picture") == [("get_picture", _GID, _PID)]
+
+
+def test_picture_an_unknown_or_ambiguous_post_is_exit_2(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    posts = {
+        "posts": [
+            {"id": _PID, "title": "Kitchen one", "slug": "a"},
+            {"id": "00000000-0000-0000-0000-0000000000f3", "title": "Kitchen two", "slug": "b"},
+            {"id": "00000000-0000-0000-0000-0000000000f2", "title": "Old News", "withdrawn": True},
+        ]
+    }
+    patch_api(posts=posts)
+    assert cli.main(["blog", "picture", "--room", _GID, "kitchen"]) == 2
+    assert "more than one post matches" in capsys.readouterr().err
+    assert cli.main(["blog", "picture", "--room", _GID, "Old News"]) == 2
+    assert "no live post" in capsys.readouterr().err
+    assert _api().sent("get_picture") == []
+
+
+def test_use_image_sends_the_numbered_images_name(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-image", "2"]) == 0
+    assert _api().sent("set_picture") == [("set_picture", _GID, _PID, "image", "later")]
+    out = capsys.readouterr().out
+    assert "The post's picture is now one of the post's own images" in out
+
+
+def test_use_image_out_of_range_sends_nothing(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    for n in ("0", "3"):
+        assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-image", n]) == 2
+        assert "the post has 2 images that can be its picture" in capsys.readouterr().err
+    assert _api().sent("set_picture") == []
+
+
+def test_an_svg_only_post_lists_nothing_and_says_what_was_left_out(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    picture = _picture(images=[], opens_with=None, left_out={"svg": 2, "external": 0})
+    patch_api(picture={"picture": picture})
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 0
+    out = capsys.readouterr().out
+    assert "no images of its own that can be its picture" in out
+    assert "2 SVG drawings" in out
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-image", "1"]) == 2
+    assert "the post has 0 images" in capsys.readouterr().err
+
+
+def test_use_first_and_use_drawn_switch_and_back(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first"]) == 0
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-drawn"]) == 0
+    assert _api().sent("set_picture") == [("set_picture", _GID, _PID, "drawn", None)]
+    assert _FakeBlogApi.instances[-2].sent("set_picture") == [
+        ("set_picture", _GID, _PID, "first", None)
+    ]
+    # Neither choice read the image list first: the server picks the opening image.
+    assert _FakeBlogApi.instances[-2].sent("get_picture") == []
+
+
+def test_a_repeated_choice_says_nothing_changed(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(chosen={"picture": _picture(source="drawn"), "changed": False})
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-drawn"]) == 0
+    assert "Already using Pepper's drawing; nothing changed." in capsys.readouterr().out
+
+
+def test_use_first_on_a_post_opening_with_text_prints_the_refusal(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    detail = "That post doesn't open with an image of its own that can be its picture."
+    patch_api(chosen=_refusal(422, "no_lead", detail))
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first"]) == 1
+    err = capsys.readouterr().err
+    assert detail in err and _error_lines(err) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (404, "off"),
+        (409, "not_public"),
+        (404, "gone"),
+        (422, "not_an_image"),
+        (409, "no_drawn"),
+    ],
+)
+def test_each_refusal_prints_the_servers_sentence_and_exits_1(
+    tmp_home, patch_api, capsys, status, reason
+) -> None:
+    _login(tmp_home)
+    detail = f"Refused because {reason}. Nothing was changed."
+    patch_api(picture=_refusal(status, reason, detail), chosen=_refusal(status, reason, detail))
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 1
+    assert detail in capsys.readouterr().err
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-drawn"]) == 1
+    assert detail in capsys.readouterr().err
+
+
+def test_an_older_server_without_the_routes_says_so(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    old = _err(404, "Not Found", json.dumps({"detail": "Not Found"}))
+    patch_api(picture=old, chosen=old)
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 1
+    assert "doesn't support choosing a post's picture" in capsys.readouterr().err
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first"]) == 1
+    assert "doesn't support choosing a post's picture" in capsys.readouterr().err
+
+
+def test_a_404_finding_the_post_is_not_mistaken_for_an_older_server(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    gone = _err(404, "Publishing is not available yet.")
+    patch_api(posts=gone)
+    assert cli.main(["blog", "picture", "--room", _GID, "hello"]) == 2
+    err = capsys.readouterr().err
+    assert "Publishing is not available yet." in err
+    assert "doesn't support choosing a post's picture" not in err
+    assert _api().sent("get_picture") == []
+
+
+def test_a_blog_refusal_on_a_picture_route_is_not_mistaken_for_an_older_server(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    off = _err(404, "Publishing is not available yet.")
+    patch_api(picture=off, chosen=off)
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 2
+    err = capsys.readouterr().err
+    assert "Publishing is not available yet." in err
+    assert "doesn't support choosing a post's picture" not in err
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-drawn"]) == 2
+    assert "Publishing is not available yet." in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("post", ["", "   "])
+def test_a_blank_post_names_nothing_and_changes_nothing(tmp_home, patch_api, capsys, post) -> None:
+    _login(tmp_home)
+    patch_api(posts={"posts": [{"id": _PID, "title": "Hello", "slug": "hello"}]})
+    assert cli.main(["blog", "picture", "--room", _GID, post, "--use-drawn"]) == 2
+    assert "name the post" in capsys.readouterr().err
+    assert _api().sent("set_picture") == []
+
+
+def test_an_agent_token_and_a_non_owner_are_refused(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(picture=_err(401, "Agent tokens can't do this."))
+    assert cli.main(["blog", "picture", "--room", _GID, _PID]) == 1
+    assert "need your own token, not an agent's" in capsys.readouterr().err
+    patch_api(chosen=_err(403, "Only an owner of this room can change its blog."))
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first"]) == 1
+    assert "Only an owner of this room" in capsys.readouterr().err
+
+
+def test_the_use_flags_are_mutually_exclusive(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first", "--use-drawn"])
+    assert exc.value.code == 2
+    assert "not allowed with" in capsys.readouterr().err
+
+
+def test_picture_json_is_the_servers_answer(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"picture": _picture()}
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["changed"] is True
+    patch_api(chosen=_refusal(422, "no_lead", "No opening image."))
+    assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first", "--json"]) == 1
+    error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])["error"]
+    assert error["message"] == "No opening image." and error["status"] == 422

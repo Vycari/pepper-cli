@@ -583,7 +583,8 @@ title is the note's name, and its text is the note's Markdown body, with no fron
   in the room and let an owner publish it. Publishing a note that is already a post updates that
   post rather than adding a second one.
 - On a room owner's own token, the `blog` commands in section 9 list the blog, stage a note (show
-  its check, save its address and summary, schedule it), publish it and withdraw a post.
+  its check, save its address and summary, schedule it), publish it, withdraw a post and show or
+  choose a post's picture.
   Publishing always runs the check first and shows what it found (links that become plain words,
   images left as they are, text Pepper wrote that nobody has read yet). Read it, or show it to the
   owner, before passing `--yes`: `--yes` says the owner read it.
@@ -592,7 +593,12 @@ title is the note's name, and its text is the note's Markdown body, with no fron
   published) and skip the titles already there. Create each note, then publish it with
   `--published-at` set to the original date, ISO 8601 with a time zone. The post's address takes
   that day, and no card goes into the room's comments, so an archive does not flood it. A date
-  works on a first publish only; a post keeps the date it was first published under.
+  works on a first publish only; a post keeps the date it was first published under. When the
+  original post had a hero image, put that image first in the note, before anything else, and
+  before the first publish: a post that opens with its own image uses it as its picture and
+  Pepper draws none. For a post already published with a drawn picture, put the image first,
+  publish again, then choose it with blog picture's `--use-first` flag (section 9), which
+  refuses a post that does not open with its own image.
 
 `pepper fortune` prints a short fortune. It is local, needs no token and calls no server, so
 any profile can run it; it is only for fun.
@@ -619,7 +625,9 @@ is changed. That covers:
   every other kind of artifact (images, links, files) are out of reach too.
 - `pepper --profile <name> blog list`, `pepper --profile <name> blog stage`,
   `pepper --profile <name> blog unschedule`, `pepper --profile <name> blog unstage`,
-  `pepper --profile <name> blog publish` and `pepper --profile <name> blog withdraw`: a room's
+  `pepper --profile <name> blog publish`, `pepper --profile <name> blog withdraw` and
+  `pepper --profile <name> blog picture` (show or choose a post's picture with `--use-image N`,
+  `--use-first` or `--use-drawn`): a room's
   blog, for a room owner on their own token. Each takes `--room <room>`; stage saves a post's
   `--slug` and `--summary` and schedules it with `--at`, and publish takes `--published-at` to
   date a first publish in the past. Publishing and withdrawing ask first, and need `--yes` without
