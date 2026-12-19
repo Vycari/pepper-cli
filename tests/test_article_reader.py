@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 
 import httpx
@@ -714,16 +715,36 @@ def test_a_private_address_on_a_later_hop_is_refused(web) -> None:
 
 
 class _RecordingTransport(httpx.HTTPTransport):
-    """An HTTPTransport stand-in that records requests instead of connecting."""
+    """An HTTPTransport stand-in that records requests instead of connecting.
 
-    def __init__(self, handler) -> None:
+    Fresh instances are created per pinned host (see ``_PinnedClient``), so the
+    handler and the instance registry live on the class, shared across them.
+    """
+
+    handler = staticmethod(
+        lambda req: httpx.Response(
+            200, text=PAGE, headers={"content-type": "text/html"}, request=req
+        )
+    )
+    instances: list[_RecordingTransport] = []
+
+    def __init__(self) -> None:
         super().__init__()
-        self.handler = handler
         self.requests: list[httpx.Request] = []
+        type(self).instances.append(self)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return self.handler(request)
+        return type(self).handler(request)
+
+    @classmethod
+    def all_requests(cls) -> list[httpx.Request]:
+        return [req for inst in cls.instances for req in inst.requests]
+
+    @classmethod
+    def reset(cls, handler) -> None:
+        cls.instances.clear()
+        cls.handler = staticmethod(handler)
 
 
 def test_the_connection_uses_the_validated_address_not_a_rebinding_answer(web, monkeypatch) -> None:
@@ -736,23 +757,25 @@ def test_the_connection_uses_the_validated_address_not_a_rebinding_answer(web, m
         return ["93.184.215.14"] if len(calls) == 1 else ["10.0.0.1"]
 
     monkeypatch.setattr(article_reader, "_resolve", resolving)
-    recording = _RecordingTransport(
+    _RecordingTransport.reset(
         lambda req: httpx.Response(
             200, text=PAGE, headers={"content-type": "text/html"}, request=req
         )
     )
-    monkeypatch.setattr(article_reader, "_transport", recording)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
     art = article_reader.fetch("https://rebind.example/a")
     assert art.error is None
     assert calls == ["rebind.example"]
-    (req,) = recording.requests
+    (req,) = _RecordingTransport.all_requests()
     assert req.url.host == "93.184.215.14"
     assert req.headers["host"] == "rebind.example"
     assert req.extensions["sni_hostname"] == "rebind.example"
 
 
 def test_a_redirect_hop_is_pinned_to_its_own_validated_address(web, monkeypatch) -> None:
-    """#387: each redirect hop resolves and pins its own host exactly once."""
+    """#387/Codex P1: each hop resolves and pins its own host exactly once, over
+    its own inner transport, so two hosts sharing one address never share a
+    pooled TLS connection."""
     calls: list[str] = []
 
     def resolving(host: str) -> list[str]:
@@ -768,23 +791,53 @@ def test_a_redirect_hop_is_pinned_to_its_own_validated_address(web, monkeypatch)
             )
         return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"}, request=req)
 
-    recording = _RecordingTransport(handler)
-    monkeypatch.setattr(article_reader, "_transport", recording)
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
     art = article_reader.fetch("https://first.example/a")
     assert art.error is None
     assert art.final_url == "https://second.example/story"
     assert calls == ["first.example", "second.example"]
-    assert [r.url.host for r in recording.requests] == ["93.184.215.14", "93.184.215.14"]
-    assert recording.requests[1].headers["host"] == "second.example"
-    assert recording.requests[1].extensions["sni_hostname"] == "second.example"
+    requests = _RecordingTransport.all_requests()
+    assert [r.url.host for r in requests] == ["93.184.215.14", "93.184.215.14"]
+    assert requests[1].headers["host"] == "second.example"
+    assert requests[1].extensions["sni_hostname"] == "second.example"
+    # One fresh inner transport per original hostname, despite the shared address.
+    assert len(_RecordingTransport.instances) == 3  # injected one plus one per pinned host
+
+
+def test_the_pin_transport_retries_the_next_validated_address(web, monkeypatch) -> None:
+    """Codex P2: when the first validated address refuses, the next validated
+    address for the same host is tried instead of failing the fetch."""
+    monkeypatch.setattr(
+        article_reader,
+        "_resolve",
+        lambda host: ["93.184.215.14", "93.184.215.15"],
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "93.184.215.14":
+            raise httpx.ConnectError("refused", request=req)
+        return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"}, request=req)
+
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://rebind.example/a")
+    assert art.error is None
+    assert [r.url.host for r in _RecordingTransport.all_requests()] == [
+        "93.184.215.14",
+        "93.184.215.15",
+    ]
 
 
 def test_a_resolver_past_the_deadline_is_cut_off(web, monkeypatch) -> None:
     """#416: resolution runs inside the overall deadline; a stalled resolver
-    gives the deadline error promptly and nothing is sent."""
+    gives the deadline error promptly, sends nothing, and its abandoned worker
+    is a daemon that cannot hold process shutdown."""
     monkeypatch.setattr(article_reader, "DEADLINE_SECONDS", 0.2)
+    idents: list[int] = []
 
     def slow(host: str) -> list[str]:
+        idents.append(threading.get_ident())
         time.sleep(2)
         return ["93.184.215.14"]
 
@@ -794,6 +847,8 @@ def test_a_resolver_past_the_deadline_is_cut_off(web, monkeypatch) -> None:
     assert time.monotonic() - started < 1.5
     assert art.error and "took longer than" in art.error
     assert web.seen == []
+    workers = [t for t in threading.enumerate() if t.ident == idents[0]]
+    assert workers and workers[0].daemon
 
 
 def test_pin_transport_replaces_only_the_url_host() -> None:
@@ -804,7 +859,7 @@ def test_pin_transport_replaces_only_the_url_host() -> None:
             seen.append(request)
             return httpx.Response(200, request=request)
 
-    transport = article_reader._PinTransport(Inner(), "example.com", "93.184.215.14")
+    transport = article_reader._PinTransport(Inner(), "example.com", ["93.184.215.14"])
     transport.handle_request(
         httpx.Request("GET", "https://example.com:8443/p?q=1", headers={"x": "1"})
     )

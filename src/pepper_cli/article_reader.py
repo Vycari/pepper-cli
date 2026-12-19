@@ -16,14 +16,16 @@ that will not read degrades to :attr:`Article.error`, one line.
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import dataclasses
 import ipaddress
 import json
+import queue
 import re
 import socket
+import threading
 import time
+from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any
 
@@ -94,21 +96,31 @@ def _resolve_bounded(host: str, deadline: float) -> list[str]:
     """``_resolve(host)`` bounded by the time remaining to ``deadline``.
 
     ``socket.getaddrinfo`` cannot be interrupted once running, so it runs on a
-    worker thread and the wait gives up at the deadline (:class:`_TooSlow`); the
-    abandoned thread finishes whenever the resolver returns and is never joined.
-    Resolution is part of the overall fetch deadline (#416), not a preliminary
-    that can stall past it.
+    daemon worker thread and the wait gives up at the deadline (:class:`_TooSlow`);
+    the abandoned thread finishes whenever the resolver returns and, being a
+    daemon, never holds process shutdown (an executor worker would be joined
+    by the interpreter at exit). Resolution is part of the overall fetch
+    deadline (#416), not a preliminary that can stall past it.
     """
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _TooSlow
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    box: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            box.put((True, _resolve(host)))
+        except BaseException as exc:  # delivered to the waiter below, re-raised there
+            box.put((False, exc))
+
+    threading.Thread(target=worker, daemon=True).start()
     try:
-        return executor.submit(_resolve, host).result(timeout=remaining)
-    except concurrent.futures.TimeoutError:
+        ok, value = box.get(timeout=remaining)
+    except queue.Empty:
         raise _TooSlow from None
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    if not ok:
+        raise value
+    return value
 
 
 def _is_public(address: str) -> bool:
@@ -123,12 +135,14 @@ def _has_credentials(url: httpx.URL) -> bool:
     return bool(url.username or url.password)
 
 
-def _refuse_non_public(request: httpx.Request, *, deadline: float, pinned: dict[str, str]) -> None:
+def _refuse_non_public(
+    request: httpx.Request, *, deadline: float, pinned: dict[str, list[str]]
+) -> None:
     """``httpx`` request hook, run for the first request and for every redirect.
 
     Resolves ``host`` inside the deadline, requires every address to be public,
-    and pins the first address for the transport: the connection then dials an
-    address that passed this check instead of resolving again (#387).
+    and pins the validated address list for the transport: the connection then
+    dials an address that passed this check instead of resolving again (#387).
     """
     host = request.url.host
     try:
@@ -137,22 +151,25 @@ def _refuse_non_public(request: httpx.Request, *, deadline: float, pinned: dict[
         raise httpx.ConnectError(f"could not resolve {host}", request=request) from exc
     if not addresses or not all(_is_public(a) for a in addresses):
         raise _NotPublic(host)
-    pinned[host] = addresses[0]
+    pinned[host] = list(addresses)
 
 
 class _PinTransport(httpx.BaseTransport):
-    """Connects to one pinned address instead of resolving its host again.
+    """Connects to pinned addresses instead of resolving its host again.
 
     Only the URL host is rewritten: the original host rides in the ``Host``
     header and the ``sni_hostname`` extension, so TLS SNI and certificate
-    verification still name the real host. Requests for any other host are
-    passed through untouched.
+    verification still name the real host. Each validated address is tried in
+    order, falling through on ``ConnectError`` (raised before any request
+    bytes are sent, during connect/TLS), so one unreachable answer does not
+    fail a hostname whose other answers work. Requests for any other host
+    are passed through untouched.
     """
 
-    def __init__(self, inner: httpx.BaseTransport, host: str, ip: str) -> None:
+    def __init__(self, inner: httpx.BaseTransport, host: str, addresses: list[str]) -> None:
         self._inner = inner
         self._host = host
-        self._ip = ip
+        self._addresses = addresses
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.host != self._host:
@@ -163,14 +180,21 @@ class _PinTransport(httpx.BaseTransport):
             if request.url.port is not None:
                 host_header += f":{request.url.port}"
             headers["host"] = host_header
-        pinned = httpx.Request(
-            request.method,
-            request.url.copy_with(host=self._ip),
-            headers=headers,
-            stream=request.stream,
-            extensions={**request.extensions, "sni_hostname": self._host},
-        )
-        return self._inner.handle_request(pinned)
+        last_error: httpx.ConnectError | None = None
+        for ip in self._addresses:
+            pinned = httpx.Request(
+                request.method,
+                request.url.copy_with(host=ip),
+                headers=headers,
+                stream=request.stream,
+                extensions={**request.extensions, "sni_hostname": self._host},
+            )
+            try:
+                return self._inner.handle_request(pinned)
+            except httpx.ConnectError as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error
 
 
 class _PinnedClient(httpx.Client):
@@ -180,23 +204,34 @@ class _PinnedClient(httpx.Client):
     environment proxy mount still wins untouched (the proxy resolves remotely;
     the request hook has still validated the hostname), and transports injected
     through ``_transport`` that are not ``httpx.HTTPTransport`` keep handling
-    their own routing (the mock transports in tests).
+    their own routing (the mock transports in tests). Every pinned host gets
+    its own inner transport from ``inner_factory``: httpcore pools connections
+    by the rewritten IP origin, so sharing one pool across hosts would let a
+    TLS connection established for one hostname be reused for another host
+    sharing its address, under the wrong certificate.
     """
 
-    def __init__(self, pinned: dict[str, str], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        pinned: dict[str, list[str]],
+        inner_factory: Callable[[], httpx.BaseTransport],
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self._pinned = pinned
-        self._pin_transports: dict[tuple[str, str], _PinTransport] = {}
+        self._inner_factory = inner_factory
+        self._pin_transports: dict[str, _PinTransport] = {}
 
     def _transport_for_url(self, url: httpx.URL) -> httpx.BaseTransport:
         transport = super()._transport_for_url(url)
-        ip = self._pinned.get(url.host)
-        if transport is not self._transport or ip is None:
+        addresses = self._pinned.get(url.host)
+        if transport is not self._transport or not addresses:
             return transport
-        key = (url.host, ip)
-        if key not in self._pin_transports:
-            self._pin_transports[key] = _PinTransport(self._transport, url.host, ip)
-        return self._pin_transports[key]
+        if url.host not in self._pin_transports:
+            self._pin_transports[url.host] = _PinTransport(
+                self._inner_factory(), url.host, addresses
+            )
+        return self._pin_transports[url.host]
 
 
 def _redirect_target(base: httpx.URL, location: str) -> str | None:
@@ -464,7 +499,7 @@ def fetch(url: str) -> Article:
         # header to a third-party site, which this reader never sends credentials to.
         if _has_credentials(httpx.URL(url)):
             raise _CredentialUrl
-        pinned: dict[str, str] = {}
+        pinned: dict[str, list[str]] = {}
 
         def refuse(request: httpx.Request) -> None:
             _refuse_non_public(request, deadline=deadline, pinned=pinned)
@@ -478,11 +513,19 @@ def fetch(url: str) -> Article:
                 "response": [_stash_redirect_location],
             },
         }
-        if _transport is None or isinstance(_transport, httpx.HTTPTransport):
-            # Real network path: pin the validated address (see _PinnedClient). An
-            # injected non-HTTPTransport (tests) keeps handling its own routing.
-            client_cm: httpx.Client = _PinnedClient(pinned, transport=_transport, **client_kwargs)
+        if _transport is None:
+            # Real network path: pin validated addresses (see _PinnedClient), each
+            # host over its own fresh inner transport so TLS pools never mix hosts.
+            client_cm: httpx.Client = _PinnedClient(pinned, httpx.HTTPTransport, **client_kwargs)
+        elif isinstance(_transport, httpx.HTTPTransport):
+            # An injected HTTPTransport (tests): pinning wraps fresh instances of
+            # its class per host; the injected instance itself is never used.
+            client_cm = _PinnedClient(
+                pinned, type(_transport), transport=_transport, **client_kwargs
+            )
         else:
+            # Any other injected transport (the mock transports in tests) keeps
+            # handling its own routing; the hook above still validates every hop.
             client_cm = httpx.Client(transport=_transport, **client_kwargs)
         with client_cm as client:
             current = url
