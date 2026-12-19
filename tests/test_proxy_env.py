@@ -224,14 +224,20 @@ def test_a_concurrent_client_build_never_observes_the_probe_environment(monkeypa
 
     first = threading.Thread(target=diagnose)
     first.start()
-    assert entered.wait(timeout=5)  # probe in progress: environment swapped, lock held
     second = threading.Thread(target=build_other)
-    second.start()
-    second.join(timeout=1.0)
-    assert second.is_alive()  # serialized: cannot build against the swapped environment
-    release.set()
-    first.join(timeout=10)
-    second.join(timeout=10)
+    try:
+        assert entered.wait(timeout=5)  # probe in progress: environment swapped, lock held
+        second.start()
+        second.join(timeout=1.0)
+        assert second.is_alive()  # serialized: cannot build against the swapped environment
+    finally:
+        # Always release a blocked probe and reap both workers, even on assertion
+        # failure, so its swapped environment and held lock cannot leak into
+        # whatever test runs next.
+        release.set()
+        first.join(timeout=10)
+        if second.ident is not None:
+            second.join(timeout=10)
     assert not first.is_alive() and not second.is_alive()
     assert isinstance(diagnosed.get("error"), api_client.ProxyEnvironmentError)
     # The restored environment still holds the bad entry, so the second build fails
@@ -291,14 +297,17 @@ def test_the_update_checker_waits_for_the_probe_lock(monkeypatch):
 
     first = threading.Thread(target=diagnose)
     first.start()
-    assert entered.wait(timeout=5)
     second = threading.Thread(target=check)
-    second.start()
-    second.join(timeout=1.0)
-    assert second.is_alive()  # serialized behind the probe lock
-    release.set()
-    first.join(timeout=10)
-    second.join(timeout=10)
+    try:
+        assert entered.wait(timeout=5)
+        second.start()
+        second.join(timeout=1.0)
+        assert second.is_alive()  # serialized behind the probe lock
+    finally:
+        release.set()
+        first.join(timeout=10)
+        if second.ident is not None:
+            second.join(timeout=10)
     assert not first.is_alive() and not second.is_alive()
     assert isinstance(diagnosed.get("error"), api_client.ProxyEnvironmentError)
     # Restored bad environment: the checker fails closed to None, never a request
