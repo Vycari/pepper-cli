@@ -5,7 +5,9 @@ plain third-party GET: a browser-like ``User-Agent``, a per-read timeout and an 
 deadline, a redirect cap and a byte cap (a page cut at the cap is reported as truncated,
 never presented as complete), only to public internet addresses (a feed item's link
 is third-party text, so a link or redirect to loopback, a private network or a link-local
-metadata address is refused before anything is sent), and never the Pepper token, cookies or
+metadata address is refused before anything is sent, each connection dials an address
+that passed that check instead of resolving again, and DNS resolution itself runs
+inside the overall deadline), and never the Pepper token, cookies or
 any other credential, including username or password user information in the link itself or
 in a redirect (the client is built here, apart from the API client). Parsing is the
 stdlib ``html.parser``: no new dependency, and no attempt at JavaScript or paywalls; a page
@@ -14,6 +16,7 @@ that will not read degrades to :attr:`Article.error`, one line.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import dataclasses
 import ipaddress
@@ -87,6 +90,27 @@ def _resolve(host: str) -> list[str]:
     ]
 
 
+def _resolve_bounded(host: str, deadline: float) -> list[str]:
+    """``_resolve(host)`` bounded by the time remaining to ``deadline``.
+
+    ``socket.getaddrinfo`` cannot be interrupted once running, so it runs on a
+    worker thread and the wait gives up at the deadline (:class:`_TooSlow`); the
+    abandoned thread finishes whenever the resolver returns and is never joined.
+    Resolution is part of the overall fetch deadline (#416), not a preliminary
+    that can stall past it.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _TooSlow
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        return executor.submit(_resolve, host).result(timeout=remaining)
+    except concurrent.futures.TimeoutError:
+        raise _TooSlow from None
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 def _is_public(address: str) -> bool:
     ip = ipaddress.ip_address(address.split("%", 1)[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -99,15 +123,80 @@ def _has_credentials(url: httpx.URL) -> bool:
     return bool(url.username or url.password)
 
 
-def _refuse_non_public(request: httpx.Request) -> None:
-    """``httpx`` request hook, run for the first request and for every redirect."""
+def _refuse_non_public(request: httpx.Request, *, deadline: float, pinned: dict[str, str]) -> None:
+    """``httpx`` request hook, run for the first request and for every redirect.
+
+    Resolves ``host`` inside the deadline, requires every address to be public,
+    and pins the first address for the transport: the connection then dials an
+    address that passed this check instead of resolving again (#387).
+    """
     host = request.url.host
     try:
-        addresses = _resolve(host)
+        addresses = _resolve_bounded(host, deadline)
     except (OSError, UnicodeError) as exc:
         raise httpx.ConnectError(f"could not resolve {host}", request=request) from exc
     if not addresses or not all(_is_public(a) for a in addresses):
         raise _NotPublic(host)
+    pinned[host] = addresses[0]
+
+
+class _PinTransport(httpx.BaseTransport):
+    """Connects to one pinned address instead of resolving its host again.
+
+    Only the URL host is rewritten: the original host rides in the ``Host``
+    header and the ``sni_hostname`` extension, so TLS SNI and certificate
+    verification still name the real host. Requests for any other host are
+    passed through untouched.
+    """
+
+    def __init__(self, inner: httpx.BaseTransport, host: str, ip: str) -> None:
+        self._inner = inner
+        self._host = host
+        self._ip = ip
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host != self._host:
+            return self._inner.handle_request(request)
+        headers = httpx.Headers(request.headers)
+        if "host" not in headers:
+            host_header = f"[{request.url.host}]" if ":" in request.url.host else request.url.host
+            if request.url.port is not None:
+                host_header += f":{request.url.port}"
+            headers["host"] = host_header
+        pinned = httpx.Request(
+            request.method,
+            request.url.copy_with(host=self._ip),
+            headers=headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": self._host},
+        )
+        return self._inner.handle_request(pinned)
+
+
+class _PinnedClient(httpx.Client):
+    """An ``httpx.Client`` that dials pinned addresses for validated hosts.
+
+    Pinning applies only when the default transport would be selected: an
+    environment proxy mount still wins untouched (the proxy resolves remotely;
+    the request hook has still validated the hostname), and transports injected
+    through ``_transport`` that are not ``httpx.HTTPTransport`` keep handling
+    their own routing (the mock transports in tests).
+    """
+
+    def __init__(self, pinned: dict[str, str], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._pinned = pinned
+        self._pin_transports: dict[tuple[str, str], _PinTransport] = {}
+
+    def _transport_for_url(self, url: httpx.URL) -> httpx.BaseTransport:
+        transport = super()._transport_for_url(url)
+        ip = self._pinned.get(url.host)
+        if transport is not self._transport or ip is None:
+            return transport
+        key = (url.host, ip)
+        if key not in self._pin_transports:
+            self._pin_transports[key] = _PinTransport(self._transport, url.host, ip)
+        return self._pin_transports[key]
 
 
 def _redirect_target(base: httpx.URL, location: str) -> str | None:
@@ -375,16 +464,27 @@ def fetch(url: str) -> Article:
         # header to a third-party site, which this reader never sends credentials to.
         if _has_credentials(httpx.URL(url)):
             raise _CredentialUrl
-        with httpx.Client(
-            follow_redirects=False,
-            timeout=TIMEOUT_SECONDS,
-            headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.5"},
-            transport=_transport,
-            event_hooks={
-                "request": [_refuse_non_public],
+        pinned: dict[str, str] = {}
+
+        def refuse(request: httpx.Request) -> None:
+            _refuse_non_public(request, deadline=deadline, pinned=pinned)
+
+        client_kwargs: dict[str, Any] = {
+            "follow_redirects": False,
+            "timeout": TIMEOUT_SECONDS,
+            "headers": {"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.5"},
+            "event_hooks": {
+                "request": [refuse],
                 "response": [_stash_redirect_location],
             },
-        ) as client:
+        }
+        if _transport is None or isinstance(_transport, httpx.HTTPTransport):
+            # Real network path: pin the validated address (see _PinnedClient). An
+            # injected non-HTTPTransport (tests) keeps handling its own routing.
+            client_cm: httpx.Client = _PinnedClient(pinned, transport=_transport, **client_kwargs)
+        else:
+            client_cm = httpx.Client(transport=_transport, **client_kwargs)
+        with client_cm as client:
             current = url
             # Redirects are followed here, not by httpx: httpx reads every redirect response's
             # body in full, outside the byte cap and the deadline. A redirect is read for its
@@ -397,7 +497,11 @@ def fetch(url: str) -> Article:
                 with client.stream("GET", current, timeout=min(TIMEOUT_SECONDS, remaining)) as resp:
                     if resp.status_code in _REDIRECT_STATUSES:
                         location = resp.extensions.get("pepper_redirect_location", "").strip()
-                        target = _redirect_target(resp.url, location) if location else None
+                        # Resolve against the pre-pin URL: resp.url may already carry
+                        # the pinned IP, and a relative redirect must keep the hostname.
+                        target = (
+                            _redirect_target(httpx.URL(current), location) if location else None
+                        )
                         if target is None:
                             art.error = (
                                 "the site redirected without a usable Location header; "
@@ -413,7 +517,7 @@ def fetch(url: str) -> Article:
                             raise _InsecureRedirect
                         current = target
                         continue
-                    art.final_url = str(resp.url)
+                    art.final_url = current
                     if resp.status_code >= 400:
                         why = _REFUSED.get(resp.status_code, f"answered {resp.status_code}")
                         art.error = f"the site {why}; open the link in a browser"

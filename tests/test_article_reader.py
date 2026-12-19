@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 
 import httpx
 import pytest
@@ -495,7 +496,7 @@ def test_peek_at_the_exact_cap_is_skipped_once_the_deadline_has_passed(web, monk
     web.state["handler"] = lambda req: httpx.Response(
         200, content=gen(), headers={"content-type": "text/html"}
     )
-    clock = iter([0.0, 0.0, 100.0])
+    clock = iter([0.0, 0.0, 0.0, 100.0])
     monkeypatch.setattr(article_reader.time, "monotonic", lambda: next(clock))
     art = article_reader.fetch("https://big.example/")
     assert art.error is None
@@ -710,6 +711,112 @@ def test_a_private_address_on_a_later_hop_is_refused(web) -> None:
     art = article_reader.fetch("https://news.example/a")
     assert art.error and "inner.example" in art.error
     assert [r.url.host for r in web.seen] == ["news.example"]
+
+
+class _RecordingTransport(httpx.HTTPTransport):
+    """An HTTPTransport stand-in that records requests instead of connecting."""
+
+    def __init__(self, handler) -> None:
+        super().__init__()
+        self.handler = handler
+        self.requests: list[httpx.Request] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.handler(request)
+
+
+def test_the_connection_uses_the_validated_address_not_a_rebinding_answer(web, monkeypatch) -> None:
+    """#387: resolution happens once (for validation); the connection dials that
+    pinned address even though a second lookup would answer a private address."""
+    calls: list[str] = []
+
+    def resolving(host: str) -> list[str]:
+        calls.append(host)
+        return ["93.184.215.14"] if len(calls) == 1 else ["10.0.0.1"]
+
+    monkeypatch.setattr(article_reader, "_resolve", resolving)
+    recording = _RecordingTransport(
+        lambda req: httpx.Response(
+            200, text=PAGE, headers={"content-type": "text/html"}, request=req
+        )
+    )
+    monkeypatch.setattr(article_reader, "_transport", recording)
+    art = article_reader.fetch("https://rebind.example/a")
+    assert art.error is None
+    assert calls == ["rebind.example"]
+    (req,) = recording.requests
+    assert req.url.host == "93.184.215.14"
+    assert req.headers["host"] == "rebind.example"
+    assert req.extensions["sni_hostname"] == "rebind.example"
+
+
+def test_a_redirect_hop_is_pinned_to_its_own_validated_address(web, monkeypatch) -> None:
+    """#387: each redirect hop resolves and pins its own host exactly once."""
+    calls: list[str] = []
+
+    def resolving(host: str) -> list[str]:
+        calls.append(host)
+        return ["93.184.215.14"] if calls.count(host) == 1 else ["10.0.0.1"]
+
+    monkeypatch.setattr(article_reader, "_resolve", resolving)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/a":
+            return httpx.Response(
+                302, headers={"location": "https://second.example/story"}, request=req
+            )
+        return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"}, request=req)
+
+    recording = _RecordingTransport(handler)
+    monkeypatch.setattr(article_reader, "_transport", recording)
+    art = article_reader.fetch("https://first.example/a")
+    assert art.error is None
+    assert art.final_url == "https://second.example/story"
+    assert calls == ["first.example", "second.example"]
+    assert [r.url.host for r in recording.requests] == ["93.184.215.14", "93.184.215.14"]
+    assert recording.requests[1].headers["host"] == "second.example"
+    assert recording.requests[1].extensions["sni_hostname"] == "second.example"
+
+
+def test_a_resolver_past_the_deadline_is_cut_off(web, monkeypatch) -> None:
+    """#416: resolution runs inside the overall deadline; a stalled resolver
+    gives the deadline error promptly and nothing is sent."""
+    monkeypatch.setattr(article_reader, "DEADLINE_SECONDS", 0.2)
+
+    def slow(host: str) -> list[str]:
+        time.sleep(2)
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(article_reader, "_resolve", slow)
+    started = time.monotonic()
+    art = article_reader.fetch("https://slow.example/")
+    assert time.monotonic() - started < 1.5
+    assert art.error and "took longer than" in art.error
+    assert web.seen == []
+
+
+def test_pin_transport_replaces_only_the_url_host() -> None:
+    seen: list[httpx.Request] = []
+
+    class Inner(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, request=request)
+
+    transport = article_reader._PinTransport(Inner(), "example.com", "93.184.215.14")
+    transport.handle_request(
+        httpx.Request("GET", "https://example.com:8443/p?q=1", headers={"x": "1"})
+    )
+    (sent,) = seen
+    assert str(sent.url) == "https://93.184.215.14:8443/p?q=1"
+    assert sent.headers["host"] == "example.com:8443"
+    assert sent.headers["x"] == "1"
+    assert sent.extensions["sni_hostname"] == "example.com"
+
+    transport.handle_request(httpx.Request("GET", "https://other.example/"))
+    assert seen[1].url.host == "other.example"
+    assert "sni_hostname" not in seen[1].extensions
 
 
 def test_the_deadline_covers_every_hop(web, monkeypatch) -> None:
