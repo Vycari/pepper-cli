@@ -164,17 +164,28 @@ class _PinTransport(httpx.BaseTransport):
 
     Only the URL host is rewritten: the original host rides in the ``Host``
     header and the ``sni_hostname`` extension, so TLS SNI and certificate
-    verification still name the real host. Each validated address is tried in
-    order, falling through on ``ConnectError`` (raised before any request
+    verification still name the real host. Addresses are read live from the
+    shared ``pinned`` map on every request, so a later hop back to this host
+    dials the addresses that hop validated, not a stale list. Each address is
+    tried in order with its timeout capped by the time remaining to the fetch
+    deadline, falling through on connect failures (raised before any request
     bytes are sent, during connect/TLS), so one unreachable answer does not
-    fail a hostname whose other answers work. Requests for any other host
-    are passed through untouched.
+    fail a hostname whose other answers work; at the deadline the retry raises
+    :class:`_TooSlow` instead of starting another dial. Requests for any other
+    host are passed through untouched.
     """
 
-    def __init__(self, inner: httpx.BaseTransport, host: str, addresses: list[str]) -> None:
+    def __init__(
+        self,
+        inner: httpx.BaseTransport,
+        host: str,
+        pinned: dict[str, list[str]],
+        deadline: float,
+    ) -> None:
         self._inner = inner
         self._host = host
-        self._addresses = addresses
+        self._pinned = pinned
+        self._deadline = deadline
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.raw_host.decode("ascii") != self._host:
@@ -187,21 +198,34 @@ class _PinTransport(httpx.BaseTransport):
             if request.url.port is not None:
                 host_header += f":{request.url.port}"
             headers["host"] = host_header
-        last_error: httpx.ConnectError | None = None
-        for ip in self._addresses:
+        last_error: httpx.HTTPError | None = None
+        for ip in self._pinned.get(self._host, []):
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise _TooSlow
+            extensions = {**request.extensions, "sni_hostname": self._host}
+            timeout_ext = request.extensions.get("timeout")
+            if isinstance(timeout_ext, dict):
+                extensions["timeout"] = {
+                    key: min(value, remaining) if isinstance(value, (int, float)) else value
+                    for key, value in timeout_ext.items()
+                }
             pinned = httpx.Request(
                 request.method,
                 request.url.copy_with(host=ip),
                 headers=headers,
                 stream=request.stream,
-                extensions={**request.extensions, "sni_hostname": self._host},
+                extensions=extensions,
             )
             try:
                 return self._inner.handle_request(pinned)
-            except httpx.ConnectError as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 last_error = exc
         assert last_error is not None
         raise last_error
+
+    def close(self) -> None:
+        self._inner.close()
 
 
 class _PinnedClient(httpx.Client):
@@ -222,22 +246,44 @@ class _PinnedClient(httpx.Client):
         self,
         pinned: dict[str, list[str]],
         inner_factory: Callable[[], httpx.BaseTransport],
+        *,
+        deadline: float,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self._pinned = pinned
         self._inner_factory = inner_factory
+        self._deadline = deadline
         self._pin_transports: dict[str, _PinTransport] = {}
+        self._pins_closed = False
 
     def _transport_for_url(self, url: httpx.URL) -> httpx.BaseTransport:
         transport = super()._transport_for_url(url)
         host = url.raw_host.decode("ascii")
-        addresses = self._pinned.get(host)
-        if transport is not self._transport or not addresses:
+        if transport is not self._transport or host not in self._pinned:
             return transport
         if host not in self._pin_transports:
-            self._pin_transports[host] = _PinTransport(self._inner_factory(), host, addresses)
+            self._pin_transports[host] = _PinTransport(
+                self._inner_factory(), host, self._pinned, self._deadline
+            )
         return self._pin_transports[host]
+
+    def _close_pins(self) -> None:
+        if self._pins_closed:
+            return
+        self._pins_closed = True
+        for transport in self._pin_transports.values():
+            transport.close()
+
+    def close(self) -> None:
+        self._close_pins()
+        super().close()
+
+    def __exit__(self, exc_type=None, exc_value=None, traceback=None) -> None:
+        # httpx's __exit__ closes the default transport and mounts directly,
+        # bypassing close(), so the per-host pin transports need this too.
+        self._close_pins()
+        super().__exit__(exc_type, exc_value, traceback)
 
 
 def _redirect_target(base: httpx.URL, location: str) -> str | None:
@@ -508,7 +554,22 @@ def fetch(url: str) -> Article:
         pinned: dict[str, list[str]] = {}
 
         def refuse(request: httpx.Request) -> None:
+            nonlocal cut_short
             _refuse_non_public(request, deadline=deadline, pinned=pinned)
+            # Resolution consumed part of this hop's budget after httpx froze the
+            # per-request timeout: deduct it now so the request cannot overrun the
+            # deadline, and let the timeout wording follow the same budget.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _TooSlow
+            timeout_ext = request.extensions.get("timeout")
+            if isinstance(timeout_ext, dict):
+                request.extensions["timeout"] = {
+                    key: min(value, remaining) if isinstance(value, (int, float)) else value
+                    for key, value in timeout_ext.items()
+                }
+            if remaining < TIMEOUT_SECONDS:
+                cut_short = True
 
         client_kwargs: dict[str, Any] = {
             "follow_redirects": False,
@@ -522,12 +583,14 @@ def fetch(url: str) -> Article:
         if _transport is None:
             # Real network path: pin validated addresses (see _PinnedClient), each
             # host over its own fresh inner transport so TLS pools never mix hosts.
-            client_cm: httpx.Client = _PinnedClient(pinned, httpx.HTTPTransport, **client_kwargs)
+            client_cm: httpx.Client = _PinnedClient(
+                pinned, httpx.HTTPTransport, deadline=deadline, **client_kwargs
+            )
         elif isinstance(_transport, httpx.HTTPTransport):
             # An injected HTTPTransport (tests): pinning wraps fresh instances of
             # its class per host; the injected instance itself is never used.
             client_cm = _PinnedClient(
-                pinned, type(_transport), transport=_transport, **client_kwargs
+                pinned, type(_transport), deadline=deadline, transport=_transport, **client_kwargs
             )
         else:
             # Any other injected transport (the mock transports in tests) keeps

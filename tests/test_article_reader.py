@@ -497,7 +497,7 @@ def test_peek_at_the_exact_cap_is_skipped_once_the_deadline_has_passed(web, monk
     web.state["handler"] = lambda req: httpx.Response(
         200, content=gen(), headers={"content-type": "text/html"}
     )
-    clock = iter([0.0, 0.0, 0.0, 100.0])
+    clock = iter([0.0, 0.0, 0.0, 0.0, 100.0])
     monkeypatch.setattr(article_reader.time, "monotonic", lambda: next(clock))
     art = article_reader.fetch("https://big.example/")
     assert art.error is None
@@ -731,7 +731,16 @@ class _RecordingTransport(httpx.HTTPTransport):
     def __init__(self) -> None:
         super().__init__()
         self.requests: list[httpx.Request] = []
+        self.closed = False
         type(self).instances.append(self)
+
+    def close(self) -> None:
+        self.closed = True
+        super().close()
+
+    def __exit__(self, *exc: object) -> None:
+        self.closed = True
+        super().__exit__(*exc)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -859,7 +868,9 @@ def test_pin_transport_replaces_only_the_url_host() -> None:
             seen.append(request)
             return httpx.Response(200, request=request)
 
-    transport = article_reader._PinTransport(Inner(), "example.com", ["93.184.215.14"])
+    transport = article_reader._PinTransport(
+        Inner(), "example.com", {"example.com": ["93.184.215.14"]}, time.monotonic() + 60
+    )
     transport.handle_request(
         httpx.Request("GET", "https://example.com:8443/p?q=1", headers={"x": "1"})
     )
@@ -899,6 +910,120 @@ def test_an_idna_host_pins_and_presents_its_ascii_form(web, monkeypatch) -> None
         assert req.url.host == "93.184.215.14"
         assert req.headers["host"] == "xn--strae-oqa.de"
         assert req.extensions["sni_hostname"] == "xn--strae-oqa.de"
+
+
+def test_the_pin_transport_retries_after_a_connect_timeout(web, monkeypatch) -> None:
+    """VR-e2b9ae33: ConnectTimeout is a TimeoutException, not a ConnectError, and
+    must still fall through to the next validated address."""
+    monkeypatch.setattr(
+        article_reader,
+        "_resolve",
+        lambda host: ["93.184.215.14", "93.184.215.15"],
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "93.184.215.14":
+            raise httpx.ConnectTimeout("timed out", request=req)
+        return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"}, request=req)
+
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://rebind.example/a")
+    assert art.error is None
+    assert [r.url.host for r in _RecordingTransport.all_requests()] == [
+        "93.184.215.14",
+        "93.184.215.15",
+    ]
+
+
+def test_the_retry_loop_stops_at_the_fetch_deadline(web, monkeypatch) -> None:
+    """VR-53295767: retries share the one overall deadline; once it is spent no
+    further address is dialed and the deadline error surfaces."""
+    clock = [0.0]
+    monkeypatch.setattr(article_reader.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        article_reader,
+        "_resolve",
+        lambda host: ["93.184.215.11", "93.184.215.12", "93.184.215.13", "93.184.215.14"],
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        clock[0] += 15.0
+        raise httpx.ConnectError("failed", request=req)
+
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://slow.example/")
+    assert art.error and "took longer than 45 seconds" in art.error
+    assert len(_RecordingTransport.all_requests()) == 3
+
+
+def test_dns_time_is_deducted_from_the_hop_timeout(web, monkeypatch) -> None:
+    """VR-17b3dc75: slow DNS eats the hop budget, so the request timeout shrinks
+    to what remains and a stall is reported against the overall deadline."""
+    clock = [0.0]
+    monkeypatch.setattr(article_reader.time, "monotonic", lambda: clock[0])
+
+    def resolving(host: str) -> list[str]:
+        clock[0] += 40.0
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(article_reader, "_resolve", resolving)
+    seen_read: list[float] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_read.append(req.extensions["timeout"]["read"])
+        raise httpx.ReadTimeout("stalled", request=req)
+
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://slow.example/")
+    assert art.error and "took longer than 45 seconds" in art.error
+    assert seen_read == [5.0]
+
+
+def test_pinned_transports_are_closed_when_the_client_closes(web, monkeypatch) -> None:
+    """VR-a09cf5d6: per-host inner transports are closed on client exit, not left
+    holding keep-alive sockets until garbage collection."""
+    _RecordingTransport.reset(
+        lambda req: httpx.Response(
+            200, text=PAGE, headers={"content-type": "text/html"}, request=req
+        )
+    )
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://rebind.example/a")
+    assert art.error is None
+    assert len(_RecordingTransport.instances) >= 2
+    assert all(inst.closed for inst in _RecordingTransport.instances)
+
+
+def test_a_revisited_host_uses_freshly_validated_addresses(web, monkeypatch) -> None:
+    """VR-1800218a: a same-host redirect hop re-resolves in the hook and dials the
+    newly validated address, not the first hop's cached list."""
+    calls: list[str] = []
+
+    def resolving(host: str) -> list[str]:
+        calls.append(host)
+        return ["93.184.215.14"] if len(calls) == 1 else ["93.184.215.15"]
+
+    monkeypatch.setattr(article_reader, "_resolve", resolving)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/start":
+            return httpx.Response(302, headers={"location": "/next"}, request=req)
+        if req.url.host == "93.184.215.14":
+            raise httpx.ConnectError("stale address", request=req)
+        return httpx.Response(200, text=PAGE, headers={"content-type": "text/html"}, request=req)
+
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://example.com/start")
+    assert art.error is None
+    assert calls == ["example.com", "example.com"]
+    assert [r.url.host for r in _RecordingTransport.all_requests()] == [
+        "93.184.215.14",
+        "93.184.215.15",
+    ]
 
 
 def test_the_deadline_covers_every_hop(web, monkeypatch) -> None:
