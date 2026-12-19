@@ -10579,9 +10579,11 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
             return 2
         if not _blog_kind_kept(check, args):
             return 2
+        # A republish keeps its kind (checked just above), so nothing about the kind is saved.
+        kind = None if check.get("republish") else args.kind
         changes = {
             key: value
-            for key, value in (("slug", args.slug), ("summary", args.summary), ("kind", args.kind))
+            for key, value in (("slug", args.slug), ("summary", args.summary), ("kind", kind))
             if value is not None
         }
         if changes:
@@ -10601,6 +10603,16 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
                 render.info(line, soft_wrap=True)
         if check.get("refusal"):
             _emit_error(args, "conflict", str(check["refusal"]), status=409)
+            return 1
+        if kind is not None and check.get("kind") != kind:
+            # The kind is fixed at first publish, so a stage that does not read back as the kind
+            # asked for (another owner changed it, or a server that does not save it) stops here.
+            _emit_error(
+                args,
+                "conflict",
+                f"the saved stage does not say {kind}; nothing was published. Run it again.",
+                status=409,
+            )
             return 1
         source = check.get("source")
         if not isinstance(source, str) or not source:
@@ -10696,7 +10708,8 @@ def cmd_blog_pages(args: argparse.Namespace) -> int:
     def run(api: api_client.ApiClient) -> int:
         group_id = _need_group(api, args.room, args=args)
         payload = api.list_blog_pages(group_id)
-        names = args.order or ([args.show] if args.show else [args.hide] if args.hide else [])
+        given = args.show if args.show is not None else args.hide
+        names = args.order or ([given] if given is not None else [])
         if names:
             pages = payload.get("pages")
             rows = pages if isinstance(pages, list) else []
@@ -10709,7 +10722,9 @@ def cmd_blog_pages(args: argparse.Namespace) -> int:
             if args.order:
                 payload = api.order_blog_pages(group_id, ids)
             else:
-                payload = api.set_blog_page_navigation(group_id, ids[0], shown=bool(args.show))
+                payload = api.set_blog_page_navigation(
+                    group_id, ids[0], shown=args.show is not None
+                )
 
         def human() -> None:
             for line in blog_view.pages_lines(payload):
@@ -10738,12 +10753,19 @@ def _resolve_blog_post(
     by_id = [p for p in rows if str(p.get("id")) == value]
     if by_id:
         return by_id[0]
-    wanted = value.casefold()
+    wanted = value.strip().casefold()
+    # An empty name names nothing, rather than every row with an empty field.
     found = [
         p
         for p in rows
-        if wanted in (str(p.get("title") or "").casefold(), str(p.get("slug") or "").casefold())
-        or wanted == str(p.get("address") or "").casefold()
+        if wanted
+        and (
+            wanted in (str(p.get("title") or "").casefold(), str(p.get("slug") or "").casefold())
+            # The listing prints a page's ``url`` (``/blog/<room>/about``), and a page's address
+            # is written ``/about``: either names it.
+            or wanted.lstrip("/") == str(p.get("slug") or "").casefold()
+            or wanted in (str(p.get(k) or "").casefold() for k in ("address", "url"))
+        )
     ]
     if len(found) == 1:
         return found[0]

@@ -1384,6 +1384,7 @@ def test_publish_a_republished_page_keeps_its_kind_and_sends_none(tmp_home, patc
     patch_api(check=_check(republish=True, kind="page"))
     assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"]) == 0
     api = _api()
+    assert api.sent("update_stage") == []
     assert api.sent("publish")[0][3]["kind"] is None
 
 
@@ -1519,3 +1520,39 @@ def test_pages_rollout_off_is_the_servers_404(tmp_home, patch_api, capsys) -> No
     patch_api(pages=_err(404, "Not Found"))
     assert cli.main(["blog", "pages", "--room", _GID]) == 2
     assert "Not Found" in capsys.readouterr().err
+
+
+def test_publish_page_stops_when_the_stage_does_not_read_back_as_a_page(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    # Another owner changed the stage, or the server did not save the kind.
+    for check in (_check(kind="post"), _check()):
+        patch_api(updated={**_stage(), "check": check})
+        rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"])
+        assert rc == 1
+        assert "nothing was published" in capsys.readouterr().err
+        assert _api().sent("publish") == []
+
+
+@pytest.mark.parametrize("flag", ["--show", "--hide"])
+def test_pages_show_or_hide_an_empty_name_exits_2(tmp_home, patch_api, capsys, flag) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "pages", "--room", _GID, flag, ""]) == 2
+    assert _api().sent("page_navigation") == []
+
+
+def test_pages_order_an_empty_name_matches_nothing(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(pages={"pages": [_PAGES["pages"][0]]})
+    assert cli.main(["blog", "pages", "--room", _GID, "--order", ""]) == 2
+    assert _api().sent("order_pages") == []
+
+
+@pytest.mark.parametrize("name", [f"/blog/{_GID}/about", "/about", "about", "ABOUT"])
+def test_pages_take_the_address_the_listing_prints(tmp_home, patch_api, name) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "pages", "--room", _GID, "--hide", name]) == 0
+    assert _api().sent("page_navigation")[0][2:] == (_PG1, False)
