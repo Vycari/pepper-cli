@@ -2030,6 +2030,120 @@ def test_messages_post_refuses_a_room_outside_room_and_a_bare_on_behalf_of(monke
     assert not [r for r in fake.requests if r.method == "POST"], "nothing reached the server"
 
 
+def test_messages_post_refuses_a_mention_that_is_not_a_person_id_uuid(monkeypatch):
+    # The contract types each mentions item as format uuid (#423), so a display
+    # name or any other non-UUID string is refused locally instead of being
+    # sent for the server to reject.
+    fake = _Fake(_CONNECTED)
+    out: dict = {}
+
+    def script(s: _Session) -> None:
+        out["name"] = s.call(
+            "messages_post",
+            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "mentions": ["bob"]},
+        )
+        out["mixed"] = s.call(
+            "messages_post",
+            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "mentions": [_BOB, "bob"]},
+        )
+        out["upper"] = s.call(
+            "messages_post",
+            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "mentions": [_BOB.upper()]},
+        )
+        out["empty"] = s.call(
+            "messages_post",
+            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "mentions": []},
+        )
+
+    run_channel(monkeypatch, fake, script=script)
+
+    for outcome in (out["name"], out["mixed"]):
+        assert outcome[1]  # is_error
+        assert "mentions must be person ids (UUIDs)" in outcome[0]
+    assert not out["upper"][1]
+    assert not out["empty"][1]
+    posts = [r for r in fake.requests if r.method == "POST"]
+    assert len(posts) == 2, "only the two valid calls reached the server"
+    assert json.loads(posts[0].content)["mentions"] == [_BOB.upper()]
+    assert "mentions" not in json.loads(posts[1].content), "an empty list stays omitted"
+
+
+def test_messages_post_sends_a_long_mention_list_without_an_invented_cap(monkeypatch):
+    # The contract sets no maxItems on mentions (unlike attachment_ids beside
+    # it), so the count is not bounded locally either (#423).
+    fake = _Fake(_CONNECTED)
+    out: dict = {}
+    many = [f"00000000-0000-0000-0000-{i:012d}" for i in range(25)]
+
+    def script(s: _Session) -> None:
+        out["post"] = s.call(
+            "messages_post",
+            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "mentions": many},
+        )
+
+    run_channel(monkeypatch, fake, script=script)
+
+    assert not out["post"][1]
+    (post,) = [r for r in fake.requests if r.method == "POST"]
+    assert json.loads(post.content)["mentions"] == many
+
+
+def test_messages_post_refuses_a_supplied_idempotency_key_it_cannot_send(monkeypatch):
+    # The pepper-v1-api contract caps Idempotency-Key at 255 characters
+    # (#424, VR-e5afa0b5) and a header value cannot start or end with
+    # whitespace (VR-db811f80). A key that is over the cap, padded, cannot
+    # travel as a header at all (non-ASCII, controls), or is empty or not a
+    # string is refused before anything is sent; a key at exactly the cap is
+    # honoured unchanged.
+    fake = _Fake(_CONNECTED)
+    out: dict = {}
+
+    def script(s: _Session) -> None:
+        for label, key in [
+            ("empty", ""),
+            ("blank", "   "),
+            ("type", 7),
+            ("cr", "a\rb"),
+            ("lf", "a\nb"),
+            ("nul", "a\x00b"),
+            ("del", "a\x7fb"),
+            ("nonascii", "café"),
+            ("lead-space", " retry-1"),
+            ("trail-space", "retry-1 "),
+            ("lead-tab", "\tretry-1"),
+            ("trail-tab", "retry-1\t"),
+            ("just-over", "k" * 256),
+            ("huge", "k" * 512),
+        ]:
+            out[label] = s.call(
+                "messages_post",
+                {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "idempotency_key": key},
+            )
+        out["at-cap"] = s.call(
+            "messages_post",
+            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "idempotency_key": "k" * 255},
+        )
+
+    run_channel(monkeypatch, fake, script=script)
+
+    assert "cannot be empty" in out["empty"][0] and out["empty"][1]
+    assert "cannot be empty" in out["blank"][0] and out["blank"][1]
+    assert "must be a string" in out["type"][0] and out["type"][1]
+    for label in ("cr", "lf", "nul", "del", "nonascii"):
+        assert out[label][1], label
+        assert "ASCII text without control characters" in out[label][0], label
+    for label in ("lead-space", "trail-space", "lead-tab", "trail-tab"):
+        assert out[label][1], label
+        assert "cannot start or end with whitespace" in out[label][0], label
+    for label in ("just-over", "huge"):
+        assert out[label][1], label
+        assert "longer than 255 characters" in out[label][0], label
+    assert not out["at-cap"][1]
+    posts = [r for r in fake.requests if r.method == "POST"]
+    assert len(posts) == 1, "only the at-cap plain key reached the server"
+    assert posts[0].headers["Idempotency-Key"] == "k" * 255
+
+
 _TRAVERSAL = f"../../{_OTHER_ROOM}/topics/{_TOPIC}"
 
 
