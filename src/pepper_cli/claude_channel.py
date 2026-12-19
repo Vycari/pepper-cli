@@ -1067,8 +1067,9 @@ TOOLS = [
             },
             "idempotency_key": {
                 **_STR,
-                "description": "Non-empty ASCII text without control characters; it is sent as "
-                "a header. With reply_to, defaults to claude-channel:<reply_to>:<hash of "
+                "description": "Non-empty ASCII text without control characters, at most 255 "
+                "characters and no leading or trailing whitespace; it is sent as a header. "
+                "With reply_to, defaults to claude-channel:<reply_to>:<hash of "
                 "the post>, so retrying the same reply with the same arguments posts once and a "
                 "different reply to the same message posts too; without reply_to, defaults to a "
                 "fresh random key per call. To make any other retry post once, pass your own key "
@@ -1206,13 +1207,19 @@ def _uuid(args: dict[str, Any], name: str) -> str:
     return value
 
 
+#: The pepper-v1-api contract caps ``Idempotency-Key`` at 255 characters (forwarded to groups).
+#: The vendored OpenAPI snapshot omits ``maxLength`` on the header parameter, so this number
+#: comes from that cross-service contract, not from the snapshot (VR-e5afa0b5).
+IDEMPOTENCY_KEY_MAX_LENGTH = 255
+
+
 def _can_go_in_a_header(value: str) -> bool:
     """True if ``value`` can travel as an HTTP header value through httpx.
 
-    The contract types ``Idempotency-Key`` as a plain string with no length or
-    pattern constraint, so this bounds no length. What a header cannot carry
-    at all is what it refuses: non-ASCII text (httpx encodes headers as
-    ASCII), C0 controls other than tab, and DEL.
+    What a header cannot carry at all is what this refuses: non-ASCII text
+    (httpx encodes headers as ASCII), C0 controls other than tab, and DEL.
+    Length and leading or trailing whitespace are separate rules the caller
+    checks (VR-db811f80, VR-e5afa0b5).
     """
     return value.isascii() and all(char == "\t" or " " <= char < "\x7f" for char in value)
 
@@ -1309,6 +1316,13 @@ class ChannelTools:
         reply_to = _text(args, "reply_to")
         on_behalf_of = _text(args, "on_behalf_of")
         key = _text(args, "idempotency_key")
+        if key is not None and key != key.strip():
+            raise ToolError("idempotency_key cannot start or end with whitespace; nothing was sent")
+        if key is not None and len(key) > IDEMPOTENCY_KEY_MAX_LENGTH:
+            raise ToolError(
+                f"idempotency_key is longer than {IDEMPOTENCY_KEY_MAX_LENGTH} characters; "
+                "nothing was sent"
+            )
         if key is not None and not _can_go_in_a_header(key):
             raise ToolError(
                 "idempotency_key must be ASCII text without control characters "

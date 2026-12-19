@@ -2089,11 +2089,12 @@ def test_messages_post_sends_a_long_mention_list_without_an_invented_cap(monkeyp
 
 
 def test_messages_post_refuses_a_supplied_idempotency_key_it_cannot_send(monkeypatch):
-    # The contract types Idempotency-Key as a plain string with no length or
-    # pattern constraint (#424), so no length cap is invented here. A value
-    # that cannot travel as a header at all (non-ASCII, controls) or is empty
-    # or not a string is refused before anything is sent, and a long plain
-    # key is honoured unchanged.
+    # The pepper-v1-api contract caps Idempotency-Key at 255 characters
+    # (#424, VR-e5afa0b5) and a header value cannot start or end with
+    # whitespace (VR-db811f80). A key that is over the cap, padded, cannot
+    # travel as a header at all (non-ASCII, controls), or is empty or not a
+    # string is refused before anything is sent; a key at exactly the cap is
+    # honoured unchanged.
     fake = _Fake(_CONNECTED)
     out: dict = {}
 
@@ -2107,14 +2108,20 @@ def test_messages_post_refuses_a_supplied_idempotency_key_it_cannot_send(monkeyp
             ("nul", "a\x00b"),
             ("del", "a\x7fb"),
             ("nonascii", "café"),
+            ("lead-space", " retry-1"),
+            ("trail-space", "retry-1 "),
+            ("lead-tab", "\tretry-1"),
+            ("trail-tab", "retry-1\t"),
+            ("just-over", "k" * 256),
+            ("huge", "k" * 512),
         ]:
             out[label] = s.call(
                 "messages_post",
                 {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "idempotency_key": key},
             )
-        out["long"] = s.call(
+        out["at-cap"] = s.call(
             "messages_post",
-            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "idempotency_key": "k" * 512},
+            {"room_id": _ROOM, "topic_id": _TOPIC, "text": "x", "idempotency_key": "k" * 255},
         )
 
     run_channel(monkeypatch, fake, script=script)
@@ -2125,10 +2132,16 @@ def test_messages_post_refuses_a_supplied_idempotency_key_it_cannot_send(monkeyp
     for label in ("cr", "lf", "nul", "del", "nonascii"):
         assert out[label][1], label
         assert "ASCII text without control characters" in out[label][0], label
-    assert not out["long"][1]
+    for label in ("lead-space", "trail-space", "lead-tab", "trail-tab"):
+        assert out[label][1], label
+        assert "cannot start or end with whitespace" in out[label][0], label
+    for label in ("just-over", "huge"):
+        assert out[label][1], label
+        assert "longer than 255 characters" in out[label][0], label
+    assert not out["at-cap"][1]
     posts = [r for r in fake.requests if r.method == "POST"]
-    assert len(posts) == 1, "only the long plain key reached the server"
-    assert posts[0].headers["Idempotency-Key"] == "k" * 512
+    assert len(posts) == 1, "only the at-cap plain key reached the server"
+    assert posts[0].headers["Idempotency-Key"] == "k" * 255
 
 
 _TRAVERSAL = f"../../{_OTHER_ROOM}/topics/{_TOPIC}"
