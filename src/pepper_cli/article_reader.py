@@ -707,9 +707,15 @@ def fetch(url: str) -> Article:
         art.error = f"too many redirects (more than {MAX_REDIRECTS})"
         return art
     except httpx.TimeoutException:
+        # cut_short covers hops the DNS hook shortened. The deadline check
+        # covers body reads: resp.iter_bytes() runs after _PinTransport has
+        # returned headers, so a stall there raises outside its translation,
+        # but the read timeout it expires on was shortened to the remaining
+        # budget and therefore fires at the overall deadline (VR-e03a4695).
+        at_deadline = cut_short or time.monotonic() >= deadline
         art.error = (
             f"the site took longer than {DEADLINE_SECONDS:.0f} seconds to send the page"
-            if cut_short
+            if at_deadline
             else f"the site did not answer within {TIMEOUT_SECONDS:.0f} seconds"
         )
         return art

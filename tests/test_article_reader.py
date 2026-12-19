@@ -1136,6 +1136,49 @@ def test_the_last_address_timing_out_at_the_deadline_reports_the_deadline(
     ]
 
 
+def test_a_body_stall_past_the_deadline_after_retries_reports_the_deadline(
+    web, monkeypatch
+) -> None:
+    """VR-e03a4695 round 4: the first address burns most of the budget, the
+    second sends headers then stalls mid-body. The ReadTimeout surfaces from
+    resp.iter_bytes(), after _PinTransport has returned, on the read timeout
+    shortened to the remaining budget; the error must still name the 45
+    second deadline, not the 15 second per-request timeout."""
+    clock = [0.0]
+    monkeypatch.setattr(article_reader.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        article_reader,
+        "_resolve",
+        lambda host: ["93.184.215.14", "93.184.215.15"],
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "93.184.215.14":
+            clock[0] += 35.0
+            raise httpx.ConnectError("dropped", request=req)
+
+        def stalled_body():
+            clock[0] += 10.0  # shortened read expires exactly at t=45
+            raise httpx.ReadTimeout("stalled", request=req)
+            yield  # pragma: no cover - turns this into a generator
+
+        return httpx.Response(
+            200,
+            content=stalled_body(),
+            headers={"content-type": "text/html"},
+            request=req,
+        )
+
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://slow.example/")
+    assert art.error and "took longer than 45 seconds" in art.error
+    assert [r.url.host for r in _RecordingTransport.all_requests()] == [
+        "93.184.215.14",
+        "93.184.215.15",
+    ]
+
+
 def test_dns_time_is_deducted_from_the_hop_timeout(web, monkeypatch) -> None:
     """VR-17b3dc75: slow DNS eats the hop budget, so the request timeout shrinks
     to what remains and a stall is reported against the overall deadline."""
