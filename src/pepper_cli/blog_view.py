@@ -24,8 +24,9 @@ def check_lines(check: dict[str, Any], *, with_address: bool = True) -> list[str
     (:func:`stage_lines`) follow: the stage's are the ones a publish would use.
     """
     title = sanitize_line(str(check.get("title") or "(untitled)"))
-    kind = "Republish" if check.get("republish") else "First publish"
-    lines = [f"{kind}: {title}"]
+    verb = "Republish" if check.get("republish") else "First publish"
+    what = " as a page" if check.get("kind") == "page" else ""
+    lines = [f"{verb}{what}: {title}"]
     if with_address:
         lines.append(f"Address: {sanitize_line(str(check.get('slug') or ''))}")
         summary = sanitize_line(str(check.get("summary") or ""))
@@ -117,6 +118,10 @@ def posts_lines(payload: dict[str, Any]) -> list[str]:
         address = sanitize_line(str(post.get("address") or post.get("slug") or "")) or "\u2014"
         when = sanitize_line(str(post.get("published_at") or ""))
         tags = []
+        if post.get("kind") == "page":
+            tags.append(
+                "page" if post.get("nav_position") is not None else "page, not in navigation"
+            )
         if post.get("withdrawn"):
             tags.append("withdrawn")
         if post.get("edited_since"):
@@ -140,6 +145,34 @@ def posts_lines(payload: dict[str, Any]) -> list[str]:
             title = sanitize_line(str(row.get("title") or "(untitled)"))
             lines.append(f"  {title}  {sanitize_line(str(row.get('note_id') or ''))}")
     return lines or ["No posts yet."]
+
+
+def pages_lines(payload: dict[str, Any]) -> list[str]:
+    """The blog's pages as the server listed them: those in the navigation numbered in order,
+    then those taken out of it."""
+    pages = payload.get("pages")
+    rows = [p for p in pages if isinstance(p, dict)] if isinstance(pages, list) else []
+    shown = [p for p in rows if p.get("in_navigation")]
+    hidden = [p for p in rows if not p.get("in_navigation")]
+    lines: list[str] = []
+
+    def line(page: dict[str, Any], lead: str) -> None:
+        title = sanitize_line(str(page.get("title") or "(untitled)"))
+        address = sanitize_line(str(page.get("url") or page.get("slug") or "")) or "\u2014"
+        lines.append(f"{lead}{title}  {address}")
+        page_id = sanitize_line(str(page.get("id") or ""))
+        if page_id:
+            lines.append(f"     id {page_id}")
+
+    if shown:
+        lines.append("In the navigation:")
+        for number, page in enumerate(shown, start=1):
+            line(page, f"  {number}. ")
+    if hidden:
+        lines.append("Not in the navigation:")
+        for page in hidden:
+            line(page, "  -  ")
+    return lines or ["No pages yet. Publish one with `pepper blog publish NOTE --page`."]
 
 
 _SOURCES = {
@@ -241,7 +274,7 @@ def withdrawn_lines(result: dict[str, Any]) -> list[str]:
 def published_lines(result: dict[str, Any]) -> list[str]:
     """The result of a publish: the address, and whether it was a first publish."""
     verb = "Republished" if result.get("republished") else "Published"
-    lines = [f"{verb}."]
+    lines = [f"{verb} as a page." if result.get("kind") == "page" else f"{verb}."]
     # The server names the full addresses (``public_url`` only while the blog is public);
     # ``url`` is the bare path, shown only by a server too old to send them.
     if result.get("public_url"):

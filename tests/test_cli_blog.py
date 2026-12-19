@@ -101,6 +101,45 @@ _POSTS = {
 }
 
 
+_PG1 = "00000000-0000-0000-0000-0000000000a1"
+_PG2 = "00000000-0000-0000-0000-0000000000a2"
+_PG3 = "00000000-0000-0000-0000-0000000000a3"
+_PAGES = {
+    "pages": [
+        {
+            "id": _PG1,
+            "note_id": None,
+            "slug": "about",
+            "title": "About",
+            "url": f"/blog/{_GID}/about",
+            "nav_position": 1,
+            "in_navigation": True,
+            "published_at": "2026-12-18T10:00:00+00:00",
+        },
+        {
+            "id": _PG2,
+            "note_id": None,
+            "slug": "gemini-scribe",
+            "title": "Gemini Scribe",
+            "url": f"/blog/{_GID}/gemini-scribe",
+            "nav_position": 2,
+            "in_navigation": True,
+            "published_at": "2026-12-18T11:00:00+00:00",
+        },
+        {
+            "id": _PG3,
+            "note_id": None,
+            "slug": "colophon",
+            "title": "Colophon",
+            "url": f"/blog/{_GID}/colophon",
+            "nav_position": None,
+            "in_navigation": False,
+            "published_at": "2026-12-18T12:00:00+00:00",
+        },
+    ]
+}
+
+
 class _FakeBlogApi:
     instances: list[_FakeBlogApi] = []
 
@@ -166,6 +205,18 @@ class _FakeBlogApi:
         self.calls.append(("set_picture", group_id, post_id, use, image))
         return self._result("chosen")
 
+    def list_blog_pages(self, group_id):
+        self.calls.append(("list_pages", group_id))
+        return self._result("pages")
+
+    def order_blog_pages(self, group_id, ids):
+        self.calls.append(("order_pages", group_id, ids))
+        return self._result("pages_after")
+
+    def set_blog_page_navigation(self, group_id, page_id, *, shown):
+        self.calls.append(("page_navigation", group_id, page_id, shown))
+        return self._result("pages_after")
+
     def publish_blog_note(self, group_id, note_id, **kwargs):
         self.calls.append(("publish", group_id, note_id, kwargs))
         return self._result("publish")
@@ -185,6 +236,8 @@ def patch_api(monkeypatch):
         canned.setdefault("updated", _SCHEDULED)
         canned.setdefault("deleted", None)
         canned.setdefault("posts", _POSTS)
+        canned.setdefault("pages", _PAGES)
+        canned.setdefault("pages_after", _PAGES)
         canned.setdefault("withdrawn", {"post_id": _PID, "already": False, "card": "posted"})
         canned.setdefault("picture", {"picture": _picture()})
         canned.setdefault("chosen", {"picture": _picture(source="picked"), "changed": True})
@@ -525,6 +578,7 @@ def test_publish_yes_checks_then_publishes_with_the_source(tmp_home, patch_api, 
         "slug": None,
         "summary": "",  # what was shown: none, so readers get an excerpt
         "published_at": None,
+        "kind": None,
     }
 
 
@@ -1276,3 +1330,316 @@ def test_picture_json_is_the_servers_answer(tmp_home, patch_api, capsys) -> None
     assert cli.main(["blog", "picture", "--room", _GID, _PID, "--use-first", "--json"]) == 1
     error = json.loads(capsys.readouterr().err.strip().splitlines()[-1])["error"]
     assert error["message"] == "No opening image." and error["status"] == 422
+
+
+# ---------------------------------------------------------------------------
+# pages: --page / --post, and ``blog pages``
+
+
+def test_publish_page_stages_the_kind_first_and_publishes_the_kind_it_showed(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    staged = {
+        **_stage(slug="about"),
+        "kind": "page",
+        "address": "about",
+        "check": _check(kind="page", slug="about"),
+    }
+    patch_api(updated=staged)
+    rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page", "--slug", "about"])
+    assert rc == 0
+    api = _api()
+    assert [c[0] for c in api.calls] == ["get_stage", "update_stage", "get_stage", "publish"]
+    assert api.sent("update_stage")[0][3] == {"slug": "about", "kind": "page"}
+    captured = capsys.readouterr()
+    assert "First publish as a page: Hello World" in captured.err
+    assert "Address: about" in captured.err
+    sent = api.sent("publish")[0][3]
+    assert sent["kind"] == "page"
+    assert sent["slug"] == "about"
+
+
+def test_publish_sends_a_page_kind_saved_on_the_stage(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(stage={**_stage(slug="about"), "kind": "page"}, check=_check(kind="page"))
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes"]) == 0
+    assert _api().sent("publish")[0][3]["kind"] == "page"
+
+
+def test_publish_post_undoes_a_saved_page(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(
+        check=_check(kind="page"),
+        updated={**_stage(), "kind": "post", "check": _check(kind="post")},
+    )
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--post"]) == 0
+    api = _api()
+    assert api.sent("update_stage")[0][3] == {"kind": "post"}
+    assert api.sent("publish")[0][3]["kind"] == "post"
+
+
+def test_publish_a_republished_page_keeps_its_kind_and_sends_none(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(republish=True, kind="page"))
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"]) == 0
+    api = _api()
+    assert api.sent("update_stage") == []
+    assert api.sent("publish")[0][3]["kind"] is None
+
+
+def test_publish_cannot_turn_a_published_post_into_a_page(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(republish=True, kind="post"))
+    rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"])
+    assert rc == 2
+    assert "published as a post" in capsys.readouterr().err
+    assert [c[0] for c in _api().calls] == ["get_stage"]
+
+
+def test_publish_page_and_post_together_is_a_usage_error(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["blog", "publish", "--room", _GID, _NID, "--page", "--post"])
+    assert exc.value.code == 2
+
+
+def test_publish_page_asks_about_a_page(tmp_home, patch_api, monkeypatch) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(kind="page"))
+    asked = _tty(monkeypatch, "n")
+    assert cli.main(["blog", "publish", "--room", _GID, _NID]) == 0
+    assert "as a page" in asked[0]
+    assert _api().sent("publish") == []
+
+
+def test_published_page_says_so(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(kind="page"), publish={**_PUBLISHED, "kind": "page"})
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes"]) == 0
+    assert "Published as a page." in capsys.readouterr().out
+
+
+def test_stage_page_saves_the_kind(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--page"]) == 0
+    assert _api().sent("update_stage")[0][3] == {"kind": "page"}
+
+
+def test_stage_page_at_saves_the_kind_before_the_preview(tmp_home, patch_api, monkeypatch) -> None:
+    _login(tmp_home)
+    patch_api(
+        updated={**_SCHEDULED, "kind": "page", "check": _check(kind="page")},
+    )
+    asked = _tty(monkeypatch, "y")
+    when = "2026-11-21 09:00"
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--page", "--at", when]) == 0
+    updates = [c[3] for c in _api().sent("update_stage")]
+    assert updates[0] == {"kind": "page"}
+    assert updates[1] == {"kind": "page", "publish_at": when, "acknowledge": True}
+    assert "this page" in asked[0]
+
+
+def test_list_marks_pages(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    posts = {
+        "posts": [
+            {**_POSTS["posts"][0], "kind": "page", "nav_position": 1, "slug": "about"},
+            {**_POSTS["posts"][1], "kind": "page", "nav_position": None},
+        ],
+        "unpublished": [],
+    }
+    patch_api(posts=posts)
+    assert cli.main(["blog", "list", "--room", _GID]) == 0
+    out = capsys.readouterr().out
+    assert "[page, note edited since]" in out
+    assert "page, not in navigation" in out
+
+
+def test_pages_lists_the_navigation_then_the_hidden(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "pages", "--room", _GID]) == 0
+    out = capsys.readouterr().out
+    assert out.index("In the navigation:") < out.index("1. About")
+    assert out.index("1. About") < out.index("2. Gemini Scribe")
+    assert out.index("2. Gemini Scribe") < out.index("Not in the navigation:")
+    assert out.index("Not in the navigation:") < out.index("Colophon")
+    assert f"/blog/{_GID}/about" in out
+    assert [c[0] for c in _api().calls] == ["list_pages"]
+
+
+def test_pages_none_yet(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(pages={"pages": []})
+    assert cli.main(["blog", "pages", "--room", _GID]) == 0
+    assert "No pages yet" in capsys.readouterr().out
+
+
+def test_pages_json_prints_the_servers_answer(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "pages", "--room", _GID, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == _PAGES
+
+
+def test_pages_order_resolves_names_and_prints_the_new_list(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    after = {"pages": [_PAGES["pages"][1], _PAGES["pages"][0], _PAGES["pages"][2]]}
+    patch_api(pages_after=after)
+    rc = cli.main(["blog", "pages", "--room", _GID, "--order", "gemini-scribe", "About"])
+    assert rc == 0
+    assert _api().sent("order_pages")[0][2] == [_PG2, _PG1]
+    out = capsys.readouterr().out
+    assert "1. Gemini Scribe" in out
+    assert "2. About" in out
+
+
+def test_pages_hide_and_show(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "pages", "--room", _GID, "--hide", _PG1]) == 0
+    assert _api().sent("page_navigation")[0][2:] == (_PG1, False)
+    assert cli.main(["blog", "pages", "--room", _GID, "--show", "Colophon"]) == 0
+    assert _api().sent("page_navigation")[0][2:] == (_PG3, True)
+
+
+def test_pages_unknown_page_exits_2_and_changes_nothing(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api()
+    rc = cli.main(["blog", "pages", "--room", _GID, "--order", "About", "nowhere"])
+    assert rc == 2
+    assert "no page 'nowhere'" in capsys.readouterr().err
+    assert _api().sent("order_pages") == []
+
+
+def test_pages_rollout_off_is_the_servers_404(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(pages=_err(404, "Not Found"))
+    assert cli.main(["blog", "pages", "--room", _GID]) == 2
+    assert "Not Found" in capsys.readouterr().err
+
+
+def test_publish_page_stops_when_the_stage_does_not_read_back_as_a_page(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    # Another owner changed the stage, or the server did not save the kind.
+    for check in (_check(kind="post"), _check()):
+        patch_api(updated={**_stage(), "check": check})
+        rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"])
+        assert rc == 1
+        assert "nothing was published" in capsys.readouterr().err
+        assert _api().sent("publish") == []
+
+
+@pytest.mark.parametrize("flag", ["--show", "--hide"])
+def test_pages_show_or_hide_an_empty_name_exits_2(tmp_home, patch_api, capsys, flag) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "pages", "--room", _GID, flag, ""]) == 2
+    assert _api().sent("page_navigation") == []
+
+
+def test_pages_order_an_empty_name_matches_nothing(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(pages={"pages": [_PAGES["pages"][0]]})
+    assert cli.main(["blog", "pages", "--room", _GID, "--order", ""]) == 2
+    assert _api().sent("order_pages") == []
+
+
+@pytest.mark.parametrize("name", [f"/blog/{_GID}/about", "/about", "about", "ABOUT"])
+def test_pages_take_the_address_the_listing_prints(tmp_home, patch_api, name) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "pages", "--room", _GID, "--hide", name]) == 0
+    assert _api().sent("page_navigation")[0][2:] == (_PG1, False)
+
+
+def test_publish_page_on_a_republish_with_no_kind_named_is_refused(tmp_home, patch_api, capsys):
+    _login(tmp_home)
+    # A server that names no kind has only posts.
+    patch_api(check=_check(republish=True))
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"]) == 2
+    assert "published as a post" in capsys.readouterr().err
+    assert _api().sent("publish") == []
+
+
+def test_stage_at_page_stops_when_the_stage_does_not_read_back_as_a_page(
+    tmp_home, patch_api, monkeypatch, capsys
+) -> None:
+    _login(tmp_home)
+    for check in (_check(kind="post"), _check()):
+        patch_api(updated={**_SCHEDULED, "check": check})
+        _tty(monkeypatch, "y")
+        rc = cli.main(["blog", "stage", "--room", _GID, _NID, "--page", "--at", "2026-11-21 09:00"])
+        assert rc == 1
+        assert "nothing was published or scheduled" in capsys.readouterr().err
+        updates = [c[3] for c in _api().sent("update_stage")]
+        assert updates == [{"kind": "page"}]  # the kind was saved; no time was
+
+
+def test_stage_at_pins_the_kind_the_preview_showed(tmp_home, patch_api, monkeypatch) -> None:
+    _login(tmp_home)
+    patch_api(updated={**_SCHEDULED, "check": _check(kind="page")})
+    _tty(monkeypatch, "y")
+    when = "2026-11-21 09:00"
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--slug", "about", "--at", when]) == 0
+    assert _api().sent("update_stage")[-1][3] == {
+        "slug": "about",
+        "kind": "page",
+        "publish_at": when,
+        "acknowledge": True,
+    }
+
+
+def test_stage_at_page_on_a_published_post_is_refused(tmp_home, patch_api, monkeypatch) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(republish=True, kind="post"))
+    _tty(monkeypatch, "y")
+    rc = cli.main(["blog", "stage", "--room", _GID, _NID, "--page", "--at", "2026-11-21 09:00"])
+    assert rc == 2
+    assert _api().sent("update_stage") == []
+
+
+@pytest.mark.parametrize("name", ["/", "//", " "])
+def test_pages_a_slash_only_name_matches_nothing(tmp_home, patch_api, name) -> None:
+    _login(tmp_home)
+    patch_api(pages={"pages": [{**_PAGES["pages"][0], "slug": ""}]})
+    assert cli.main(["blog", "pages", "--room", _GID, "--hide", name]) == 2
+    assert _api().sent("page_navigation") == []
+
+
+def test_pages_match_a_title_with_spaces_around_it(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(pages={"pages": [{**_PAGES["pages"][0], "title": " About "}]})
+    assert cli.main(["blog", "pages", "--room", _GID, "--hide", " About "]) == 0
+    assert _api().sent("page_navigation")[0][2:] == (_PG1, False)
+
+
+def test_stage_page_on_a_published_post_is_refused_before_saving(tmp_home, patch_api, capsys):
+    _login(tmp_home)
+    patch_api(check=_check(republish=True, kind="post"))
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--page"]) == 2
+    assert "published as a post" in capsys.readouterr().err
+    assert _api().sent("update_stage") == []
+
+
+def test_publish_page_stops_when_the_note_was_published_as_a_post_meanwhile(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    patch_api(updated={**_stage(), "check": _check(republish=True, kind="post")})
+    rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"])
+    assert rc == 2
+    assert "published as a post" in capsys.readouterr().err
+    assert _api().sent("publish") == []
+
+
+def test_withdraw_matches_a_slash_only_title(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(posts={"posts": [{**_POSTS["posts"][0], "title": "/", "slug": "root"}]})
+    assert cli.main(["blog", "withdraw", "--room", _GID, "/", "--yes"]) == 0
+    assert _api().sent("withdraw") == [("withdraw", _GID, _PID)]
