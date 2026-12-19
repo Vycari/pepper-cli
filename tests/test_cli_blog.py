@@ -1597,11 +1597,11 @@ def test_stage_at_pins_the_kind_the_preview_showed(tmp_home, patch_api, monkeypa
 
 def test_stage_at_page_on_a_published_post_is_refused(tmp_home, patch_api, monkeypatch) -> None:
     _login(tmp_home)
-    patch_api(updated={**_SCHEDULED, "check": _check(republish=True, kind="post")})
+    patch_api(check=_check(republish=True, kind="post"))
     _tty(monkeypatch, "y")
     rc = cli.main(["blog", "stage", "--room", _GID, _NID, "--page", "--at", "2026-11-21 09:00"])
     assert rc == 2
-    assert all("publish_at" not in c[3] for c in _api().sent("update_stage"))
+    assert _api().sent("update_stage") == []
 
 
 @pytest.mark.parametrize("name", ["/", "//", " "])
@@ -1617,3 +1617,29 @@ def test_pages_match_a_title_with_spaces_around_it(tmp_home, patch_api) -> None:
     patch_api(pages={"pages": [{**_PAGES["pages"][0], "title": " About "}]})
     assert cli.main(["blog", "pages", "--room", _GID, "--hide", " About "]) == 0
     assert _api().sent("page_navigation")[0][2:] == (_PG1, False)
+
+
+def test_stage_page_on_a_published_post_is_refused_before_saving(tmp_home, patch_api, capsys):
+    _login(tmp_home)
+    patch_api(check=_check(republish=True, kind="post"))
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--page"]) == 2
+    assert "published as a post" in capsys.readouterr().err
+    assert _api().sent("update_stage") == []
+
+
+def test_publish_page_stops_when_the_note_was_published_as_a_post_meanwhile(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    patch_api(updated={**_stage(), "check": _check(republish=True, kind="post")})
+    rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"])
+    assert rc == 2
+    assert "published as a post" in capsys.readouterr().err
+    assert _api().sent("publish") == []
+
+
+def test_withdraw_matches_a_slash_only_title(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(posts={"posts": [{**_POSTS["posts"][0], "title": "/", "slug": "root"}]})
+    assert cli.main(["blog", "withdraw", "--room", _GID, "/", "--yes"]) == 0
+    assert _api().sent("withdraw") == [("withdraw", _GID, _PID)]

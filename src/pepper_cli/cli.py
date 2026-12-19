@@ -10481,9 +10481,16 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
         target = _blog_note(api, args)
         if target is None:
             return 2
-        # With --at the stage is read below, after any slug or summary is saved, at that time.
-        stage: dict[str, Any] = api.get_blog_stage(*target) if args.at is None else {}
+        # With --at the stage is read below, after any slug or summary is saved, at that time; with
+        # --page/--post it is read first too, so a published note of the other kind is refused
+        # before anything is saved.
+        read_first = args.at is None or args.kind is not None
+        stage: dict[str, Any] = api.get_blog_stage(*target) if read_first else {}
         check = stage.get("check")
+        if args.kind is not None and not _blog_kind_kept(
+            check if isinstance(check, dict) else {}, args
+        ):
+            return 2
         if not changes:
             if _json_mode(args):
                 _emit(stage, args, lambda: None)
@@ -10622,6 +10629,9 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
             if not isinstance(check, dict):
                 _emit_error(args, "server", "the server's stage carried no check to publish")
                 return 1
+            # Published meanwhile (by another owner, or its schedule) as the other kind: stop.
+            if not _blog_kind_kept(check, args):
+                return 2
         if not _json_mode(args):
             for line in blog_view.check_lines(check, with_address=False):
                 render.info(line, soft_wrap=True)
@@ -10780,9 +10790,10 @@ def _resolve_blog_post(
     def names(p: dict[str, Any]) -> bool:
         fields = {k: str(p.get(k) or "").strip().casefold() for k in ("title", "slug")}
         links = [str(p.get(k) or "").casefold() for k in ("address", "url")]
-        return wanted in fields.values() or bare == fields["slug"] or wanted in links
+        slug = bool(bare) and bare == fields["slug"]
+        return wanted in fields.values() or slug or wanted in links
 
-    found = [p for p in rows if bare and names(p)]
+    found = [p for p in rows if wanted and names(p)]
     if len(found) == 1:
         return found[0]
     if found:
