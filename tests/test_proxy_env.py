@@ -16,7 +16,7 @@ import threading
 import httpx
 import pytest
 
-from pepper_cli import api_client, cli, credentials
+from pepper_cli import _version, api_client, cli, credentials
 from pepper_cli.secret import SecretStr
 
 #: ``NO_PROXY`` values ``httpx`` cannot parse.
@@ -51,6 +51,17 @@ def _require_rejected(monkeypatch, **env: str) -> None:
 
 # ---------------------------------------------------------------------------
 # NO_PROXY entries that cannot be parsed stop the command; they are never skipped
+
+
+def _proxy_snapshot() -> dict[str, str]:
+    """The proxy variables keyed by upper-cased name.
+
+    Windows stores one case-insensitive variable per name (``os.environ.get`` folds
+    case, ``items()`` yields the stored upper-case key), so snapshots must key by
+    upper-case name or the same variable reads as two different entries.
+    """
+    names = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    return {key.upper(): value for key, value in os.environ.items() if key.upper() in names}
 
 
 def _env_names() -> set[str]:
@@ -173,11 +184,7 @@ def test_a_concurrent_client_build_never_observes_the_probe_environment(monkeypa
     _require_rejected(monkeypatch, NO_PROXY=_BAD_ENTRY)
     monkeypatch.setenv("NO_PROXY", f"{_BAD_ENTRY},localhost")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
-    before = {
-        key: value
-        for key, value in os.environ.items()
-        if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
-    }
+    before = _proxy_snapshot()
     entered = threading.Event()
     release = threading.Event()
     real_builds = api_client._client_builds
@@ -195,8 +202,7 @@ def test_a_concurrent_client_build_never_observes_the_probe_environment(monkeypa
     seen_by_thread: dict[int, list[dict[str, str | None]]] = {}
 
     def recording_client(*args, **kwargs):
-        snapshot = {key: os.environ.get(key) for key in ("NO_PROXY", "no_proxy", "HTTPS_PROXY")}
-        seen_by_thread.setdefault(threading.get_ident(), []).append(snapshot)
+        seen_by_thread.setdefault(threading.get_ident(), []).append(_proxy_snapshot())
         return real_client(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "Client", recording_client)
@@ -231,24 +237,76 @@ def test_a_concurrent_client_build_never_observes_the_probe_environment(monkeypa
     # The restored environment still holds the bad entry, so the second build fails
     # the same way rather than silently succeeding against the probe's values.
     assert isinstance(built.get("error"), api_client.ProxyEnvironmentError)
-    after = {
-        key: value
-        for key, value in os.environ.items()
-        if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
-    }
-    assert after == before
-    # Every client the other thread constructed saw the complete original
-    # environment, never the probe's swapped one.
-    original = {
-        "NO_PROXY": before.get("NO_PROXY"),
-        "no_proxy": before.get("no_proxy"),
-        "HTTPS_PROXY": before.get("HTTPS_PROXY"),
-    }
+    assert _proxy_snapshot() == before
     # Its first construction is the sensitive one: it must have seen the complete
     # original environment (its own later probe constructions may see swapped
     # values, exactly like the first thread's).
     seen = seen_by_thread.get(built["ident"], [])
-    assert seen and seen[0] == original
+    assert seen and seen[0] == before
+
+
+def test_the_update_checker_waits_for_the_probe_lock(monkeypatch):
+    """VR-a3cd34fb: check_latest_version constructs through the locked factory, so
+    on the update-check thread it cannot observe the probe's swapped environment."""
+    _require_rejected(monkeypatch, NO_PROXY=_BAD_ENTRY)
+    monkeypatch.setenv("NO_PROXY", f"{_BAD_ENTRY},localhost")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.delenv("PEPPER_NO_UPDATE_CHECK", raising=False)
+    monkeypatch.setattr(_version, "get_version", lambda: "0.3.0")
+    monkeypatch.setattr(_version, "is_git_install", lambda: False)
+    before = _proxy_snapshot()
+    entered = threading.Event()
+    release = threading.Event()
+    real_builds = api_client._client_builds
+    calls: list[bool] = []
+
+    def blocking_builds() -> bool:
+        if not calls:
+            calls.append(True)
+            entered.set()
+            assert release.wait(timeout=10)
+        return real_builds()
+
+    monkeypatch.setattr(api_client, "_client_builds", blocking_builds)
+    real_client = httpx.Client
+    seen_by_thread: dict[int, list[dict[str, str]]] = {}
+
+    def recording_client(*args, **kwargs):
+        seen_by_thread.setdefault(threading.get_ident(), []).append(_proxy_snapshot())
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", recording_client)
+    diagnosed: dict[str, object] = {}
+    checked: dict[str, object] = {}
+
+    def diagnose() -> None:
+        try:
+            api_client.make_http_client(timeout=5)
+        except api_client.ProxyEnvironmentError as exc:
+            diagnosed["error"] = exc
+
+    def check() -> None:
+        checked["ident"] = threading.get_ident()
+        checked["value"] = _version.check_latest_version(timeout=5, cache_ttl=0)
+
+    first = threading.Thread(target=diagnose)
+    first.start()
+    assert entered.wait(timeout=5)
+    second = threading.Thread(target=check)
+    second.start()
+    second.join(timeout=1.0)
+    assert second.is_alive()  # serialized behind the probe lock
+    release.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert not first.is_alive() and not second.is_alive()
+    assert isinstance(diagnosed.get("error"), api_client.ProxyEnvironmentError)
+    # Restored bad environment: the checker fails closed to None, never a request
+    # built against the probe's swapped values.
+    assert checked.get("value") is None
+    seen = seen_by_thread.get(checked["ident"], [])
+    assert seen and seen[0] == before
+    assert _proxy_snapshot() == before
 
 
 def test_the_device_login_clients_refuse_too(monkeypatch):

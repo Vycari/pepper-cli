@@ -350,15 +350,26 @@ def test_an_http_origin_page_is_still_read(web) -> None:
 
 
 def test_a_bad_proxy_environment_is_a_fetch_error_not_an_exception(web, monkeypatch) -> None:
-    """#419: routing article fetches through make_http_client keeps fetch()'s
-    never-raise contract when the proxy environment itself is unusable."""
+    """#419: with no injected transport, a malformed NO_PROXY reaches the client
+    factory and degrades to a fetch error; nothing is sent."""
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NO_PROXY", "[fe80::1]")
     try:
         httpx.Client().close()
     except (httpx.InvalidURL, ValueError):
         pass
     else:
         pytest.skip("this httpx accepts the malformed NO_PROXY entry")
-    monkeypatch.setenv("NO_PROXY", "[fe80::1]")
+    monkeypatch.setattr(article_reader, "_transport", None)
     art = article_reader.fetch("https://news.example/a")
     assert art.error == "could not fetch the page (ProxyEnvironmentError)"
     assert web.seen == []
