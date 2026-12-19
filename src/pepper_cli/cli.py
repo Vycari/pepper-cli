@@ -69,11 +69,13 @@ Subcommands:
   ``edit`` sends nothing when the text is unchanged and runs the
   conflict flow (save + diff + re-open/overwrite/quit) on a stale
   ``If-Match``. ``delete`` asks before deleting unless ``--yes``.
-- ``pepper blog list | stage | unschedule | unstage | publish | withdraw | picture --room ROOM``
-  — a room's blog. ``list`` shows its posts; ``stage`` shows the publish check and the saved
-  stage, or saves a slug, summary or ``--at`` time; ``publish`` shows the check, asks y/N
-  (``--yes`` skips it) and publishes with the check's ``source`` token (``--published-at``
-  backdates an import);
+- ``pepper blog list | stage | unschedule | unstage | publish | withdraw | picture | pages``
+  ``--room ROOM`` — a room's blog. ``list`` shows its posts; ``stage`` shows the publish check
+  and the saved stage, or saves a slug, summary, ``--page``/``--post`` or ``--at`` time;
+  ``publish`` shows the check, asks y/N (``--yes`` skips it) and publishes with the check's
+  ``source`` token (``--published-at`` backdates an import, ``--page`` publishes a page at an
+  undated address);
+  ``pages`` lists the blog's pages in navigation order (``--order``, ``--show``, ``--hide``);
   ``withdraw POST`` takes a post down (asks first); ``picture POST`` shows or chooses the
   picture its shares show (``--use-image N``, ``--use-first``, ``--use-drawn``). A person's token
   only.
@@ -3040,6 +3042,7 @@ def _build_parser(
     p_blog_stage.add_argument(
         "--summary", metavar="TEXT", help="Save the post's summary (--summary '' clears it)."
     )
+    _add_blog_kind_flags(p_blog_stage)
     p_blog_stage.add_argument(
         "--at",
         metavar="TIME",
@@ -3083,7 +3086,8 @@ def _build_parser(
             "The post's address, on a first publish only (on a published post it exits 2: the "
             "address is kept). Saved to the stage before the preview, so the address shown is the "
             "one used. The server puts the publish date in front, so --slug my-post becomes "
-            "YYYY/MM/DD/my-post. Omitted, the saved stage's address, else one made from the title."
+            "YYYY/MM/DD/my-post; a page's address is the name alone (--page --slug about is "
+            "/about). Omitted, the saved stage's address, else one made from the title."
         ),
     )
     p_blog_publish.add_argument(
@@ -3106,6 +3110,7 @@ def _build_parser(
             "(a post keeps the date it was first published under), and says so."
         ),
     )
+    _add_blog_kind_flags(p_blog_publish)
     p_blog_publish.set_defaults(handler=cmd_blog_publish)
 
     p_blog_list = sub_blog.add_parser(
@@ -3160,6 +3165,33 @@ def _build_parser(
     )
     use.add_argument("--use-drawn", action="store_true", help="Go back to the picture Pepper drew.")
     p_blog_picture.set_defaults(handler=cmd_blog_picture)
+
+    p_blog_pages = sub_blog.add_parser(
+        "pages",
+        help="List the blog's pages in navigation order, reorder them, or show or hide one.",
+        description=(
+            "A page is a note published with 'blog publish --page': it has an address with no "
+            "date, sits in the blog's navigation and never goes into the feeds. With no flag, "
+            "list the pages: those in the navigation in order, then those taken out of it. "
+            "PAGE is a page's id, address or exact title. Needs your own token, a room you own "
+            "and the room's blog-pages rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p_blog_pages.add_argument("--room", required=True, help=_ROOM_ARG_HELP)
+    pages_change = p_blog_pages.add_mutually_exclusive_group()
+    pages_change.add_argument(
+        "--order",
+        nargs="+",
+        metavar="PAGE",
+        help=(
+            "Put these pages first in the navigation, in this order; the other shown pages "
+            "follow in their current order. A hidden page named here stays hidden."
+        ),
+    )
+    pages_change.add_argument("--show", metavar="PAGE", help="Put a page back in the navigation.")
+    pages_change.add_argument("--hide", metavar="PAGE", help="Take a page out of the navigation.")
+    p_blog_pages.set_defaults(handler=cmd_blog_pages)
 
     p_comments = sub.add_parser(
         "comments",
@@ -10304,6 +10336,43 @@ def cmd_notes_delete(args: argparse.Namespace) -> int:
     return _with_api(run, _report_notes_api_error, args)
 
 
+def _add_blog_kind_flags(parser: argparse.ArgumentParser) -> None:
+    """``--page`` / ``--post``: what the note goes out as, saved to its stage (the server
+    refuses ``page`` unless the room's ``blog-pages`` rollout is on). Fixed at first publish."""
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument(
+        "--page",
+        dest="kind",
+        action="store_const",
+        const="page",
+        help=(
+            "Publish it as a page: an address with no date, a place in the blog's navigation, "
+            "and never in the feeds. Saved to the stage; first publish only."
+        ),
+    )
+    kind.add_argument(
+        "--post",
+        dest="kind",
+        action="store_const",
+        const="post",
+        help="Publish it as a dated post (the default), undoing a saved --page.",
+    )
+
+
+def _blog_kind_kept(check: dict[str, Any], args: argparse.Namespace) -> bool:
+    """False, after a usage error, when ``--page``/``--post`` asks a published note to change
+    kind: a post stays a post and a page a page."""
+    wanted = getattr(args, "kind", None)
+    if wanted is None or not check.get("republish") or check.get("kind") in (None, wanted):
+        return True
+    _emit_error(
+        args,
+        "usage",
+        f"this note is published as a {check.get('kind')}; it keeps that kind on a republish",
+    )
+    return False
+
+
 def _report_blog_api_error(exc: api_client.ApiError, args: argparse.Namespace | None = None) -> int:
     """One line for the statuses ``blog stage``/``blog publish`` meet.
 
@@ -10368,13 +10437,14 @@ def _print_blog_stage(stage: dict[str, Any], args: argparse.Namespace) -> None:
 
 
 def cmd_blog_stage(args: argparse.Namespace) -> int:
-    """``pepper blog stage --room ROOM NOTE [--slug S] [--summary T] [--at TIME] [--yes] [--json]``.
+    """``pepper blog stage --room ROOM NOTE [--slug S] [--summary T] [--page | --post] [--at TIME]
+    [--yes] [--json]``.
 
     No flags: ``GET .../stage``, which carries the publish check, and print the check followed by
     the saved stage (a read; nothing changes). With flags: the same read, the check shown on
     stderr, then ``PATCH .../stage`` with only the flags given. ``--at`` is sent exactly as typed;
-    the server parses it. Scheduling is a public act, so ``--at`` first saves any slug or summary
-    given, shows the check and the address and summary the post will get on that day (the stage
+    the server parses it. Scheduling is a public act, so ``--at`` first saves any slug, summary or
+    kind given, shows the check and the address and summary the post will get on that day (the stage
     read with ``publish_at``), stops on a refused check (exit 1, no time saved), asks y/N
     (``--yes`` skips it; required off a terminal and under ``--json``) and sends
     ``acknowledge: true`` only after that yes. A declined question exits 0 with ``Aborted.``.
@@ -10385,6 +10455,8 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
         changes["slug"] = args.slug
     if args.summary is not None:
         changes["summary"] = args.summary
+    if args.kind is not None:
+        changes["kind"] = args.kind
     if args.at is not None:
         changes["publish_at"] = args.at
 
@@ -10405,9 +10477,9 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
             _print_blog_stage(stage, args)
             return 0
         if args.at is not None:
-            # Slug and summary first, then the stage read at that time, so the address and summary
-            # shown before the question are the server's for what is being scheduled.
-            if words := {k: v for k, v in changes.items() if k in ("slug", "summary")}:
+            # Slug, summary and kind first, then the stage read at that time, so the address and
+            # summary shown before the question are the server's for what is being scheduled.
+            if words := {k: v for k, v in changes.items() if k in ("slug", "summary", "kind")}:
                 api.update_blog_stage(*target, words)
             stage = api.get_blog_stage(*target, publish_at=args.at)
             check = stage.get("check")
@@ -10424,7 +10496,7 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
             if (
                 code := _confirm_destructive(
                     args,
-                    "Schedule this post to go public at that time?",
+                    f"Schedule this {_blog_kind_word(stage)} to go public at that time?",
                     yes=args.yes,
                     refusal="scheduling a public post; pass --yes to schedule without a prompt",
                 )
@@ -10469,14 +10541,17 @@ def cmd_blog_unstage(args: argparse.Namespace) -> int:
 
 
 def cmd_blog_publish(args: argparse.Namespace) -> int:
-    """``pepper blog publish --room ROOM NOTE [--slug NAME] [--summary TEXT] [--yes] [--json]``.
+    """``pepper blog publish --room ROOM NOTE [--slug NAME] [--summary TEXT] [--page | --post]
+    [--yes] [--json]``.
 
     Runs the check, shows it (on stderr, so stdout stays the result), asks y/N, then publishes
     with the ``source`` the check returned, so what goes public is what the person just read.
     ``--slug`` / ``--summary`` are saved to the stage before the preview, so the address and
     summary shown are the server's for those values and the ones the publish uses (a declined
     question leaves them saved). The stage's slug and summary that were shown are sent with the
-    publish. ``--slug`` on a published post exits 2: its address is kept.
+    publish. ``--slug`` on a published post exits 2: its address is kept. ``--page``/``--post`` is
+    saved to the stage like ``--slug``, and the kind the check then shows is sent with a first
+    publish; asking a published note to change kind exits 2.
     ``--yes`` skips the question; without a terminal, or under ``--json``, it is required.
     ``acknowledge: true`` is sent only after that confirmation (a question answered yes, or
     ``--yes``), whether or not the check had findings; the server decides when it matters. A
@@ -10502,9 +10577,11 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
                 "a published post keeps its address; --slug applies to a first publish only",
             )
             return 2
+        if not _blog_kind_kept(check, args):
+            return 2
         changes = {
             key: value
-            for key, value in (("slug", args.slug), ("summary", args.summary))
+            for key, value in (("slug", args.slug), ("summary", args.summary), ("kind", args.kind))
             if value is not None
         }
         if changes:
@@ -10531,10 +10608,11 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
             return 1
         title = sanitize_line(str(check.get("title") or "this note"))
         verb = "Republish" if check.get("republish") else "Publish"
+        what = "as a page " if check.get("kind") == "page" else ""
         if (
             code := _confirm_destructive(
                 args,
-                f"{verb} {title!r} to the blog? Anyone who can read the blog will see it.",
+                f"{verb} {title!r} {what}to the blog? Anyone who can read the blog will see it.",
                 yes=args.yes,
                 refusal="publishing is public; pass --yes to publish without a prompt",
             )
@@ -10545,6 +10623,8 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
         # With nothing saved, what was shown is the server's own default (the name at the end of
         # its address, the check's summary), and that is what is sent.
         shown_slug: str | None = None
+        # The kind the check showed goes with a first publish too (a republish keeps its own).
+        shown_kind = check.get("kind") if check.get("kind") in ("post", "page") else None
         if not check.get("republish"):
             saved_slug = stage.get("slug")
             address = stage.get("address")
@@ -10563,6 +10643,7 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
             slug=shown_slug,
             summary=shown_summary,
             published_at=args.published_at,
+            kind=None if check.get("republish") else shown_kind,
         )
 
         def human() -> None:
@@ -10596,8 +10677,57 @@ def cmd_blog_list(args: argparse.Namespace) -> int:
     return _with_api(run, _report_blog_api_error, args)
 
 
+def _blog_kind_word(stage: dict[str, Any]) -> str:
+    check = stage.get("check")
+    kind = (check if isinstance(check, dict) else {}).get("kind") or stage.get("kind")
+    return "page" if kind == "page" else "post"
+
+
+def cmd_blog_pages(args: argparse.Namespace) -> int:
+    """``pepper blog pages --room ROOM [--order PAGE... | --show PAGE | --hide PAGE] [--json]``.
+
+    No flag: ``GET .../blog/pages``. ``--order``: ``PUT .../pages/order`` with those pages' ids;
+    ``--show``/``--hide``: ``PUT .../pages/{id}/navigation``. Each PAGE is resolved in the list
+    first (an id, or one exact address or title), and every change answers the new list, which
+    is printed. ``--json`` prints the server's answer unchanged. Exit 0 ok, 1 auth/API, 2 bad
+    input (no such room or page, or the rollout is off: the server's 404).
+    """
+
+    def run(api: api_client.ApiClient) -> int:
+        group_id = _need_group(api, args.room, args=args)
+        payload = api.list_blog_pages(group_id)
+        names = args.order or ([args.show] if args.show else [args.hide] if args.hide else [])
+        if names:
+            pages = payload.get("pages")
+            rows = pages if isinstance(pages, list) else []
+            ids: list[str] = []
+            for name in names:
+                page = _resolve_blog_post(rows, name, args, noun="page", listing="blog pages")
+                if page is None:
+                    return 2
+                ids.append(str(page.get("id")))
+            if args.order:
+                payload = api.order_blog_pages(group_id, ids)
+            else:
+                payload = api.set_blog_page_navigation(group_id, ids[0], shown=bool(args.show))
+
+        def human() -> None:
+            for line in blog_view.pages_lines(payload):
+                render.out_text(line, soft_wrap=True)
+
+        _emit(payload, args, human)
+        return 0
+
+    return _with_api(run, _report_blog_api_error, args)
+
+
 def _resolve_blog_post(
-    posts: list[Any], value: str, args: argparse.Namespace
+    posts: list[Any],
+    value: str,
+    args: argparse.Namespace,
+    *,
+    noun: str = "post",
+    listing: str = "blog list",
 ) -> dict[str, Any] | None:
     """The post named by ``value``: its id, else its one exact title or address (any case).
 
@@ -10619,9 +10749,11 @@ def _resolve_blog_post(
         return found[0]
     if found:
         ids = ", ".join(str(p.get("id")) for p in found)
-        _emit_error(args, "ambiguous", f"more than one post matches {value!r}; use its id ({ids})")
+        _emit_error(
+            args, "ambiguous", f"more than one {noun} matches {value!r}; use its id ({ids})"
+        )
     else:
-        _emit_error(args, "not_found", f"no post {value!r} in this room's blog (see 'blog list')")
+        _emit_error(args, "not_found", f"no {noun} {value!r} in this room's blog (see '{listing}')")
     return None
 
 

@@ -383,6 +383,19 @@ ever want to look back at a specific conversation in detail.
   it backdates the post and is refused for a time in the future or for a post
   that is already published. These need your own login, not an agent's.
 <!-- /rollout -->
+<!-- rollout: blog-pages -->
+- **Pages on a blog:** a page is a note published with no date in its
+  address, like an About page. Add `--page` to `pepper blog publish` (with
+  `--slug about` for the address `/about`), or to `pepper blog stage` to save
+  the choice for later or for a scheduled publish; `--post` turns a saved
+  page back into a dated post. Pages sit in the blog's navigation and never
+  go into its feeds or the room's cards. Once published, a page stays a page.
+  `pepper blog pages --room <room>` lists the pages in navigation order, then
+  the ones taken out of it. `--order "Gemini Scribe" About` puts those pages
+  first, in that order; `--hide <page>` takes one out of the navigation and
+  `--show <page>` puts it back at the end. `<page>` is a page's id, address
+  or exact title. To restyle the navigation, ask Pepper in the room.
+<!-- /rollout -->
 - **Pictures in a note:** upload the picture with `pepper artifacts create
   --file chart.png` and it prints a line like `![](/artifacts/<id>/raw)`. Put
   that line in the note, on a line of its own, and write a short description

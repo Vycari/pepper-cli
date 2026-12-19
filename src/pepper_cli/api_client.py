@@ -5567,6 +5567,7 @@ class ApiClient:
         slug: str | None = None,
         summary: str | None = None,
         published_at: str | None = None,
+        kind: str | None = None,
     ) -> dict[str, Any]:
         """``POST /api/v1/groups/{group_id}/blog/notes/{note_id}/publish`` — publish (or
         republish) the note as the check (``GET .../stage``, under ``check``) that returned
@@ -5578,6 +5579,8 @@ class ApiClient:
         when true. ``published_at`` is sent exactly as given (the server parses it) and dates an
         imported post: 422 for a future time, a time without a zone, or a republish. 409 when the
         note changed since the check, or the check had findings and ``acknowledge`` is not true.
+        ``kind`` (``post`` or ``page``) is fixed at first publish; a page's ``slug`` is its whole
+        address. Left out when ``None``: the server takes the stage's, else a post.
         """
         payload: dict[str, Any] = {"source": source}
         if acknowledge:
@@ -5588,6 +5591,8 @@ class ApiClient:
             payload["summary"] = summary
         if published_at is not None:
             payload["published_at"] = published_at
+        if kind is not None:
+            payload["kind"] = kind
         body = self._request(
             "POST", f"/api/v1/groups/{group_id}/blog/notes/{note_id}/publish", json=payload
         ).json()
@@ -5599,6 +5604,36 @@ class ApiClient:
         and the ``unpublished`` notes. A person's token only; owner-only routes answer 403."""
         body = self._request("GET", f"/api/v1/groups/{group_id}/blog/posts").json()
         return _wire_row(body, "blog response")
+
+    def list_blog_pages(self, group_id: str) -> dict[str, Any]:
+        """``GET /api/v1/groups/{group_id}/blog/pages`` — the blog's live ``pages`` (``id``,
+        ``slug``, ``title``, ``url``, ``nav_position``, ``in_navigation``, ...): those in the
+        navigation in order, then those taken out of it. 404 while the room's ``blog-pages``
+        rollout is off."""
+        body = self._request("GET", self._blog_pages_path(group_id)).json()
+        return _wire_row(body, "blog response")
+
+    def order_blog_pages(self, group_id: str, ids: list[str]) -> dict[str, Any]:
+        """``PUT .../blog/pages/order`` — the shown pages among ``ids`` first, in that order,
+        then the other shown pages as they were. A hidden page stays hidden. Answers the list."""
+        body = self._request(
+            "PUT", f"{self._blog_pages_path(group_id)}/order", json={"ids": ids}
+        ).json()
+        return _wire_row(body, "blog response")
+
+    def set_blog_page_navigation(
+        self, group_id: str, page_id: str, *, shown: bool
+    ) -> dict[str, Any]:
+        """``PUT .../blog/pages/{page_id}/navigation`` — put a page in the navigation (at its
+        end) or take it out. Answers the list."""
+        body = self._request(
+            "PUT", f"{self._blog_pages_path(group_id)}/{page_id}/navigation", json={"shown": shown}
+        ).json()
+        return _wire_row(body, "blog response")
+
+    @staticmethod
+    def _blog_pages_path(group_id: str) -> str:
+        return f"/api/v1/groups/{group_id}/blog/pages"
 
     def get_blog_post_picture(self, group_id: str, post_id: str) -> dict[str, Any]:
         """``GET /api/v1/groups/{group_id}/blog/posts/{post_id}/picture`` — where the post's

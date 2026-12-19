@@ -8,6 +8,12 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ### Added
 
+- Blog pages: `pepper blog publish --page` (and `blog stage --page`) publishes a note as a page,
+  an address with no date (`--slug about` is `/about`) in the blog's navigation and never in its
+  feeds; `--post` turns a saved page back into a post, and a published note keeps its kind.
+  `pepper blog pages --room ROOM` lists the pages in navigation order; `--order PAGE...`,
+  `--show PAGE` and `--hide PAGE` arrange it. Needs the room's `blog-pages` rollout and the
+  `/api/v1` pages routes (Vycari/pepper#8030).
 - `pepper blog picture --room ROOM POST` shows a post's picture and numbers the post's images that
   can be it (SVG and outside images are left out and counted); `--use-image N`, `--use-first` and
   `--use-drawn` choose one, the image the post opens with, or Pepper's drawing again. `POST` is an

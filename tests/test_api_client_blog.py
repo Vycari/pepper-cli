@@ -184,3 +184,50 @@ def test_post_picture_wire_shapes() -> None:
         ("POST", f"{base}/first", b""),
         ("POST", f"{base}/drawn", b""),
     ]
+
+
+def test_publish_sends_kind_only_when_given() -> None:
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"url": "/blog/x", "kind": "page", "republished": False})
+
+    with _client(handler) as api:
+        api.publish_blog_note(_GID, _NID, source="a.b.c")
+        api.publish_blog_note(_GID, _NID, source="a.b.c", kind="page", slug="about")
+
+    assert sent == [{"source": "a.b.c"}, {"source": "a.b.c", "slug": "about", "kind": "page"}]
+
+
+def test_pages_wire_shapes() -> None:
+    seen: list[tuple] = []
+    page = "00000000-0000-0000-0000-0000000000c1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        seen.append((request.method, request.url.path, body))
+        return httpx.Response(200, json={"pages": [], "future": 1})
+
+    base = f"/api/v1/groups/{_GID}/blog/pages"
+    with _client(handler) as api:
+        got = api.list_blog_pages(_GID)
+        api.order_blog_pages(_GID, [page])
+        api.set_blog_page_navigation(_GID, page, shown=False)
+        api.set_blog_page_navigation(_GID, page, shown=True)
+
+    assert got == {"pages": [], "future": 1}
+    assert seen == [
+        ("GET", base, None),
+        ("PUT", f"{base}/order", {"ids": [page]}),
+        ("PUT", f"{base}/{page}/navigation", {"shown": False}),
+        ("PUT", f"{base}/{page}/navigation", {"shown": True}),
+    ]
+
+
+def test_pages_non_object_answer_is_malformed() -> None:
+    with (
+        _client(lambda _r: httpx.Response(200, json=[])) as api,
+        pytest.raises(api_client.ApiError),
+    ):
+        api.list_blog_pages(_GID)
