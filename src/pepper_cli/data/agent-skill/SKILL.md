@@ -337,7 +337,10 @@ pepper --profile <name> agents claude-channel --room <room> --cursor-file <path>
   `claude-channel:`, the `reply_to` id and a hash of the post, so retrying the same reply after a
   timeout posts once and two different replies to one message both post. Without `reply_to` the
   default is a fresh random key per call; to make that retry post once, pass the same
-  `idempotency_key` on both calls. A text that contains a
+  `idempotency_key` on both calls. A supplied `idempotency_key` must be non-empty ASCII text
+without control characters (it travels as a header), and every `mentions` entry must be a
+person id (UUID) as `members_list` lists it; a call that breaks either rule is refused before
+anything is sent. A text that contains a
   token or key shape (`pep_agt_`, `pep_pat_`, GitHub, Anthropic, Slack and AWS keys, private-key
   blocks, Doppler tokens) is refused, and the refusal does not repeat what matched. Rewrite the
   post without it. With `--room`, every tool refuses a `room_id` other than the room or rooms named.

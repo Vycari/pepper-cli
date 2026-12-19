@@ -1062,12 +1062,13 @@ TOOLS = [
             "mentions": {
                 "type": "array",
                 "items": _STR,
-                "description": "Person ids to structurally mention; put their @Display Name in "
-                "the text too.",
+                "description": "Person ids (UUIDs, as members_list gives them) to structurally "
+                "mention; put their @Display Name in the text too.",
             },
             "idempotency_key": {
                 **_STR,
-                "description": "With reply_to, defaults to claude-channel:<reply_to>:<hash of "
+                "description": "Non-empty ASCII text without control characters; it is sent as "
+                "a header. With reply_to, defaults to claude-channel:<reply_to>:<hash of "
                 "the post>, so retrying the same reply with the same arguments posts once and a "
                 "different reply to the same message posts too; without reply_to, defaults to a "
                 "fresh random key per call. To make any other retry post once, pass your own key "
@@ -1205,6 +1206,17 @@ def _uuid(args: dict[str, Any], name: str) -> str:
     return value
 
 
+def _can_go_in_a_header(value: str) -> bool:
+    """True if ``value`` can travel as an HTTP header value through httpx.
+
+    The contract types ``Idempotency-Key`` as a plain string with no length or
+    pattern constraint, so this bounds no length. What a header cannot carry
+    at all is what it refuses: non-ASCII text (httpx encodes headers as
+    ASCII), C0 controls other than tab, and DEL.
+    """
+    return value.isascii() and all(char == "\t" or " " <= char < "\x7f" for char in value)
+
+
 def _api_error_line(exc: api_client.ApiError) -> str:
     if exc.status == 404:
         return "not found, or you are not a member of that room"
@@ -1297,11 +1309,20 @@ class ChannelTools:
         reply_to = _text(args, "reply_to")
         on_behalf_of = _text(args, "on_behalf_of")
         key = _text(args, "idempotency_key")
+        if key is not None and not _can_go_in_a_header(key):
+            raise ToolError(
+                "idempotency_key must be ASCII text without control characters "
+                "(it is sent as a header); nothing was sent"
+            )
         mentions = args.get("mentions")
         if mentions is not None and not (
             isinstance(mentions, list) and all(isinstance(m, str) and m.strip() for m in mentions)
         ):
             raise ToolError("mentions must be a list of non-empty person ids")
+        if mentions and not all(_valid_uuid(m) for m in mentions):
+            raise ToolError(
+                "mentions must be person ids (UUIDs), as members_list gives them; nothing was sent"
+            )
         if on_behalf_of is not None and reply_to is None:
             raise ToolError("on_behalf_of needs reply_to (the requester's message)")
         assert text is not None
