@@ -79,13 +79,22 @@ class ProxyEnvironmentError(Exception):
 #: Every spelling of the proxy variables ``httpx`` reads through ``urllib``.
 _PROXY_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
 
+#: Serializes every client construction against the temporary proxy environment
+#: ``_no_proxy_entry_builds`` installs while probing one entry (#419): httpx reads
+#: the proxy variables when a client is built and the environment is process-wide,
+#: so an unserialized construction in another thread could observe the probe's
+#: half-swapped values and route through the wrong proxy (or none). Reentrant
+#: because the probe runs on the error path of a construction already holding it.
+_PROXY_ENV_LOCK = threading.RLock()
+
 
 def _client_builds() -> bool:
     """Whether ``httpx`` accepts the current proxy environment."""
-    try:
-        httpx.Client().close()
-    except (httpx.InvalidURL, ValueError):
-        return False
+    with _PROXY_ENV_LOCK:
+        try:
+            httpx.Client().close()
+        except (httpx.InvalidURL, ValueError):
+            return False
     return True
 
 
@@ -95,18 +104,20 @@ def _no_proxy_entry_builds(entry: str) -> bool:
     Every other proxy variable is hidden meanwhile, so a malformed ``HTTPS_PROXY`` is not
     blamed on the entry; the environment is restored before returning. (On Windows the
     environment is case-insensitive, so ``NO_PROXY`` and ``no_proxy`` are one variable; the
-    save and restore below work either way.)
+    save and restore below work either way.) The whole swap runs under
+    :data:`_PROXY_ENV_LOCK`, so no other thread can construct a client mid-swap.
     """
-    saved = {key: value for key, value in os.environ.items() if key.upper() in _PROXY_ENV_NAMES}
-    for key in saved:
-        del os.environ[key]
-    os.environ["NO_PROXY"] = os.environ["no_proxy"] = entry
-    try:
-        return _client_builds()
-    finally:
-        for key in ("NO_PROXY", "no_proxy"):
-            os.environ.pop(key, None)
-        os.environ.update(saved)
+    with _PROXY_ENV_LOCK:
+        saved = {key: value for key, value in os.environ.items() if key.upper() in _PROXY_ENV_NAMES}
+        for key in saved:
+            del os.environ[key]
+        os.environ["NO_PROXY"] = os.environ["no_proxy"] = entry
+        try:
+            return _client_builds()
+        finally:
+            for key in ("NO_PROXY", "no_proxy"):
+                os.environ.pop(key, None)
+            os.environ.update(saved)
 
 
 def _malformed_no_proxy_entries() -> list[str]:
@@ -126,7 +137,7 @@ def _malformed_no_proxy_entries() -> list[str]:
     return found
 
 
-def make_http_client(*, timeout: float) -> httpx.Client:
+def make_http_client(*, timeout: float, **client_kwargs: Any) -> httpx.Client:
     """An ``httpx.Client`` built from the proxy environment, or :class:`ProxyEnvironmentError`.
 
     ``httpx`` parses the proxy environment when the client is built and raises
@@ -135,25 +146,31 @@ def make_http_client(*, timeout: float) -> httpx.Client:
     host directly, and dropping it would send that host's requests, bearer token included,
     through the proxy the user excluded. So the command stops, and the error names the
     variable (and the bad entry's position) without its value.
+
+    Construction (and the entry probe on the error path) runs under
+    :data:`_PROXY_ENV_LOCK`, so the probe's temporary environment can never be
+    observed by a client built in another thread. Extra keyword arguments pass
+    through to ``httpx.Client`` (headers, transport, event hooks, and so on).
     """
-    try:
-        return httpx.Client(timeout=timeout)
-    except (httpx.InvalidURL, ValueError) as exc:
-        bad_entries = _malformed_no_proxy_entries()
-        if bad_entries:
-            msg = (
-                "Couldn't set up the HTTP client: "
-                f"{', '.join(bad_entries)} cannot be parsed. Fix or remove that entry (it "
-                "names a host to reach without the proxy, so it is not skipped), or unset "
-                "NO_PROXY/no_proxy."
-            )
-        else:
-            msg = (
-                "Couldn't set up the HTTP client: a proxy setting is malformed. Check "
-                "HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY/no_proxy "
-                "(and unset the bad one)."
-            )
-        raise ProxyEnvironmentError(msg) from exc
+    with _PROXY_ENV_LOCK:
+        try:
+            return httpx.Client(timeout=timeout, **client_kwargs)
+        except (httpx.InvalidURL, ValueError) as exc:
+            bad_entries = _malformed_no_proxy_entries()
+            if bad_entries:
+                msg = (
+                    "Couldn't set up the HTTP client: "
+                    f"{', '.join(bad_entries)} cannot be parsed. Fix or remove that entry (it "
+                    "names a host to reach without the proxy, so it is not skipped), or unset "
+                    "NO_PROXY/no_proxy."
+                )
+            else:
+                msg = (
+                    "Couldn't set up the HTTP client: a proxy setting is malformed. Check "
+                    "HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY/no_proxy "
+                    "(and unset the bad one)."
+                )
+            raise ProxyEnvironmentError(msg) from exc
 
 
 def _within(limit: float | None, budget: float | None) -> float | None:
