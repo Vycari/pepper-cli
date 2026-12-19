@@ -186,7 +186,7 @@ lists what changed.
 
 ## Developing the CLI
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Vycari/pepper-cli)
+[![Ask DeepWiki](https://img.shields.io/badge/DeepWiki-Ask-blue)](https://deepwiki.com/Vycari/pepper-cli)
 
 Codebase documentation: [Explore the codebase on DeepWiki](https://deepwiki.com/Vycari/pepper-cli).
 The dependency list is deliberately short: `httpx`, `rich`, `prompt_toolkit`, `textual`,
