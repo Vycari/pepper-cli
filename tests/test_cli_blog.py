@@ -1556,3 +1556,64 @@ def test_pages_take_the_address_the_listing_prints(tmp_home, patch_api, name) ->
     patch_api()
     assert cli.main(["blog", "pages", "--room", _GID, "--hide", name]) == 0
     assert _api().sent("page_navigation")[0][2:] == (_PG1, False)
+
+
+def test_publish_page_on_a_republish_with_no_kind_named_is_refused(tmp_home, patch_api, capsys):
+    _login(tmp_home)
+    # A server that names no kind has only posts.
+    patch_api(check=_check(republish=True))
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--page"]) == 2
+    assert "published as a post" in capsys.readouterr().err
+    assert _api().sent("publish") == []
+
+
+def test_stage_at_page_stops_when_the_stage_does_not_read_back_as_a_page(
+    tmp_home, patch_api, monkeypatch, capsys
+) -> None:
+    _login(tmp_home)
+    for check in (_check(kind="post"), _check()):
+        patch_api(updated={**_SCHEDULED, "check": check})
+        _tty(monkeypatch, "y")
+        rc = cli.main(["blog", "stage", "--room", _GID, _NID, "--page", "--at", "2026-11-21 09:00"])
+        assert rc == 1
+        assert "nothing was published or scheduled" in capsys.readouterr().err
+        updates = [c[3] for c in _api().sent("update_stage")]
+        assert updates == [{"kind": "page"}]  # the kind was saved; no time was
+
+
+def test_stage_at_pins_the_kind_the_preview_showed(tmp_home, patch_api, monkeypatch) -> None:
+    _login(tmp_home)
+    patch_api(updated={**_SCHEDULED, "check": _check(kind="page")})
+    _tty(monkeypatch, "y")
+    when = "2026-11-21 09:00"
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--slug", "about", "--at", when]) == 0
+    assert _api().sent("update_stage")[-1][3] == {
+        "slug": "about",
+        "kind": "page",
+        "publish_at": when,
+        "acknowledge": True,
+    }
+
+
+def test_stage_at_page_on_a_published_post_is_refused(tmp_home, patch_api, monkeypatch) -> None:
+    _login(tmp_home)
+    patch_api(updated={**_SCHEDULED, "check": _check(republish=True, kind="post")})
+    _tty(monkeypatch, "y")
+    rc = cli.main(["blog", "stage", "--room", _GID, _NID, "--page", "--at", "2026-11-21 09:00"])
+    assert rc == 2
+    assert all("publish_at" not in c[3] for c in _api().sent("update_stage"))
+
+
+@pytest.mark.parametrize("name", ["/", "//", " "])
+def test_pages_a_slash_only_name_matches_nothing(tmp_home, patch_api, name) -> None:
+    _login(tmp_home)
+    patch_api(pages={"pages": [{**_PAGES["pages"][0], "slug": ""}]})
+    assert cli.main(["blog", "pages", "--room", _GID, "--hide", name]) == 2
+    assert _api().sent("page_navigation") == []
+
+
+def test_pages_match_a_title_with_spaces_around_it(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(pages={"pages": [{**_PAGES["pages"][0], "title": " About "}]})
+    assert cli.main(["blog", "pages", "--room", _GID, "--hide", " About "]) == 0
+    assert _api().sent("page_navigation")[0][2:] == (_PG1, False)

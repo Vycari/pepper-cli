@@ -10363,14 +10363,31 @@ def _blog_kind_kept(check: dict[str, Any], args: argparse.Namespace) -> bool:
     """False, after a usage error, when ``--page``/``--post`` asks a published note to change
     kind: a post stays a post and a page a page."""
     wanted = getattr(args, "kind", None)
-    if wanted is None or not check.get("republish") or check.get("kind") in (None, wanted):
+    # A server that names no kind has only posts.
+    published = check.get("kind") or "post"
+    if wanted is None or not check.get("republish") or published == wanted:
         return True
     _emit_error(
         args,
         "usage",
-        f"this note is published as a {check.get('kind')}; it keeps that kind on a republish",
+        f"this note is published as a {published}; it keeps that kind on a republish",
     )
     return False
+
+
+def _blog_kind_differs(check: dict[str, Any], kind: str | None, args: argparse.Namespace) -> bool:
+    """True, after a conflict error, when a first publish asked for ``kind`` but the check read
+    back from the stage says otherwise (another owner changed it, or the server did not save
+    it). The kind is fixed at first publish, so nothing goes out on a mismatch."""
+    if kind is None or check.get("republish") or check.get("kind") == kind:
+        return False
+    _emit_error(
+        args,
+        "conflict",
+        f"the saved stage does not say {kind}; nothing was published or scheduled. Run it again.",
+        status=409,
+    )
+    return True
 
 
 def _report_blog_api_error(exc: api_client.ApiError, args: argparse.Namespace | None = None) -> int:
@@ -10493,6 +10510,15 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
             if isinstance(check, dict) and check.get("refusal"):
                 _emit_error(args, "conflict", str(check["refusal"]), status=409)
                 return 1
+            shown: dict[str, Any] = check if isinstance(check, dict) else {}
+            if not _blog_kind_kept(shown, args):
+                return 2
+            if _blog_kind_differs(shown, args.kind, args):
+                return 1
+            # The kind the preview showed is sent with the time, so a stage another owner changes
+            # while the question is open cannot schedule the other kind.
+            if not shown.get("republish") and shown.get("kind") in ("post", "page"):
+                changes["kind"] = shown["kind"]
             if (
                 code := _confirm_destructive(
                     args,
@@ -10604,15 +10630,7 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
         if check.get("refusal"):
             _emit_error(args, "conflict", str(check["refusal"]), status=409)
             return 1
-        if kind is not None and check.get("kind") != kind:
-            # The kind is fixed at first publish, so a stage that does not read back as the kind
-            # asked for (another owner changed it, or a server that does not save it) stops here.
-            _emit_error(
-                args,
-                "conflict",
-                f"the saved stage does not say {kind}; nothing was published. Run it again.",
-                status=409,
-            )
+        if _blog_kind_differs(check, kind, args):
             return 1
         source = check.get("source")
         if not isinstance(source, str) or not source:
@@ -10754,19 +10772,17 @@ def _resolve_blog_post(
     if by_id:
         return by_id[0]
     wanted = value.strip().casefold()
-    # An empty name names nothing, rather than every row with an empty field.
-    found = [
-        p
-        for p in rows
-        if wanted
-        and (
-            wanted in (str(p.get("title") or "").casefold(), str(p.get("slug") or "").casefold())
-            # The listing prints a page's ``url`` (``/blog/<room>/about``), and a page's address
-            # is written ``/about``: either names it.
-            or wanted.lstrip("/") == str(p.get("slug") or "").casefold()
-            or wanted in (str(p.get(k) or "").casefold() for k in ("address", "url"))
-        )
-    ]
+    # The listing prints a page's ``url`` (``/blog/<room>/about``), and a page's address is
+    # written ``/about``: either names it. An empty name (``''``, ``/``) names nothing, rather
+    # than every row with an empty field.
+    bare = wanted.lstrip("/")
+
+    def names(p: dict[str, Any]) -> bool:
+        fields = {k: str(p.get(k) or "").strip().casefold() for k in ("title", "slug")}
+        links = [str(p.get(k) or "").casefold() for k in ("address", "url")]
+        return wanted in fields.values() or bare == fields["slug"] or wanted in links
+
+    found = [p for p in rows if bare and names(p)]
     if len(found) == 1:
         return found[0]
     if found:
