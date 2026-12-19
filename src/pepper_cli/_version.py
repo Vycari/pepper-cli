@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    import httpx
     from packaging.version import Version
 
 #: Distribution name on PyPI (the import package is ``pepper_cli``).
@@ -242,6 +243,21 @@ def _write_cached_version(version: str) -> None:
         cache_file.write_text(payload, encoding="utf-8")
 
 
+def _http_get(url: str, timeout: float) -> httpx.Response:
+    """GET ``url`` through the shared, proxy-synchronized client factory (#419).
+
+    Imported lazily: ``api_client`` imports this module for ``USER_AGENT`` /
+    ``get_version``, so the factory cannot be imported at module load without a
+    cycle. A bare ``httpx.get`` here would construct a client straight from the
+    proxy environment, racing the NO_PROXY probe's temporary environment swap
+    on the update-check thread.
+    """
+    from pepper_cli import api_client
+
+    with api_client.make_http_client(timeout=timeout, headers={"User-Agent": USER_AGENT}) as client:
+        return client.get(url)
+
+
 def check_latest_version(
     *,
     timeout: float = 3.0,
@@ -278,16 +294,12 @@ def check_latest_version(
     try:
         import contextlib
 
-        import httpx
-
         latest: str | None = None
         if is_git_install():
             if should_stop is not None and should_stop():
                 return None
-            resp = httpx.get(
-                "https://api.github.com/repos/Vycari/pepper-cli/releases/latest",
-                timeout=timeout,
-                headers={"User-Agent": USER_AGENT},
+            resp = _http_get(
+                "https://api.github.com/repos/Vycari/pepper-cli/releases/latest", timeout
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -298,11 +310,7 @@ def check_latest_version(
             if not latest:
                 if should_stop is not None and should_stop():
                     return None
-                resp = httpx.get(
-                    "https://api.github.com/repos/Vycari/pepper-cli/tags",
-                    timeout=timeout,
-                    headers={"User-Agent": USER_AGENT},
-                )
+                resp = _http_get("https://api.github.com/repos/Vycari/pepper-cli/tags", timeout)
                 if resp.status_code == 200:
                     tags = resp.json()
                     if isinstance(tags, list):
@@ -320,22 +328,14 @@ def check_latest_version(
             if not latest:
                 if should_stop is not None and should_stop():
                     return None
-                resp = httpx.get(
-                    f"https://pypi.org/pypi/{DISTRIBUTION}/json",
-                    timeout=timeout,
-                    headers={"User-Agent": USER_AGENT},
-                )
+                resp = _http_get(f"https://pypi.org/pypi/{DISTRIBUTION}/json", timeout)
                 if resp.status_code == 200:
                     data = resp.json()
                     latest = str(data.get("info", {}).get("version") or "")
         else:
             if should_stop is not None and should_stop():
                 return None
-            resp = httpx.get(
-                f"https://pypi.org/pypi/{DISTRIBUTION}/json",
-                timeout=timeout,
-                headers={"User-Agent": USER_AGENT},
-            )
+            resp = _http_get(f"https://pypi.org/pypi/{DISTRIBUTION}/json", timeout)
             if resp.status_code == 200:
                 data = resp.json()
                 latest = str(data.get("info", {}).get("version") or "")

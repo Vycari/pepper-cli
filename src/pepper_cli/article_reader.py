@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import ipaddress
 import json
 import queue
@@ -30,6 +31,8 @@ from html.parser import HTMLParser
 from typing import Any
 
 import httpx
+
+from pepper_cli import api_client
 
 MAX_BYTES = 2_000_000
 MAX_REDIRECTS = 5
@@ -589,7 +592,6 @@ def fetch(url: str) -> Article:
 
         client_kwargs: dict[str, Any] = {
             "follow_redirects": False,
-            "timeout": TIMEOUT_SECONDS,
             "headers": {"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.5"},
             "event_hooks": {
                 "request": [refuse],
@@ -599,19 +601,35 @@ def fetch(url: str) -> Article:
         if _transport is None:
             # Real network path: pin validated addresses (see _PinnedClient), each
             # host over its own fresh inner transport so TLS pools never mix hosts.
-            client_cm: httpx.Client = _PinnedClient(
-                pinned, httpx.HTTPTransport, deadline=deadline, **client_kwargs
+            # The client is still built through make_http_client, so construction
+            # stays serialized against NO_PROXY probing (#419, #521).
+            client_cm = api_client.make_http_client(
+                timeout=TIMEOUT_SECONDS,
+                client_factory=functools.partial(
+                    _PinnedClient, pinned, httpx.HTTPTransport, deadline=deadline
+                ),
+                **client_kwargs,
             )
         elif isinstance(_transport, httpx.HTTPTransport):
             # An injected HTTPTransport (tests): pinning wraps fresh instances of
             # its class per host; the injected instance itself is never used.
-            client_cm = _PinnedClient(
-                pinned, type(_transport), deadline=deadline, transport=_transport, **client_kwargs
+            client_cm = api_client.make_http_client(
+                timeout=TIMEOUT_SECONDS,
+                client_factory=functools.partial(
+                    _PinnedClient,
+                    pinned,
+                    type(_transport),
+                    deadline=deadline,
+                    transport=_transport,
+                ),
+                **client_kwargs,
             )
         else:
             # Any other injected transport (the mock transports in tests) keeps
             # handling its own routing; the hook above still validates every hop.
-            client_cm = httpx.Client(transport=_transport, **client_kwargs)
+            client_cm = api_client.make_http_client(
+                timeout=TIMEOUT_SECONDS, transport=_transport, **client_kwargs
+            )
         with client_cm as client:
             current = url
             # Redirects are followed here, not by httpx: httpx reads every redirect response's
@@ -719,7 +737,7 @@ def fetch(url: str) -> Article:
             else f"the site did not answer within {TIMEOUT_SECONDS:.0f} seconds"
         )
         return art
-    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, api_client.ProxyEnvironmentError) as exc:
         art.error = f"could not fetch the page ({type(exc).__name__})"
         return art
     parsed = parse(url, _decode(bytes(body[:MAX_BYTES]), ctype), truncated=truncated)
