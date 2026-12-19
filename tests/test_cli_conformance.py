@@ -119,6 +119,9 @@ VERBS = frozenset(
         "withdraw",
         # `blog picture POST` shows a post's picture, or chooses it with a `--use-*` flag.
         "picture",
+        # `blog pages` lists a blog's pages in navigation order, or orders, shows or hides one:
+        # a view of the blog like `picture` is of a post.
+        "pages",
         "search",
         "watch",
         # `poll` is `watch` as one bounded read (`rooms poll`): the page, the cursor, exit.
@@ -995,6 +998,7 @@ ROUTES: dict[str, object] = {
     "/api/v1/skills/triage": _SKILL_FULL,
     f"/api/v1/groups/{_G}/blog/notes/{_NOTE}/stage": _BLOG_STAGE,
     f"/api/v1/groups/{_G}/blog/posts": {"posts": [], "unpublished": []},
+    f"/api/v1/groups/{_G}/blog/pages": {"pages": []},
     f"/api/v1/groups/{_G}/blog/posts/{_P}/picture": {
         "picture": {"source": "drawn", "images": [], "left_out": {"svg": 0, "external": 0}}
     },
@@ -1552,6 +1556,7 @@ JSON_CASES: dict[str, list[str]] = {
     "blog list": ["blog", "list", "--room", _G],
     "blog withdraw": ["blog", "withdraw", _P, "--room", _G, "--yes"],
     "blog picture": ["blog", "picture", _P, "--room", _G],
+    "blog pages": ["blog", "pages", "--room", _G],
     "comments list": ["comments", "list", "--note", _NOTE],
     "comments resolve": ["comments", "resolve", "--note", _NOTE, "m1"],
     "comments reopen": ["comments", "reopen", "--note", _NOTE, "m1"],
