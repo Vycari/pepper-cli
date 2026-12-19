@@ -349,6 +349,21 @@ def test_an_http_origin_page_is_still_read(web) -> None:
     assert [str(r.url) for r in web.seen] == ["http://news.example/a"]
 
 
+def test_a_bad_proxy_environment_is_a_fetch_error_not_an_exception(web, monkeypatch) -> None:
+    """#419: routing article fetches through make_http_client keeps fetch()'s
+    never-raise contract when the proxy environment itself is unusable."""
+    try:
+        httpx.Client().close()
+    except (httpx.InvalidURL, ValueError):
+        pass
+    else:
+        pytest.skip("this httpx accepts the malformed NO_PROXY entry")
+    monkeypatch.setenv("NO_PROXY", "[fe80::1]")
+    art = article_reader.fetch("https://news.example/a")
+    assert art.error == "could not fetch the page (ProxyEnvironmentError)"
+    assert web.seen == []
+
+
 def test_an_http_origin_may_redirect_to_http_and_https(web) -> None:
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/to-http":

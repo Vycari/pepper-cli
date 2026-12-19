@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import httpx
 import pytest
@@ -163,6 +164,91 @@ def test_the_probe_restores_the_proxy_environment(monkeypatch):
     # against the key list, not with ``in os.environ``, which is case-insensitive on Windows.
     if os.name != "nt":
         assert "no_proxy" not in _env_names()
+
+
+def test_a_concurrent_client_build_never_observes_the_probe_environment(monkeypatch):
+    """#419: while diagnosis holds the probe lock with the proxy environment swapped,
+    a client built in another thread waits instead of building against the swapped
+    values, and the environment is intact afterwards."""
+    _require_rejected(monkeypatch, NO_PROXY=_BAD_ENTRY)
+    monkeypatch.setenv("NO_PROXY", f"{_BAD_ENTRY},localhost")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    before = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    }
+    entered = threading.Event()
+    release = threading.Event()
+    real_builds = api_client._client_builds
+    calls: list[bool] = []
+
+    def blocking_builds() -> bool:
+        if not calls:
+            calls.append(True)
+            entered.set()
+            assert release.wait(timeout=10)
+        return real_builds()
+
+    monkeypatch.setattr(api_client, "_client_builds", blocking_builds)
+    real_client = httpx.Client
+    seen_by_thread: dict[int, list[dict[str, str | None]]] = {}
+
+    def recording_client(*args, **kwargs):
+        snapshot = {key: os.environ.get(key) for key in ("NO_PROXY", "no_proxy", "HTTPS_PROXY")}
+        seen_by_thread.setdefault(threading.get_ident(), []).append(snapshot)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", recording_client)
+    diagnosed: dict[str, object] = {}
+    built: dict[str, object] = {}
+
+    def diagnose() -> None:
+        try:
+            api_client.make_http_client(timeout=5)
+        except api_client.ProxyEnvironmentError as exc:
+            diagnosed["error"] = exc
+
+    def build_other() -> None:
+        built["ident"] = threading.get_ident()
+        try:
+            built["client"] = api_client.make_http_client(timeout=5)
+        except api_client.ProxyEnvironmentError as exc:
+            built["error"] = exc
+
+    first = threading.Thread(target=diagnose)
+    first.start()
+    assert entered.wait(timeout=5)  # probe in progress: environment swapped, lock held
+    second = threading.Thread(target=build_other)
+    second.start()
+    second.join(timeout=1.0)
+    assert second.is_alive()  # serialized: cannot build against the swapped environment
+    release.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert not first.is_alive() and not second.is_alive()
+    assert isinstance(diagnosed.get("error"), api_client.ProxyEnvironmentError)
+    # The restored environment still holds the bad entry, so the second build fails
+    # the same way rather than silently succeeding against the probe's values.
+    assert isinstance(built.get("error"), api_client.ProxyEnvironmentError)
+    after = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+    }
+    assert after == before
+    # Every client the other thread constructed saw the complete original
+    # environment, never the probe's swapped one.
+    original = {
+        "NO_PROXY": before.get("NO_PROXY"),
+        "no_proxy": before.get("no_proxy"),
+        "HTTPS_PROXY": before.get("HTTPS_PROXY"),
+    }
+    # Its first construction is the sensitive one: it must have seen the complete
+    # original environment (its own later probe constructions may see swapped
+    # values, exactly like the first thread's).
+    seen = seen_by_thread.get(built["ident"], [])
+    assert seen and seen[0] == original
 
 
 def test_the_device_login_clients_refuse_too(monkeypatch):

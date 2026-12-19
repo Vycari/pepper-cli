@@ -26,6 +26,8 @@ from typing import Any
 
 import httpx
 
+from pepper_cli import api_client
+
 MAX_BYTES = 2_000_000
 MAX_REDIRECTS = 5
 TIMEOUT_SECONDS = 15.0
@@ -375,9 +377,9 @@ def fetch(url: str) -> Article:
         # header to a third-party site, which this reader never sends credentials to.
         if _has_credentials(httpx.URL(url)):
             raise _CredentialUrl
-        with httpx.Client(
-            follow_redirects=False,
+        with api_client.make_http_client(
             timeout=TIMEOUT_SECONDS,
+            follow_redirects=False,
             headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.5"},
             transport=_transport,
             event_hooks={
@@ -481,7 +483,7 @@ def fetch(url: str) -> Article:
             else f"the site did not answer within {TIMEOUT_SECONDS:.0f} seconds"
         )
         return art
-    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, api_client.ProxyEnvironmentError) as exc:
         art.error = f"could not fetch the page ({type(exc).__name__})"
         return art
     parsed = parse(url, _decode(bytes(body[:MAX_BYTES]), ctype), truncated=truncated)
