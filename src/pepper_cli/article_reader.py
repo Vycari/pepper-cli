@@ -143,8 +143,13 @@ def _refuse_non_public(
     Resolves ``host`` inside the deadline, requires every address to be public,
     and pins the validated address list for the transport: the connection then
     dials an address that passed this check instead of resolving again (#387).
+
+    The host is ``url.raw_host`` decoded: the ASCII IDNA2008 form. ``url.host``
+    is the decoded Unicode name, and resolving or handing that to TLS would
+    re-encode it with IDNA2003 rules, diverging on deviation domains (for
+    example straße.de would resolve and verify as strasse.de).
     """
-    host = request.url.host
+    host = request.url.raw_host.decode("ascii")
     try:
         addresses = _resolve_bounded(host, deadline)
     except (OSError, UnicodeError) as exc:
@@ -172,11 +177,13 @@ class _PinTransport(httpx.BaseTransport):
         self._addresses = addresses
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.host != self._host:
+        if request.url.raw_host.decode("ascii") != self._host:
             return self._inner.handle_request(request)
         headers = httpx.Headers(request.headers)
         if "host" not in headers:
-            host_header = f"[{request.url.host}]" if ":" in request.url.host else request.url.host
+            # The ASCII form: a decoded Unicode host would fail header encoding
+            # and would not be the name a virtual host is configured under.
+            host_header = f"[{self._host}]" if ":" in self._host else self._host
             if request.url.port is not None:
                 host_header += f":{request.url.port}"
             headers["host"] = host_header
@@ -224,14 +231,13 @@ class _PinnedClient(httpx.Client):
 
     def _transport_for_url(self, url: httpx.URL) -> httpx.BaseTransport:
         transport = super()._transport_for_url(url)
-        addresses = self._pinned.get(url.host)
+        host = url.raw_host.decode("ascii")
+        addresses = self._pinned.get(host)
         if transport is not self._transport or not addresses:
             return transport
-        if url.host not in self._pin_transports:
-            self._pin_transports[url.host] = _PinTransport(
-                self._inner_factory(), url.host, addresses
-            )
-        return self._pin_transports[url.host]
+        if host not in self._pin_transports:
+            self._pin_transports[host] = _PinTransport(self._inner_factory(), host, addresses)
+        return self._pin_transports[host]
 
 
 def _redirect_target(base: httpx.URL, location: str) -> str | None:

@@ -874,6 +874,33 @@ def test_pin_transport_replaces_only_the_url_host() -> None:
     assert "sni_hostname" not in seen[1].extensions
 
 
+def test_an_idna_host_pins_and_presents_its_ascii_form(web, monkeypatch) -> None:
+    """VR-7e20b5ee: resolution, pinning, Host, and SNI all use the ASCII IDNA2008
+    form, from either the punycode or the Unicode spelling of the same host."""
+    calls: list[str] = []
+
+    def resolving(host: str) -> list[str]:
+        calls.append(host)
+        return ["93.184.215.14"]
+
+    monkeypatch.setattr(article_reader, "_resolve", resolving)
+    for url in ("https://xn--strae-oqa.de/a", "https://straße.de/a"):
+        _RecordingTransport.reset(
+            lambda req: httpx.Response(
+                200, text=PAGE, headers={"content-type": "text/html"}, request=req
+            )
+        )
+        monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+        calls.clear()
+        art = article_reader.fetch(url)
+        assert art.error is None
+        assert calls == ["xn--strae-oqa.de"]
+        (req,) = _RecordingTransport.all_requests()
+        assert req.url.host == "93.184.215.14"
+        assert req.headers["host"] == "xn--strae-oqa.de"
+        assert req.extensions["sni_hostname"] == "xn--strae-oqa.de"
+
+
 def test_the_deadline_covers_every_hop(web, monkeypatch) -> None:
     clock = [0.0]
     monkeypatch.setattr(article_reader.time, "monotonic", lambda: clock[0])
