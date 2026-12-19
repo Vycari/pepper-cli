@@ -171,8 +171,10 @@ class _PinTransport(httpx.BaseTransport):
     deadline, falling through on connect failures (raised before any request
     bytes are sent, during connect/TLS), so one unreachable answer does not
     fail a hostname whose other answers work; at the deadline the retry raises
-    :class:`_TooSlow` instead of starting another dial. Requests for any other
-    host are passed through untouched.
+    :class:`_TooSlow` instead of starting another dial, and a timeout from an
+    attempt the deadline shortened also surfaces as ``_TooSlow`` so the fetch
+    reports the overall deadline rather than the per-request timeout.
+    Requests for any other host are passed through untouched.
     """
 
     def __init__(
@@ -219,8 +221,22 @@ class _PinTransport(httpx.BaseTransport):
             )
             try:
                 return self._inner.handle_request(pinned)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            except httpx.TimeoutException as exc:
+                # A timeout from an attempt this transport shortened to the
+                # remaining budget fired at the overall deadline, not after a
+                # fresh per-request wait: surface _TooSlow so fetch() reports
+                # the deadline (VR-e03a4695). Other timeouts (a read stall on
+                # an unshortened attempt) propagate unchanged.
+                if remaining < TIMEOUT_SECONDS or self._deadline - time.monotonic() <= 0:
+                    raise _TooSlow from exc
+                if isinstance(exc, httpx.ConnectTimeout):
+                    last_error = exc
+                    continue
+                raise
+            except httpx.ConnectError as exc:
                 last_error = exc
+        if self._deadline - time.monotonic() <= 0:
+            raise _TooSlow
         assert last_error is not None
         raise last_error
 

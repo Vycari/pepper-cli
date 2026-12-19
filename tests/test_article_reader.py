@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import json
 import logging
+import ssl
 import threading
 import time
 
@@ -781,6 +784,149 @@ def test_the_connection_uses_the_validated_address_not_a_rebinding_answer(web, m
     assert req.extensions["sni_hostname"] == "rebind.example"
 
 
+def _tls_files(tmp_path, san: str):
+    """A throwaway CA and a server certificate for ``san`` under ``tmp_path``."""
+    crypto = pytest.importorskip("cryptography")
+    _ = crypto  # pinned in uv.lock via pyjwt[crypto]; imported for its x509 API below
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    now = dt.datetime.now(dt.UTC)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pepper test ca")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, san)]))
+        .issuer_name(ca_name)
+        .public_key(server_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=30))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(san)]), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    ca_path = tmp_path / "ca.pem"
+    cert_path = tmp_path / "server.pem"
+    key_path = tmp_path / "server-key.pem"
+    ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    cert_path.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        server_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return ca_path, cert_path, key_path
+
+
+@contextlib.contextmanager
+def _tls_server(tmp_path, san: str):
+    """A local HTTPS server whose certificate names ``san``; records SNI and Host."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    ca_path, cert_path, key_path = _tls_files(tmp_path, san)
+    seen_sni: list[str | None] = []
+    seen_host: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_host.append(self.headers.get("Host"))
+            body = PAGE.encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_path), str(key_path))
+    context.sni_callback = lambda sock, server_name, initial: seen_sni.append(server_name)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1], ca_path, seen_sni, seen_host
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_real_transport_verifies_the_certificate_against_the_original_hostname(
+    tmp_path,
+) -> None:
+    """Greptile: through a real HTTPTransport, after the URL host is rewritten
+    to the pinned address, TLS SNI still names the original host and the
+    certificate is verified against that name: a cert for the original host
+    is accepted, a cert for another host is rejected."""
+    pinned = {"rebind.example": ["127.0.0.1"]}
+
+    def client_for(ca_path) -> article_reader._PinnedClient:
+        context = ssl.create_default_context(cafile=str(ca_path))
+        return article_reader._PinnedClient(
+            pinned,
+            lambda: httpx.HTTPTransport(verify=context),
+            deadline=time.monotonic() + 30,
+            trust_env=False,
+        )
+
+    with _tls_server(tmp_path, "rebind.example") as (port, ca_path, seen_sni, seen_host):
+        with client_for(ca_path) as client:
+            response = client.get(f"https://rebind.example:{port}/a")
+        assert response.status_code == 200
+        assert "Headline" in response.text
+        assert seen_sni == ["rebind.example"]
+        assert seen_host == [f"rebind.example:{port}"]
+
+    with _tls_server(tmp_path, "other.example") as (port, ca_path, seen_sni, seen_host):
+        with client_for(ca_path) as client, pytest.raises(httpx.ConnectError):
+            client.get(f"https://rebind.example:{port}/a")
+        assert seen_sni == ["rebind.example"]
+
+
 def test_a_redirect_hop_is_pinned_to_its_own_validated_address(web, monkeypatch) -> None:
     """#387/Codex P1: each hop resolves and pins its own host exactly once, over
     its own inner transport, so two hosts sharing one address never share a
@@ -956,6 +1102,38 @@ def test_the_retry_loop_stops_at_the_fetch_deadline(web, monkeypatch) -> None:
     art = article_reader.fetch("https://slow.example/")
     assert art.error and "took longer than 45 seconds" in art.error
     assert len(_RecordingTransport.all_requests()) == 3
+
+
+@pytest.mark.parametrize("final_error", [httpx.ConnectTimeout, httpx.ReadTimeout])
+def test_the_last_address_timing_out_at_the_deadline_reports_the_deadline(
+    web, monkeypatch, final_error
+) -> None:
+    """VR-e03a4695: when earlier addresses spend most of the budget, the last
+    address runs on a timeout shortened to what remains; its timeout must
+    report the 45 second deadline, not the 15 second per-request error."""
+    clock = [0.0]
+    monkeypatch.setattr(article_reader.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        article_reader,
+        "_resolve",
+        lambda host: ["93.184.215.14", "93.184.215.15"],
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "93.184.215.14":
+            clock[0] += 35.0
+            raise httpx.ConnectError("dropped", request=req)
+        clock[0] += 10.0  # the shortened attempt expires exactly at t=45
+        raise final_error("timed out", request=req)
+
+    _RecordingTransport.reset(handler)
+    monkeypatch.setattr(article_reader, "_transport", _RecordingTransport())
+    art = article_reader.fetch("https://slow.example/")
+    assert art.error and "took longer than 45 seconds" in art.error
+    assert [r.url.host for r in _RecordingTransport.all_requests()] == [
+        "93.184.215.14",
+        "93.184.215.15",
+    ]
 
 
 def test_dns_time_is_deducted_from_the_hop_timeout(web, monkeypatch) -> None:
