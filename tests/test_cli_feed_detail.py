@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import time
+from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -816,3 +820,186 @@ def test_open_on_a_malformed_url_exits_2_with_a_json_error(server, browser, caps
     assert out == ""
     error = json.loads(err.strip().splitlines()[-1])
     assert "not_found" in json.dumps(error) and "no web link" in json.dumps(error)
+
+
+# --- feed.row hardening: bounded nesting (#526) and boolean flags (#532) ---------
+
+
+def test_feed_row_keeps_an_ordinary_top_level_and_one_level_child_unchanged() -> None:
+    child = _entry(" Child ", fold="+1 more", more=[_entry("Grandchild")])
+    parent = _entry(" Parent ", fold="+1 more", more=[child])
+    out = feed.row(parent)
+    assert out["title"] == "Parent" and out["fold"] == "+1 more"
+    assert [c["title"] for c in out["more"]] == ["Child"]
+    assert out["more"][0]["more"] == [] and out["more"][0]["fold"] is None
+    assert out["more"][0]["url"] == child["url"]
+
+
+def test_feed_row_does_not_recurse_into_deep_or_cyclic_more() -> None:
+    deep = _entry("Deepest")
+    for i in range(5000):
+        deep = _entry(f"Level {i}", more=[deep])
+    out = feed.row(deep)
+    assert out["more"][0]["title"] == "Level 4998"
+    assert out["more"][0]["more"] == []
+
+    child = _entry("Child", fold="+1 more")
+    parent = _entry("Parent", more=[child])
+    child["more"] = [parent]  # cycle: parent -> child -> parent
+    out = feed.row(parent)
+    assert out["more"][0]["title"] == "Child"
+    assert out["more"][0]["more"] == [] and out["more"][0]["fold"] is None
+
+    selfish = _entry("Self")
+    selfish["more"] = [selfish]
+    out = feed.row(selfish)
+    assert out["more"][0]["title"] == "Self" and out["more"][0]["more"] == []
+
+
+def test_feed_row_guards_non_dict_entries_and_non_list_more() -> None:
+    assert feed.row(_entry("P", more="not-a-list"))["more"] == []
+    assert feed.row(_entry("P", more={"title": "Nope"}))["more"] == []
+    assert feed.row(_entry("P", more=None))["more"] == []
+    mixed = _entry("P", more=["nope", 123, None, _entry("Ok")])
+    assert [c["title"] for c in feed.row(mixed)["more"]] == ["Ok"]
+
+
+@pytest.mark.parametrize("flag", ["new", "upcoming", "live"])
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (True, True),
+        (False, False),
+        (None, False),
+        ("true", False),
+        ("false", False),
+        ("", False),
+        (1, False),
+        (0, False),
+        (1.5, False),
+        ([], False),
+    ],
+)
+def test_feed_row_boolean_flags_accept_only_actual_booleans(flag, value, expected) -> None:
+    assert feed.row(_entry("T", **{flag: value}))[flag] is expected
+    parent = _entry("P", more=[_entry("Child", **{flag: value})])
+    assert feed.row(parent)["more"][0][flag] is expected
+
+
+@pytest.mark.parametrize("flag", ["new", "upcoming", "live"])
+def test_feed_row_boolean_flags_missing_read_as_false(flag) -> None:
+    entry = _entry("T")
+    del entry[flag]
+    assert feed.row(entry)[flag] is False
+
+
+# --- feed.exact_time: naive stamps are UTC, never the host zone (#527) ---------------
+
+
+def test_exact_time_converts_aware_utc_and_offset_stamps_to_the_account_zone() -> None:
+    zone = ZoneInfo("America/Los_Angeles")  # PDT, UTC-7 in October
+    expected = datetime(2026, 10, 17, 6, 2, tzinfo=zone)
+    for stamp in (
+        "2026-10-17T13:02:00Z",
+        "2026-10-17T13:02:00+00:00",
+        "2026-10-17T15:02:00+02:00",
+        "2026-10-17T08:02:00-05:00",
+    ):
+        assert feed.exact_time({"published_at": stamp}, zone) == expected
+
+
+def test_exact_time_treats_a_naive_stamp_as_utc_not_the_host_zone() -> None:
+    zone = ZoneInfo("America/Los_Angeles")
+    expected = datetime(2026, 10, 17, 6, 2, tzinfo=zone)
+    old_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "Pacific/Kiritimati"  # UTC+14, unlike UTC and the account zone
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        naive = feed.exact_time({"starts_at": "2026-10-17T13:02:00"}, zone)
+        aware_utc = feed.exact_time({"starts_at": "2026-10-17T13:02:00Z"}, zone)
+        assert naive == expected
+        assert naive == aware_utc
+        # With no account zone, a naive stamp still reads exactly like the same UTC stamp.
+        assert feed.exact_time({"published_at": "2026-10-17T13:02:00"}, None) == (
+            feed.exact_time({"published_at": "2026-10-17T13:02:00Z"}, None)
+        )
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {},
+        {"published_at": None},
+        {"starts_at": None, "published_at": None},
+        {"published_at": ""},
+        {"published_at": "not-a-time"},
+        {"starts_at": "2026-13-40T99:99:99"},
+        {"starts_at": "garbage", "published_at": "2026-10-17T13:02:00Z"},
+    ],
+)
+def test_exact_time_unreadable_or_missing_stamps_are_none(entry) -> None:
+    assert feed.exact_time(entry, ZoneInfo("America/Los_Angeles")) is None
+    assert feed.exact_time(entry, UTC) is None
+
+
+# --- feed.open_browser: only safe web URLs, validated first (#528) --------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://news.example/a",
+        "https://news.example/a?x=1&y=2",
+        "https://news.example:8443/a",
+        "https://[2606:4700:4700::1111]/a",
+        "HTTPS://news.example/a",
+    ],
+)
+def test_open_browser_accepts_safe_http_and_https_urls(browser, url) -> None:
+    assert feed.open_browser(url) is True
+    assert browser.calls == [url]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "mailto:someone@example.com",
+        "ftp://news.example/a",
+        "//news.example/a",
+        "/relative/path",
+        "news.example/a",
+        "https:///no-host",
+        "https://",
+        "http://?q=1",
+        "https://user@news.example/a",
+        "https://news.example:notaport/a",
+        "https://user:pass@news.example/a",
+        "https://:pass@news.example/a",
+        "https://news.example/a b",
+        " https://news.example/a",
+        "https://news.example/a ",
+        "https://news.example/a\tb",
+        "https://news.example/a\nb",
+        "https://news.example/a\rb",
+        "https://news.example/a\x07b",
+        "https://news.example/a\x1bb",
+        "https://news.example/a\x7fb",
+        "https://[broken/a",
+        "",
+    ],
+)
+def test_open_browser_refuses_unsafe_urls_without_launching(browser, monkeypatch, url) -> None:
+    # Validation runs before the BROWSER override, so even an explicit browser never fires.
+    monkeypatch.setenv("BROWSER", "/remote-cli/helpers/browser.sh")
+    assert feed.open_browser(url) is False
+    assert browser.calls == []
