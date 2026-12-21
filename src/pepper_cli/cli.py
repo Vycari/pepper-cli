@@ -8133,10 +8133,27 @@ def _read_cursor_state(path: str) -> int | _ScopedCursor | None:
     not exist.
 
     Raises ``ValueError`` for a file that exists but is neither: silently
-    restarting from 0 would replay the whole feed.
+    restarting from 0 would replay the whole feed. A symlink or a
+    non-regular file is refused before anything is read and is never
+    followed, mirroring ``credentials.load``: ``lstat`` classifies the path
+    itself, so a dangling link is refused here rather than read as missing.
+    Unlike ``credentials.load`` there is no ``O_NOFOLLOW`` open afterwards,
+    so a swap of the path between the ``lstat`` and the read is the residual
+    race on platforms without it (and on Windows, which has no equivalent).
     """
+    import stat
     from pathlib import Path
 
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(mode):
+        msg = f"cursor file {path!r} is a symbolic link, not a regular file; refusing to read it"
+        raise ValueError(msg)
+    if not stat.S_ISREG(mode):
+        msg = f"cursor file {path!r} is not a regular file; refusing to read it"
+        raise ValueError(msg)
     try:
         text = Path(path).read_text(encoding="utf-8").strip()
     except FileNotFoundError:
@@ -8177,6 +8194,13 @@ class _CursorFileTakenError(OSError):
     """The cursor file now holds another kind of watch's position (a scoped watch's under an
     unscoped run, or the reverse), written after this run checked it at start. It is left as
     it is; the run stops, through the same ``OSError`` path as an unwritable file."""
+
+
+class _CursorFileUnreadableError(OSError):
+    """The cursor file exists but could not be read or parsed (garbage contents, a refused
+    symlink or non-regular file, or a transient permission or I/O failure). It is left as it
+    is, never overwritten with this run's position; the run stops, through the same
+    ``OSError`` path as an unwritable file."""
 
 
 @contextlib.contextmanager
@@ -8239,15 +8263,21 @@ def _advance_cursor_file(
     touched: a scoped watch's under an unscoped write, a bare number under a scoped write, or
     a scoped file for another scope. A scoped write may replace only its own scope's file or
     ``started_from``, the scoped file this run read at start (a merged room's watch moving
-    its file to the survivor). A file that cannot be read is written as before (the
-    start-of-run checks refuse garbage).
+    its file to the survivor). A file that exists but cannot be read or parsed raises
+    :class:`_CursorFileUnreadableError` and is not touched either: only a genuinely absent
+    file (``_read_cursor_state`` returning ``None``) may be created, so a transient read
+    failure never discards a newer position this run could not inspect.
     """
     position = cursor.cursor if isinstance(cursor, _ScopedCursor) else cursor
     with _cursor_file_lock(path):
         try:
             on_disk = _read_cursor_state(path)
-        except (ValueError, OSError):
-            on_disk = None
+        except (ValueError, OSError) as exc:
+            msg = (
+                f"cursor file {path} could not be read ({exc}); it was not overwritten. "
+                "Fix or remove the cursor file and retry."
+            )
+            raise _CursorFileUnreadableError(msg) from exc
         if isinstance(cursor, _ScopedCursor):
             if isinstance(on_disk, int):
                 msg = (
@@ -8372,7 +8402,9 @@ def _unscoped_start_cursor(
     (``at_head``, with ``cursor`` 0 and nothing to send as a position) unless ``--start
     beginning`` asked for a replay from 0. A
     scoped watch's file is refused even with ``--since`` (the run would overwrite another
-    watch's position); an unreadable one only when ``--since`` does not make it moot.
+    watch's position); an unreadable one only when ``--since`` is absent (with ``--since``
+    the start does not need it, though a later advance still refuses to overwrite a file it
+    cannot read, see :func:`_advance_cursor_file`).
     ``action`` is the verb the refusal ends on ("Nothing was <action>.").
     """
     if _start_conflict(args):
@@ -8386,7 +8418,8 @@ def _unscoped_start_cursor(
         try:
             stored = _read_cursor_state(args.cursor_file)
         except (ValueError, OSError) as exc:
-            # With --since the file is only being checked, as before.
+            # With --since the file is only being checked here; the advance that would
+            # write it back still refuses a file it cannot read.
             stored = None
             if cursor is None:
                 _emit_error(args, "usage", str(exc))

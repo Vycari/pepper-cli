@@ -8,6 +8,8 @@ the ``--for`` tests drive ``watch_agent_events`` / ``watch_scoped_events`` the w
 from __future__ import annotations
 
 import json
+import os
+import sys
 from typing import Any
 
 import httpx
@@ -332,7 +334,9 @@ def test_a_scoped_watchs_cursor_file_is_refused(monkeypatch, capsys, tmp_path):
     assert cursor_file.read_text(encoding="utf-8").strip() == scoped.to_line()
 
 
-def test_a_garbage_cursor_file_is_refused_unless_since_is_given(monkeypatch, capsys, tmp_path):
+def test_a_garbage_cursor_file_is_refused_and_preserved_even_with_since(
+    monkeypatch, capsys, tmp_path
+):
     cursor_file = tmp_path / "cursor"
     cursor_file.write_text("not a cursor\n", encoding="utf-8")
     poll = _poll(monkeypatch, {"events": [], "next_after_id": 4})
@@ -341,8 +345,13 @@ def test_a_garbage_cursor_file_is_refused_unless_since_is_given(monkeypatch, cap
     assert "does not hold an integer cursor" in capsys.readouterr().err
     assert poll.calls == []
 
-    assert cli.main(["rooms", "poll", "--cursor-file", str(cursor_file), "--since", "4"]) == 0
-    assert cursor_file.read_text(encoding="utf-8").strip() == "4"
+    # With --since the start does not need the file, but advancing it does: the garbage is
+    # preserved and the run stops, rather than being overwritten with this run's position.
+    assert cli.main(["rooms", "poll", "--cursor-file", str(cursor_file), "--since", "4"]) == 1
+    err = capsys.readouterr().err
+    assert "could not be read" in err
+    assert "was not overwritten" in err
+    assert cursor_file.read_text(encoding="utf-8") == "not a cursor\n"
 
 
 def test_kinds_and_ignore_kinds_filter_the_output_but_the_cursor_moves(monkeypatch, capsys):
@@ -974,6 +983,103 @@ def test_a_writer_landing_inside_another_writers_read_cannot_rewind_the_file(mon
 
     assert b_was_blocked == [True]
     assert real_read(path) == 20
+
+
+def test_a_missing_cursor_file_is_created_by_an_advance(tmp_path):
+    """The genuinely absent case is the only one an advance may create."""
+    path = str(tmp_path / "cursor")
+
+    assert cli._read_cursor_state(path) is None
+    assert cli._advance_cursor_file(path, 12) == 12
+    assert cli._read_cursor_state(path) == 12
+
+
+def test_a_malformed_cursor_file_is_preserved_by_an_advance(tmp_path):
+    path = tmp_path / "cursor"
+    path.write_text("garbage\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="does not hold an integer cursor"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="could not be read"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.read_text(encoding="utf-8") == "garbage\n"
+
+
+def test_a_read_error_during_an_advance_preserves_the_file(monkeypatch, tmp_path):
+    """An injected transient failure while the lock is held must not be read as absent."""
+    path = tmp_path / "cursor"
+    path.write_text("30\n", encoding="utf-8")
+
+    def unreadable(_target):
+        raise OSError("input/output error")
+
+    monkeypatch.setattr(cli, "_read_cursor_state", unreadable)
+
+    with pytest.raises(cli._CursorFileUnreadableError, match="could not be read") as exc:
+        cli._advance_cursor_file(str(path), 12)
+
+    assert isinstance(exc.value.__cause__, OSError)
+    assert path.read_text(encoding="utf-8") == "30\n"
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win") or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="chmod 000 does not make a file unreadable to its owner on Windows, nor to root",
+)
+def test_an_unreadable_cursor_file_is_preserved_by_an_advance(tmp_path):
+    path = tmp_path / "cursor"
+    path.write_text("30\n", encoding="utf-8")
+    path.chmod(0o000)
+    try:
+        with pytest.raises(cli._CursorFileUnreadableError, match="could not be read"):
+            cli._advance_cursor_file(str(path), 12)
+    finally:
+        path.chmod(0o600)
+
+    assert path.read_text(encoding="utf-8") == "30\n"
+
+
+def test_a_symlink_to_a_regular_cursor_file_is_refused_and_unmodified(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("99\n", encoding="utf-8")
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.is_symlink()
+    assert target.read_text(encoding="utf-8") == "99\n"
+
+
+def test_a_dangling_cursor_symlink_is_refused_and_unmodified(tmp_path):
+    target = tmp_path / "missing"
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.is_symlink()
+    assert not target.exists()
+
+
+def test_a_directory_cursor_path_is_refused_and_unmodified(tmp_path):
+    path = tmp_path / "cursor"
+    path.mkdir()
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="not a regular file"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.is_dir()
+    assert list(path.iterdir()) == []
 
 
 def test_an_unscoped_write_never_overwrites_a_scoped_file_found_mid_run(tmp_path):
