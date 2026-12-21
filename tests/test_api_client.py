@@ -800,6 +800,133 @@ def test_device_poll_raises_api_error_on_other_4xx() -> None:
     assert ei.value.detail == "malformed device_code"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"status": None},
+        {"status": 200},
+        {"status": True},
+        {"status": ["pending"]},
+        {"status": {"value": "pending"}},
+    ],
+)
+def test_device_poll_rejects_missing_or_non_string_status(body: object) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    with pytest.raises(api_client.ApiError) as ei:
+        api_client.device_poll(
+            "http://example.com", SecretStr("pep_dev_abc"), client=_mock(handler)
+        )
+    assert ei.value.status == 200
+    assert ei.value.detail is not None
+    assert "'status'" in ei.value.detail
+    assert ei.value.body == ""
+
+
+@pytest.mark.parametrize("status", ["weird", "", "PENDING", "approved ", "slow_down"])
+def test_device_poll_rejects_unknown_status_including_slow_down_from_2xx(status: str) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"status": status, "interval": 5, "token": "pep_pat_sentinel"},
+        )
+
+    with pytest.raises(api_client.ApiError) as ei:
+        api_client.device_poll(
+            "http://example.com", SecretStr("pep_dev_abc"), client=_mock(handler)
+        )
+    assert ei.value.status == 200
+    assert ei.value.detail is not None
+    assert "'status'" in ei.value.detail
+    assert "not a supported value" in ei.value.detail
+    assert ei.value.body == ""
+    assert "pep_pat_sentinel" not in str(ei.value)
+    assert "pep_pat_sentinel" not in repr(ei.value)
+
+
+def test_device_poll_rejects_malformed_json() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not json")
+
+    with pytest.raises(api_client.ApiError) as ei:
+        api_client.device_poll(
+            "http://example.com", SecretStr("pep_dev_abc"), client=_mock(handler)
+        )
+    assert ei.value.detail is not None
+    assert "not valid JSON" in ei.value.detail
+    assert ei.value.body == ""
+
+
+@pytest.mark.parametrize("body", [[], "pending", 123])
+def test_device_poll_rejects_non_object_body(body: object) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    with pytest.raises(api_client.ApiError) as ei:
+        api_client.device_poll(
+            "http://example.com", SecretStr("pep_dev_abc"), client=_mock(handler)
+        )
+    assert ei.value.detail is not None
+    assert "not an object" in ei.value.detail
+
+
+@pytest.mark.parametrize("status", ["pending", "denied", "expired"])
+def test_device_poll_ignores_unknown_extra_fields(status: str) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": status, "future_field": {"x": 1}})
+
+    result = api_client.device_poll(
+        "http://example.com", SecretStr("pep_dev_abc"), client=_mock(handler)
+    )
+    assert result.status == status
+    assert result.token is None
+    assert result.user is None
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"interval": 0}, 0),
+        ({"interval": 5}, 5),
+        ({}, None),
+        ({"interval": None}, None),
+        ({"interval": "5"}, None),
+        ({"interval": 1.5}, None),
+        ({"interval": -1}, None),
+        ({"interval": True}, None),
+        ({"interval": [5]}, None),
+        ({"interval": {"seconds": 5}}, None),
+    ],
+)
+def test_device_poll_429_interval_kept_only_when_non_negative_int(
+    body: object, expected: int | None
+) -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json=body)
+
+    result = api_client.device_poll(
+        "http://example.com", SecretStr("pep_dev_abc"), client=_mock(handler)
+    )
+    assert result.status == "slow_down"
+    assert result.interval == expected
+
+
+def test_device_poll_429_without_a_json_object_body_has_no_interval() -> None:
+    responses = [httpx.Response(429, content=b"slow down"), httpx.Response(429, json=[1, 2])]
+    for response in responses:
+
+        def handler(_: httpx.Request, r: httpx.Response = response) -> httpx.Response:
+            return r
+
+        result = api_client.device_poll(
+            "http://example.com", SecretStr("pep_dev_abc"), client=_mock(handler)
+        )
+        assert result.status == "slow_down"
+        assert result.interval is None
+
+
 # ---------------------------------------------------------------------------
 # client capabilities (client-capabilities phase 4)
 
