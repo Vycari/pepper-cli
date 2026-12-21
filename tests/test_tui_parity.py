@@ -1080,8 +1080,6 @@ async def test_i_shows_the_room_info_card() -> None:
             < text.index("Apps")
             < text.index("Topics (2 active, 0 archived)")
         )
-        assert "Topics (2 active, 0 archived)" in text
-        assert text.index("Members (1)") < text.index("Apps") < text.index("Topics (2 active, 0 archived)")
 
         # Enter toggles without closing.
         await pilot.press("enter")
