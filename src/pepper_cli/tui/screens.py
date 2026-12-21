@@ -409,9 +409,9 @@ class InfoScreen(ModalScreen[None]):
                 )
 
             hint = (
-                "↑/↓ scrolls / navigates · Enter/Space toggles · Esc/q closes"
+                "↑/↓ scroll · Enter toggle · Esc close"
                 if has_collapsibles
-                else "↑/↓ scrolls · Esc/q closes"
+                else "↑/↓ scroll · Esc close"
             )
             yield Static(Text(hint, style="dim"))
 

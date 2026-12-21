@@ -1144,7 +1144,7 @@ async def test_room_info_sections_non_overflow_navigation_and_defaults() -> None
         assert "▶ Apps (2)" in str(headers[1].render())
         assert app.screen.focused is headers[0]
         hint = str(app.screen.query("Static").last().render())
-        assert hint == "↑/↓ scrolls / navigates · Enter/Space toggles · Esc/q closes"
+        assert hint == "↑/↓ scroll · Enter toggle · Esc close"
 
         # Down moves Members -> Apps and clamps without wrapping.
         await pilot.press("down")
@@ -1187,16 +1187,19 @@ async def test_room_info_sections_overflow_scroll_first_and_paging() -> None:
         body = app.screen.query_one("#info-body")
         headers = list(app.screen.query(_RoomInfoSectionHeader))
         sections = list(app.screen.query(_RoomInfoSection))
+        dialog = app.screen.query_one(".dialog")
         hint = app.screen.query("Static").last()
         assert body.max_scroll_y == 0
-        assert hint.region.bottom <= SIZE[1]
+        assert hint.region.height == 1
+        assert hint.region.bottom <= dialog.content_region.bottom
 
         # Expand 50 members: body overflows, footer stays on screen, focus stays on Members.
         await pilot.press("enter")
         await pilot.pause()
         assert sections[0].expanded is True
         assert body.max_scroll_y > 0
-        assert hint.region.bottom <= SIZE[1]
+        assert hint.region.height == 1
+        assert hint.region.bottom <= dialog.content_region.bottom
         assert app.screen.focused is headers[0]
 
         # Down scrolls first while scroll_y < max_scroll_y.
@@ -1252,7 +1255,7 @@ async def test_room_info_empty_and_unavailable_states_render_inline() -> None:
         assert "Members (0)" in text
         assert "none" in text
         assert "unavailable right now" in text
-        assert str(app.screen.query("Static").last().render()) == "↑/↓ scrolls · Esc/q closes"
+        assert str(app.screen.query("Static").last().render()) == "↑/↓ scroll · Esc close"
         await pilot.press("enter")
         await pilot.pause()
         assert isinstance(app.screen, InfoScreen)
