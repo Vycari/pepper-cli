@@ -288,7 +288,7 @@ class _RoomInfoSectionHeader(Static):
     ALLOW_SELECT = False
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("enter,space", "toggle", "Toggle section", show=False),
+        Binding("enter,space", "toggle_section", "Toggle section", show=False),
     ]
 
     def __init__(self, title: str, *, classes: str | None = None) -> None:
@@ -302,7 +302,7 @@ class _RoomInfoSectionHeader(Static):
     def set_expanded(self, expanded: bool) -> None:
         self.update(self._label(expanded))
 
-    def action_toggle(self) -> None:
+    def action_toggle_section(self) -> None:
         if isinstance(self.parent, _RoomInfoSection):
             self.parent.toggle()
 
