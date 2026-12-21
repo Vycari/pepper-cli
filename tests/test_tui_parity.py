@@ -21,6 +21,9 @@ from pepper_cli.tui.screens import (
     InfoScreen,
     JumpScreen,
     PickerScreen,
+    _RoomInfoSection,
+    _RoomInfoSectionHeader,
+    parse_room_info,
     room_info_text,
 )
 from tests import tui_support as ts
@@ -1058,9 +1061,315 @@ async def test_i_shows_the_room_info_card() -> None:
         await pilot.pause()
         await pilot.press("i")
         await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        sections = list(app.screen.query(_RoomInfoSection))
+        headers = list(app.screen.query(_RoomInfoSectionHeader))
+        assert len(sections) == 1
+        members_section = sections[0]
+        members_header = headers[0]
+        assert members_section.expanded is False
+        assert members_section._body.display is False
+        assert app.screen.focused is members_header
+        assert "▶ Members (1)" in str(members_header.render())
         text = " ".join(str(w.render()) for w in app.screen.query("Static"))
         assert "Trip planning" in text
-        assert "Members (1)" in text
+        assert "Apps" in text
+        assert "none installed" in text
+        assert "Topics (2 active, 0 archived)" in text
+        assert (
+            text.index("Members (1)")
+            < text.index("Apps")
+            < text.index("Topics (2 active, 0 archived)")
+        )
+        assert "Topics (2 active, 0 archived)" in text
+        assert text.index("Members (1)") < text.index("Apps") < text.index("Topics (2 active, 0 archived)")
+
+        # Enter toggles without closing.
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, InfoScreen)
+        assert members_section.expanded is True
+        assert members_section._body.display is True
+        assert "▼ Members (1)" in str(members_header.render())
+
+        # Space toggles back closed without closing.
+        await pilot.press("space")
+        await pilot.pause()
+        assert isinstance(app.screen, InfoScreen)
+        assert members_section.expanded is False
+        assert members_section._body.display is False
+
+        # Click focuses and toggles without closing.
+        await pilot.click(members_header)
+        await pilot.pause()
+        assert isinstance(app.screen, InfoScreen)
+        assert app.screen.focused is members_header
+        assert members_section.expanded is True
+        assert members_section._body.display is True
+
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+        # Reopening resets sections to closed and q closes.
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        assert app.screen.query_one(_RoomInfoSection).expanded is False
+        await pilot.press("q")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+
+async def test_room_info_sections_non_overflow_navigation_and_defaults() -> None:
+    info = {
+        "display_name": "Busy",
+        "kind": "group",
+        "members": [{"display_name": f"Member {i:02d}"} for i in range(3)],
+        "topics": [{"name": "t1", "archived": False}],
+        "apps": {"installed": [{"title": f"App {i:02d}"} for i in range(2)]},
+    }
+    server = ts.standard_server()
+    server.infos[ts.ROOM_A] = info
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        app.sidebar.select_key(f"room:{ts.ROOM_A}")
+        await pilot.pause()
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+
+        body = app.screen.query_one("#info-body")
+        sections = list(app.screen.query(_RoomInfoSection))
+        headers = list(app.screen.query(_RoomInfoSectionHeader))
+        assert body.max_scroll_y == 0
+        assert len(sections) == 2
+        assert all(not s.expanded and not s._body.display for s in sections)
+        assert "▶ Members (3)" in str(headers[0].render())
+        assert "▶ Apps (2)" in str(headers[1].render())
+        assert app.screen.focused is headers[0]
+        hint = str(app.screen.query("Static").last().render())
+        assert hint == "↑/↓ scrolls / navigates · Enter/Space toggles · Esc/q closes"
+
+        # Down moves Members -> Apps and clamps without wrapping.
+        await pilot.press("down")
+        await pilot.pause()
+        assert app.screen.focused is headers[1]
+        await pilot.press("down")
+        await pilot.pause()
+        assert app.screen.focused is headers[1]
+
+        # Up moves Apps -> Members and clamps without wrapping.
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.screen.focused is headers[0]
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.screen.focused is headers[0]
+
+        # Enter with focus cleared does not dismiss Room info.
+        app.screen.set_focus(None)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, InfoScreen)
+
+
+async def test_room_info_sections_overflow_scroll_first_and_paging() -> None:
+    info = {
+        "display_name": "Crowded",
+        "members": [{"display_name": f"Member {i:02d}"} for i in range(50)],
+        "topics": [{"name": "general", "archived": False}],
+        "apps": {"installed": [{"title": f"App {i:02d}"} for i in range(12)]},
+    }
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        app.push_screen(InfoScreen(parse_room_info(info)))
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+
+        body = app.screen.query_one("#info-body")
+        headers = list(app.screen.query(_RoomInfoSectionHeader))
+        sections = list(app.screen.query(_RoomInfoSection))
+        hint = app.screen.query("Static").last()
+        assert body.max_scroll_y == 0
+        assert hint.region.bottom <= SIZE[1]
+
+        # Expand 50 members: body overflows, footer stays on screen, focus stays on Members.
+        await pilot.press("enter")
+        await pilot.pause()
+        assert sections[0].expanded is True
+        assert body.max_scroll_y > 0
+        assert hint.region.bottom <= SIZE[1]
+        assert app.screen.focused is headers[0]
+
+        # Down scrolls first while scroll_y < max_scroll_y.
+        await pilot.press("down")
+        await pilot.pause()
+        assert body.scroll_y > 0
+        assert app.screen.focused is headers[0]
+
+        # PgDn / End / Up / Home scroll without moving highlight.
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert app.screen.focused is headers[0]
+        await pilot.press("end")
+        await until(pilot, lambda: body.scroll_y == body.max_scroll_y)
+        assert app.screen.focused is headers[0]
+
+        # Next Down at max_scroll_y moves highlight to Apps and keeps it visible.
+        await pilot.press("down")
+        await pilot.pause()
+        assert app.screen.focused is headers[1]
+
+        # Up scrolls back to 0 before moving highlight back to Members.
+        await pilot.press("up")
+        await pilot.pause()
+        assert body.scroll_y < body.max_scroll_y
+        assert app.screen.focused is headers[1]
+
+        await pilot.press("home")
+        await until(pilot, lambda: body.scroll_y == 0)
+        assert app.screen.focused is headers[1]
+
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.screen.focused is headers[0]
+
+
+async def test_room_info_empty_and_unavailable_states_render_inline() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+
+        # Case 1: empty members + unavailable apps -> zero collapsibles.
+        app.push_screen(
+            InfoScreen(parse_room_info({"display_name": "Empty", "apps": {"unavailable": True}}))
+        )
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+        assert list(app.screen.query(_RoomInfoSection)) == []
+        body = app.screen.query_one("#info-body")
+        assert app.screen.focused is body
+        text = " ".join(str(w.render()) for w in app.screen.query("Static"))
+        assert "Members (0)" in text
+        assert "none" in text
+        assert "unavailable right now" in text
+        assert str(app.screen.query("Static").last().render()) == "↑/↓ scrolls · Esc/q closes"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, InfoScreen)
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+        # Case 2: empty members + empty apps -> inline "none installed".
+        app.push_screen(
+            InfoScreen(parse_room_info({"display_name": "NoApps", "apps": {"installed": []}}))
+        )
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+        assert list(app.screen.query(_RoomInfoSection)) == []
+        text = " ".join(str(w.render()) for w in app.screen.query("Static"))
+        assert "none installed" in text
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+        # Case 3: empty members + installed apps -> Apps header gets initial focus.
+        app.push_screen(
+            InfoScreen(
+                parse_room_info(
+                    {"display_name": "AppsOnly", "apps": {"installed": [{"title": "Notes"}]}}
+                )
+            )
+        )
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+        headers = list(app.screen.query(_RoomInfoSectionHeader))
+        assert len(headers) == 1
+        assert "▶ Apps (1)" in str(headers[0].render())
+        assert app.screen.focused is headers[0]
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+
+async def test_room_info_modal_renders_literal_markup_and_strips_ansi() -> None:
+    info = {
+        "display_name": "[red]Room[/red]\x1b[2J",
+        "kind": "[bold]group[/bold]\x1b[31m",
+        "members": [{"display_name": "[blue]Ada[/blue]\x1b[0m", "role": "[dim]admin[/dim]"}],
+        "topics": [],
+        "apps": {"installed": [{"title": "[green]Notes[/green]\x1b[2J"}]},
+    }
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        app.push_screen(InfoScreen(parse_room_info(info)))
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+
+        sections = list(app.screen.query(_RoomInfoSection))
+        for section in sections:
+            section.toggle()
+        await pilot.pause()
+
+        rendered = " ".join(str(w.render()) for w in app.screen.query("Static"))
+        assert "[red]Room[/red]" in rendered
+        assert "[bold]group[/bold]" in rendered
+        assert "[blue]Ada[/blue]" in rendered
+        assert "[dim]admin[/dim]" in rendered
+        assert "[green]Notes[/green]" in rendered
+        assert "\x1b" not in rendered
+
+
+async def test_i_opens_collapsible_room_info_from_thread_notes_and_todos() -> None:
+    server = ts.standard_server()
+    server.launchers[ts.ROOM_A] = [
+        ts.tile("todo", "Todos", ts.ROOM_A),
+        ts.tile("notes", "Notes", ts.ROOM_A),
+    ]
+    server.infos[ts.ROOM_A] = {
+        "group_id": ts.ROOM_A,
+        "display_name": "Trip planning",
+        "kind": "group",
+        "members": [{"display_name": "Ada", "role": "owner", "is_you": True}],
+        "topics": [{"name": "chat", "archived": False}],
+        "apps": {"installed": [{"title": "Todos"}, {"title": "Notes"}]},
+    }
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        app.open_conversation(state.Conversation(ts.ROOM_A, ts.TOPIC_A1))
+        await until(pilot, lambda: "flight options" in body_text(app))
+
+        # From room thread.
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        assert len(app.screen.query(_RoomInfoSection)) == 2
+        assert all(not s.expanded for s in app.screen.query(_RoomInfoSection))
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+        # From room Todos pane.
+        await pilot.press("a")
+        await until(pilot, lambda: isinstance(app.screen, PickerScreen))
+        await pilot.press("1")
+        await until(pilot, lambda: app.pane is not None and app.pane.slug == "todo")
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        assert len(app.screen.query(_RoomInfoSection)) == 2
+        assert all(not s.expanded for s in app.screen.query(_RoomInfoSection))
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+        # From room Notes pane.
+        await pilot.press("a")
+        await until(pilot, lambda: isinstance(app.screen, PickerScreen))
+        await pilot.press("2")
+        await until(pilot, lambda: app.pane is not None and app.pane.slug == "notes")
+        await pilot.press("i")
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        assert len(app.screen.query(_RoomInfoSection)) == 2
+        assert all(not s.expanded for s in app.screen.query(_RoomInfoSection))
         await pilot.press("escape")
         await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
 
