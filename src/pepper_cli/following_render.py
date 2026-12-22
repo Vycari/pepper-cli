@@ -34,8 +34,10 @@ def web_link(url: object) -> str | None:
     A URL that does not parse, or that carries whitespace, a control character, an escape
     sequence or an invisible format character, is refused rather than repaired, so whatever
     comes back is exactly what the server sent: nothing is HTML-decoded or percent-encoded,
-    and IPv6 brackets stay as they are. Markup safety is not this function's job: ``linked``
-    attaches the URL as a style, never as markup text.
+    and IPv6 brackets stay as they are. A URL with userinfo or a malformed or out of range
+    port is refused too, matching ``feed._is_safe_web_url``, so the ``feed show --open`` gate
+    and a terminal hyperlink agree on what is a usable link. Markup safety is not this
+    function's job: ``linked`` attaches the URL as a style, never as markup text.
     """
     if not isinstance(url, str):
         return None
@@ -45,9 +47,11 @@ def web_link(url: object) -> str | None:
     try:
         parts = urlsplit(text)
         host = parts.hostname
+        _ = parts.port  # raises ValueError on a malformed or out of range port
+        has_userinfo = parts.username is not None or parts.password is not None
     except ValueError:  # "https://[broken": one bad link must not stop the feed rendering
         return None
-    if parts.scheme.lower() not in ("http", "https") or not host:
+    if parts.scheme.lower() not in ("http", "https") or not host or has_userinfo:
         return None
     return text
 

@@ -822,6 +822,56 @@ def test_open_on_a_malformed_url_exits_2_with_a_json_error(server, browser, caps
     assert "not_found" in json.dumps(error) and "no web link" in json.dumps(error)
 
 
+_UNSAFE_OPEN_URLS = [
+    "https://user@news.example/a",
+    "https://user:pass@news.example/a",
+    "https://news.example:notaport/a",
+    "https://news.example:99999/a",
+]
+
+
+@pytest.mark.parametrize("url", _UNSAFE_OPEN_URLS)
+def test_open_refuses_a_url_with_userinfo_or_a_bad_port(server, browser, capsys, url) -> None:
+    server.routes["/api/v1/apps/following/data"] = httpx.Response(200, json=_doc_with_url(url))
+    n = _numbers(capsys)["Rock & Roll"]
+    rc, out, err = _run(capsys, "feed", "show", str(n), "--open")
+    assert rc == 2
+    assert out == ""
+    assert browser.calls == []
+    assert "no web link" in err
+
+
+@pytest.mark.parametrize("url", _UNSAFE_OPEN_URLS)
+def test_open_refuses_a_url_with_userinfo_or_a_bad_port_with_a_json_error(
+    server, browser, capsys, url
+) -> None:
+    server.routes["/api/v1/apps/following/data"] = httpx.Response(200, json=_doc_with_url(url))
+    n = _numbers(capsys)["Rock & Roll"]
+    rc, out, err = _run(capsys, "feed", "show", str(n), "--open", "--json")
+    assert rc == 2
+    assert out == ""
+    assert browser.calls == []
+    error = json.loads(err.strip().splitlines()[-1])
+    assert error["error"]["code"] == "not_found"
+    assert "no web link" in error["error"]["message"]
+
+
+@pytest.mark.parametrize("url", _UNSAFE_OPEN_URLS)
+def test_a_url_with_userinfo_or_a_bad_port_is_no_link(url) -> None:
+    from pepper_cli import following_render
+
+    assert following_render.web_link(url) is None
+
+
+@pytest.mark.parametrize("url", _UNSAFE_OPEN_URLS)
+def test_a_url_with_userinfo_or_a_bad_port_gets_no_terminal_link(monkeypatch, url) -> None:
+    from pepper_cli import following_render
+
+    buf = _terminal(monkeypatch, tty=True)
+    following_render.render_feed([_entry("Bad", url=url)])
+    assert _link_targets(buf.getvalue()) == []
+
+
 # --- feed.row hardening: bounded nesting (#526) and boolean flags (#532) ---------
 
 
