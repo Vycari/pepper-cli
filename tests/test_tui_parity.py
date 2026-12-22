@@ -1395,6 +1395,33 @@ async def test_a_long_room_info_card_scrolls_and_still_closes(close: str) -> Non
         await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
 
 
+async def test_room_info_check_action_disables_enter_in_card_mode_only() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+
+        # RoomInfoCard mode with zero collapsibles: Enter binding is disabled.
+        app.push_screen(
+            InfoScreen(parse_room_info({"display_name": "Empty", "apps": {"unavailable": True}}))
+        )
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+        assert app.screen.check_action("close_if_plain", ()) is False
+        assert "enter" not in app.screen.active_bindings
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+        # Plain Text mode: Enter binding stays enabled.
+        app.push_screen(InfoScreen(room_info_text({"display_name": "Plain"})))
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+        await pilot.pause()
+        assert app.screen.check_action("close_if_plain", ()) is True
+        assert "enter" in app.screen.active_bindings
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, InfoScreen))
+
+
 def test_room_info_text_survives_odd_and_hostile_values() -> None:
     out = room_info_text(
         {
