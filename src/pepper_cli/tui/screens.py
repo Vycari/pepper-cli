@@ -415,6 +415,11 @@ class InfoScreen(ModalScreen[None]):
             )
             yield Static(Text(hint, style="dim"))
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "close_if_plain":
+            return isinstance(self._body, Text)
+        return True
+
     def action_close(self) -> None:
         self.dismiss(None)
 
