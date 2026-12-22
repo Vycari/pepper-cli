@@ -543,6 +543,31 @@ def test_download_takeout_refuses_a_zip_with_an_unsupported_compression_method(t
     _assert_download_refuses_body(tmp_path, body)
 
 
+def _duplicate_name_zip_with_corrupt_first_entry() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("data.txt", "hello world " * 20)
+        archive.writestr("data.txt", "hello world " * 20)
+    data = bytearray(buffer.getvalue())
+    # Corrupt the first copy's compressed data. testzip() reopens by name and
+    # resolves duplicates to the last (valid) copy, so it reports no error;
+    # only opening each ZipInfo directly reaches the corrupt first entry.
+    first_offset = 0
+    filename_len, extra_len = struct.unpack_from("<HH", data, first_offset + 26)
+    data_start = first_offset + 30 + filename_len + extra_len
+    data[data_start] ^= 0xFF
+    data[data_start + 1] ^= 0xFF
+    return bytes(data)
+
+
+def test_download_takeout_refuses_a_zip_with_a_corrupt_duplicate_entry(tmp_path) -> None:
+    body = _duplicate_name_zip_with_corrupt_first_entry()
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        assert len(archive.infolist()) == 2
+        assert archive.testzip() is None  # by-name check misses the first copy
+    _assert_download_refuses_body(tmp_path, body)
+
+
 def test_download_takeout_refuses_a_zip_with_damaged_zstd_data(tmp_path) -> None:
     zstd = pytest.importorskip(
         "compression.zstd", reason="compression.zstd is not available before Python 3.14"

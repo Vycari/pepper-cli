@@ -6903,28 +6903,34 @@ _INVALID_TAKEOUT_ARCHIVE_ERRORS = _takeout_archive_error_types()
 def _validate_takeout_archive(part_path: str, *, status: int) -> None:
     """Raise :class:`InvalidTakeoutArchiveError` unless ``part_path`` is a readable ZIP.
 
-    Reopens the staged file by path (#534): :meth:`zipfile.ZipFile.testzip`
-    reads each entry in bounded chunks to check its CRC, so validation
-    never buffers the whole archive (or a whole entry) in memory, matching
-    the streaming download. A zero-entry archive (a bare end-of-central-
+    Reopens the staged file by path (#534) and reads every entry in bounded
+    chunks to check its CRC, so validation never buffers the whole archive
+    (or a whole entry) in memory, matching the streaming download. Each
+    :class:`zipfile.ZipInfo` is opened directly and streamed to EOF: going
+    through :meth:`zipfile.ZipFile.testzip` would reopen duplicate names by
+    filename, resolving to the last copy and never checking a corrupt
+    earlier duplicate (#540). A zero-entry archive (a bare end-of-central-
     directory record) is refused too: a real takeout always carries entries,
-    and an empty body fails here either way because it is not a ZIP file
-    at all. ``status`` is the HTTP status the 2xx response arrived with,
-    carried through so the error reports what the server actually sent.
-    Decompressor and name decoding failures on malformed archives are
-    translated the same way (#540, :data:`_INVALID_TAKEOUT_ARCHIVE_ERRORS`).
+    and an empty body fails here either way because it is not a ZIP file at
+    all. ``status`` is the HTTP status the 2xx response arrived with, carried
+    through so the error reports what the server actually sent. Decompressor
+    and name decoding failures on malformed archives are translated the same
+    way (#540, :data:`_INVALID_TAKEOUT_ARCHIVE_ERRORS`).
     """
     detail = "Downloaded takeout body is not a readable ZIP archive; no file was replaced."
-    has_entries = False
-    bad_entry: str | None = None
     try:
         with zipfile.ZipFile(part_path) as archive:
-            has_entries = bool(archive.infolist())
-            bad_entry = archive.testzip()
+            entries = archive.infolist()
+            if not entries:
+                raise InvalidTakeoutArchiveError(status, detail)
+            for entry in entries:
+                with archive.open(entry) as stream:
+                    while stream.read(64 * 1024):
+                        pass
+    except InvalidTakeoutArchiveError:
+        raise
     except _INVALID_TAKEOUT_ARCHIVE_ERRORS as exc:
         raise InvalidTakeoutArchiveError(status, detail) from exc
-    if not has_entries or bad_entry is not None:
-        raise InvalidTakeoutArchiveError(status, detail)
 
 
 def _fsync_directory(path: str) -> None:
