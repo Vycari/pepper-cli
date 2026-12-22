@@ -24,6 +24,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import email.utils
+import importlib
 import json as _json
 import math
 import os
@@ -6850,6 +6851,55 @@ def _filename_from_content_disposition(value: str | None) -> str | None:
     return name
 
 
+def _takeout_archive_error_types() -> tuple[type[BaseException], ...]:
+    """The exception types reading a malformed archive raises in :mod:`zipfile`.
+
+    Every entry is a failure the archive bytes themselves cause inside the
+    small ``try`` in :func:`_validate_takeout_archive`, which only opens the
+    staged file we just wrote: structure errors, truncated reads, encrypted
+    entries, and damaged deflate streams, plus the failures ``zipfile``
+    dispatches on fields taken from the archive. An unsupported compression
+    method or ZIP version raises ``NotImplementedError``, a name that is not
+    valid UTF-8 raises ``UnicodeError`` (also a ``ValueError``, named here
+    for the name decoding case), corrupt header offsets raise ``ValueError``
+    when ``zipfile`` seeks with them, and a damaged LZMA or Zstandard stream
+    raises that decompressor's own error type. The LZMA and Zstandard types
+    are looked up by module name so a Python built without one of them (or
+    older than ``compression.zstd``, which arrived in 3.14) still validates
+    takeout archives instead of failing to import this module.
+    """
+    errors: list[type[BaseException]] = [
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        EOFError,
+        OSError,
+        RuntimeError,
+        zlib.error,
+        NotImplementedError,
+        UnicodeError,
+        ValueError,
+    ]
+    for module_name, error_name in (
+        ("lzma", "LZMAError"),
+        ("compression.zstd", "ZstdError"),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        error_type = getattr(module, error_name, None)
+        if isinstance(error_type, type) and issubclass(error_type, BaseException):
+            errors.append(error_type)
+    return tuple(errors)
+
+
+#: Malformed archive failures translated by :func:`_validate_takeout_archive`
+#: into :class:`InvalidTakeoutArchiveError` (#540), so a damaged or hostile
+#: 2xx body is reported like every other server failure instead of leaking
+#: past the CLI's ``ApiError`` handling as a traceback.
+_INVALID_TAKEOUT_ARCHIVE_ERRORS = _takeout_archive_error_types()
+
+
 def _validate_takeout_archive(part_path: str, *, status: int) -> None:
     """Raise :class:`InvalidTakeoutArchiveError` unless ``part_path`` is a readable ZIP.
 
@@ -6861,6 +6911,8 @@ def _validate_takeout_archive(part_path: str, *, status: int) -> None:
     and an empty body fails here either way because it is not a ZIP file
     at all. ``status`` is the HTTP status the 2xx response arrived with,
     carried through so the error reports what the server actually sent.
+    Decompressor and name decoding failures on malformed archives are
+    translated the same way (#540, :data:`_INVALID_TAKEOUT_ARCHIVE_ERRORS`).
     """
     detail = "Downloaded takeout body is not a readable ZIP archive; no file was replaced."
     has_entries = False
@@ -6869,14 +6921,7 @@ def _validate_takeout_archive(part_path: str, *, status: int) -> None:
         with zipfile.ZipFile(part_path) as archive:
             has_entries = bool(archive.infolist())
             bad_entry = archive.testzip()
-    except (
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        EOFError,
-        OSError,
-        RuntimeError,
-        zlib.error,
-    ) as exc:
+    except _INVALID_TAKEOUT_ARCHIVE_ERRORS as exc:
         raise InvalidTakeoutArchiveError(status, detail) from exc
     if not has_entries or bad_entry is not None:
         raise InvalidTakeoutArchiveError(status, detail)

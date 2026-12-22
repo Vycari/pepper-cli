@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import os
+import struct
 import sys
 import threading
 import zipfile
@@ -432,6 +433,126 @@ def test_download_takeout_refuses_an_empty_body_without_writing_a_file(tmp_path)
         api.download_takeout(out_path=str(out_path))
 
     assert list(tmp_path.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# Archive validation error translation (#540): failures zipfile raises for
+# a malformed archive while opening it or reading an entry in testzip (a
+# corrupt entry name, a damaged compressed stream, or a compression method
+# it does not support) must become InvalidTakeoutArchiveError too, not
+# tracebacks. Each payload below is first checked against zipfile directly
+# so the download assertion really exercises the new translation, then
+# served as a 200 body.
+
+
+def _assert_reading_archive_raises(body: bytes, error_type) -> None:
+    with pytest.raises(error_type), zipfile.ZipFile(io.BytesIO(body)) as archive:
+        archive.testzip()
+
+
+def _assert_download_refuses_body(tmp_path, body: bytes) -> None:
+    out_path = tmp_path / "out.zip"
+    out_path.write_bytes(b"previous complete archive")
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    with (
+        api_client.ApiClient(
+            server_url="http://example.com",
+            token=SecretStr("pep_pat_abc"),
+            client=_mock(handler),
+        ) as api,
+        pytest.raises(api_client.InvalidTakeoutArchiveError) as ei,
+    ):
+        api.download_takeout(out_path=str(out_path))
+
+    assert isinstance(ei.value, api_client.ApiError)
+    assert ei.value.status == 200
+    assert "not a readable ZIP archive" in (ei.value.detail or "")
+    assert out_path.read_bytes() == b"previous complete archive"
+    # The staging file is removed, not left beside the destination.
+    assert [p.name for p in tmp_path.iterdir()] == ["out.zip"]
+
+
+def _corrupt_utf8_filename_zip() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("caf\u00e9.txt", "hello takeout")
+    data = bytearray(buffer.getvalue())
+    name = "caf\u00e9.txt".encode()
+    # The name appears in the local header and the central directory. Break
+    # its UTF-8 decoding in both by replacing the first byte of the
+    # two-byte encoding of the accented character with 0xFF.
+    search_from = 0
+    while True:
+        position = data.find(name, search_from)
+        if position < 0:
+            break
+        data[position + 3] = 0xFF
+        search_from = position + 1
+    return bytes(data)
+
+
+def _damaged_compressed_zip(compression: int) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=compression) as archive:
+        archive.writestr("data.txt", "A" * 10000)
+    data = bytearray(buffer.getvalue())
+    filename_len, extra_len = struct.unpack_from("<HH", data, 26)
+    data_start = 30 + filename_len + extra_len
+    with zipfile.ZipFile(io.BytesIO(bytes(data))) as archive:
+        compressed_size = archive.infolist()[0].compress_size
+    data[data_start + compressed_size // 2] ^= 0xFF
+    return bytes(data)
+
+
+def _unsupported_compression_method_zip() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("data.txt", "hello takeout")
+    data = bytearray(buffer.getvalue())
+    unsupported_method = 99
+    # Local header compression method, and the central directory copy of it
+    # that zipfile dispatches on when the entry is opened.
+    struct.pack_into("<H", data, 8, unsupported_method)
+    central_offset = data.find(b"PK\x01\x02")
+    assert central_offset >= 0
+    struct.pack_into("<H", data, central_offset + 10, unsupported_method)
+    return bytes(data)
+
+
+def test_download_takeout_refuses_a_zip_with_a_corrupt_utf8_filename(tmp_path) -> None:
+    body = _corrupt_utf8_filename_zip()
+    _assert_reading_archive_raises(body, UnicodeDecodeError)
+    _assert_download_refuses_body(tmp_path, body)
+
+
+def test_download_takeout_refuses_a_zip_with_damaged_lzma_data(tmp_path) -> None:
+    lzma = pytest.importorskip("lzma", reason="lzma is not available on this Python")
+    if not hasattr(zipfile, "ZIP_LZMA"):
+        pytest.skip("zipfile has no LZMA support on this Python")
+    body = _damaged_compressed_zip(zipfile.ZIP_LZMA)
+    _assert_reading_archive_raises(body, lzma.LZMAError)
+    _assert_download_refuses_body(tmp_path, body)
+
+
+def test_download_takeout_refuses_a_zip_with_an_unsupported_compression_method(tmp_path) -> None:
+    body = _unsupported_compression_method_zip()
+    _assert_reading_archive_raises(body, NotImplementedError)
+    _assert_download_refuses_body(tmp_path, body)
+
+
+def test_download_takeout_refuses_a_zip_with_damaged_zstd_data(tmp_path) -> None:
+    zstd = pytest.importorskip(
+        "compression.zstd", reason="compression.zstd is not available before Python 3.14"
+    )
+    compression_method = getattr(zipfile, "ZIP_ZSTANDARD", None)
+    if compression_method is None:
+        pytest.skip("zipfile has no Zstandard support on this Python")
+    body = _damaged_compressed_zip(compression_method)
+    _assert_reading_archive_raises(body, zstd.ZstdError)
+    _assert_download_refuses_body(tmp_path, body)
 
 
 # ---------------------------------------------------------------------------
