@@ -1932,3 +1932,51 @@ def test_device_login_reports_a_malformed_start_response(
     err = capsys.readouterr().err
     assert "device-login response was unusable" in err
     assert "rejected" not in err
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"status": None},
+        {"status": 200},
+        {"status": "weird"},
+        {"status": "slow_down"},
+    ],
+)
+def test_device_login_malformed_poll_response_is_a_server_json_error(
+    tmp_home: Path, monkeypatch, no_sleep, capsys, body: object
+) -> None:
+    """End to end through the real device_poll parser: a malformed 2xx poll
+    body fails login closed with J8 code "server" (not "validation"), empty
+    stdout, and no credentials saved (VR-1c0c748d)."""
+    import json as _json
+
+    monkeypatch.setattr(
+        api_client,
+        "device_start",
+        lambda _server_url, _device_name, **_kw: _device_start(),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/device/poll"):
+            return httpx.Response(200, json=body)
+        raise AssertionError(f"unexpected request {request.url}")
+
+    def fake_make_http_client(*, timeout, **kwargs):
+        kwargs.pop("transport", None)
+        return httpx.Client(transport=httpx.MockTransport(handler), timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(api_client, "make_http_client", fake_make_http_client)
+
+    rc = cli.main(["login", "--server", "http://example.com", "--no-browser", "--json"])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    error = _json.loads(captured.err.strip().splitlines()[-1])["error"]
+    assert error["code"] == "server"
+    assert error["status"] is None
+    assert "device-login poll response was unusable" in error["message"]
+    assert "malformed response" in error["message"]
+    assert not credentials.credentials_path().exists()
