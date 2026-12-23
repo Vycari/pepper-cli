@@ -3772,6 +3772,13 @@ def _login_device(args: argparse.Namespace, server_url: str, *, open_browser: bo
         try:
             poll = api_client.device_poll(server_url, start.device_code)
         except api_client.ApiError as exc:
+            if exc.status < 400:  # a 2xx whose body failed validation (device_poll)
+                _emit_error(
+                    args,
+                    "server",
+                    f"The server's device-login poll response was unusable: {exc.detail}",
+                )
+                return 1
             _emit_error(
                 args,
                 _error_code_for_status(exc.status),

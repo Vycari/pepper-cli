@@ -1418,7 +1418,8 @@ class DevicePoll:
     ``status`` is one of ``"pending"``, ``"denied"``, ``"expired"``,
     ``"approved"``, or ``"slow_down"``. The last one is synthesized by
     :func:`device_poll` from the server's HTTP 429 response rather than
-    raised as an :class:`ApiError` — a poll loop treats "you're polling
+    raised as an :class:`ApiError` and is never accepted from a 2xx body:
+    a poll loop treats "you're polling
     too fast" as an ordinary backoff signal, not a failure. ``token`` /
     ``user`` are only populated when ``status == "approved"``;
     ``interval`` (seconds the server suggests backing off by) only when
@@ -1586,12 +1587,24 @@ def device_poll(
     timeout: float = DEFAULT_TIMEOUT,
     client: httpx.Client | None = None,
 ) -> DevicePoll:
-    """``POST /auth/device/poll``. One poll attempt — the caller loops.
+    """``POST /auth/device/poll``. One poll attempt; the caller loops.
 
     A 429 response ("you're polling too fast") maps to
     ``DevicePoll(status="slow_down", interval=...)`` rather than an
-    :class:`ApiError` — see :class:`DevicePoll`. Every other non-2xx
-    response still raises :class:`ApiError` normally.
+    :class:`ApiError` (see :class:`DevicePoll`). On that path ``interval``
+    is kept only when it is a non-negative int (bool excluded); a missing
+    or invalid value becomes ``None``, which the caller treats as its own
+    default backoff, instead of failing an otherwise ordinary slow-down
+    signal. Every other non-2xx response still raises :class:`ApiError`
+    normally.
+
+    On a 2xx response ``status`` must be a string in ``{"pending",
+    "denied", "expired", "approved"}``. ``slow_down`` is synthesized only
+    from HTTP 429 and is never accepted from a 2xx body. A missing,
+    non-string or unknown status raises a malformed-response
+    :class:`ApiError` (via :func:`_malformed`), so no ``DevicePoll`` is
+    constructed from a body the login loop cannot act on. Unknown extra
+    fields are ignored: the endpoint is additive-only.
     """
     server_url = server_url.rstrip("/")
     owns_client = client is None
@@ -1609,7 +1622,13 @@ def device_poll(
             except ValueError:
                 slow_body = {}
             if isinstance(slow_body, dict):
-                interval = slow_body.get("interval")
+                raw_interval = slow_body.get("interval")
+                if (
+                    isinstance(raw_interval, int)
+                    and not isinstance(raw_interval, bool)
+                    and raw_interval >= 0
+                ):
+                    interval = raw_interval
             return DevicePoll(status="slow_down", interval=interval)
         if resp.status_code >= 400:
             _raise_for_error(resp)
@@ -1619,7 +1638,11 @@ def device_poll(
         except (ValueError, _json.JSONDecodeError) as exc:
             raise _malformed(f"{what} is not valid JSON", status=resp.status_code) from exc
         body = _wire_row(raw_body, what)
-        status_value = body.get("status", "")
+        status_value = _wire_get(body, "status", what, str)
+        if status_value not in {"pending", "denied", "expired", "approved"}:
+            raise _malformed(
+                f"{what} field 'status' is not a supported value", status=resp.status_code
+            )
         if status_value == "approved":
             user_row = _wire_row(_wire_get(body, "user", what), "device poll user")
             return DevicePoll(
