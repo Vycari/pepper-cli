@@ -1241,6 +1241,149 @@ def test_a_restart_pushes_one_backlog_summary_and_no_old_messages(monkeypatch, t
     assert not [r for r in fake.requests if r.url.path.endswith("/messages")]
 
 
+def test_many_skipped_messages_keep_only_the_oldest_and_newest_timestamps(tmp_path):
+    pushed: list[tuple[str, dict[str, str]]] = []
+
+    class Sink:
+        def push(self, content, meta):
+            pushed.append((content, dict(meta)))
+
+    fake = _Fake()
+    api = api_client.ApiClient(
+        server_url=_SERVER,
+        token=SecretStr("pep_agt_abc"),
+        client=httpx.Client(transport=httpx.MockTransport(fake)),
+    )
+    parser, _ = cli._build_parser()
+    args = parser.parse_args(["agents", "claude-channel", "--room", _ROOM])
+    started = _now()
+    config = claude_channel.ChannelConfig(
+        server=_SERVER,
+        room=_ROOM,
+        topic=None,
+        cursor_file=str(tmp_path / "cursor"),
+        kinds=None,
+        ignore_kinds=frozenset(),
+        self_id=None,
+        started_at=started,
+    )
+    worker = claude_channel.ChannelWorker(
+        api,
+        config,
+        Sink(),
+        args,
+        room_id=_ROOM,
+        topic_id=None,
+        topics={
+            _TOPIC: claude_channel.TopicInfo(_ROOM, "Kitchen", "Dinner"),
+            _OTHER_TOPIC: claude_channel.TopicInfo(_ROOM, "Kitchen", "Chores"),
+        },
+        stored=None,
+        cursor=3,
+        allowed_rooms={_ROOM},
+        stop=threading.Event(),
+        resumed=True,
+    )
+
+    def skip(index: int, created: datetime, topic: str = _TOPIC) -> None:
+        worker._handle_event(
+            "message.created",
+            {
+                "payload": {
+                    "message_id": f"skipped-{index}",
+                    "topic_id": topic,
+                    "author_person_id": _ALICE,
+                },
+                "created_at": created.isoformat(),
+            },
+            index + 1,
+        )
+
+    def list_sizes() -> dict[str, int]:
+        return {name: len(value) for name, value in vars(worker).items() if isinstance(value, list)}
+
+    # An empty flush pushes nothing and leaves the empty state alone.
+    worker._flush_backlog()
+    assert pushed == []
+    assert worker.skipped_oldest is None
+    assert worker.skipped_newest is None
+
+    # One skip sets both bounds to that one time, and the flush resets them.
+    single = started - timedelta(days=3)
+    skip(0, single)
+    assert worker.skipped_oldest == single
+    assert worker.skipped_newest == single
+    worker._flush_backlog()
+    assert pushed == [
+        (
+            (
+                f"1 message(s) from before this session were not pushed, from {single.isoformat()} "
+                f"to {single.isoformat()}. By topic: {_TOPIC} (room_id {_ROOM}; "
+                f"Kitchen › Dinner): 1. "
+                "Run your catch-up with messages_list for each topic, from your checkpoints, "
+                "and tell your sponsor."
+            ),
+            {
+                "kind": "backlog",
+                "count": "1",
+                "oldest": single.isoformat(),
+                "newest": single.isoformat(),
+            },
+        )
+    ]
+    pushed.clear()
+    assert worker.skipped == {}
+    assert worker.skipped_oldest is None
+    assert worker.skipped_newest is None
+
+    smallest_sizes = list_sizes()
+    earliest = started - timedelta(days=2)
+    latest = started - timedelta(hours=1)
+    middle = started - timedelta(days=1)
+    for index in range(5000):
+        created = middle + timedelta(seconds=index)
+        if index == 1234:
+            created = earliest
+        elif index == 3456:
+            created = latest
+        skip(index + 1, created, _TOPIC if index % 2 == 0 else _OTHER_TOPIC)
+
+    assert not hasattr(worker, "skipped_times")
+    assert list_sizes() == smallest_sizes
+    assert isinstance(worker.skipped_oldest, datetime)
+    assert isinstance(worker.skipped_newest, datetime)
+    assert worker.skipped == {_TOPIC: 2500, _OTHER_TOPIC: 2500}
+    assert worker.skipped_oldest == earliest
+    assert worker.skipped_newest == latest
+
+    worker._flush_backlog()
+    assert pushed == [
+        (
+            (
+                f"5000 message(s) from before this session were not pushed, from "
+                f"{earliest.isoformat()} to {latest.isoformat()}. By topic: "
+                f"{_TOPIC} (room_id {_ROOM}; Kitchen › Dinner): 2500; "
+                f"{_OTHER_TOPIC} (room_id {_ROOM}; Kitchen › Chores): 2500. Run your "
+                "catch-up with messages_list for each topic, from your checkpoints, and tell "
+                "your sponsor."
+            ),
+            {
+                "kind": "backlog",
+                "count": "5000",
+                "oldest": earliest.isoformat(),
+                "newest": latest.isoformat(),
+            },
+        )
+    ]
+    assert worker.skipped == {}
+    assert worker.skipped_oldest is None
+    assert worker.skipped_newest is None
+
+    # A second flush with nothing newly skipped pushes nothing again.
+    worker._flush_backlog()
+    assert len(pushed) == 1
+
+
 def test_a_first_run_says_so_and_gives_no_count(monkeypatch):
     old = _now() - timedelta(days=1)
     fake = _Fake(_CONNECTED + _scope() + _event(4, created=old) + _PING)

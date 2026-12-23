@@ -471,7 +471,8 @@ class ChannelWorker:
         self.scope: api_client.WatchScope | None = None
         self.seen: collections.OrderedDict[str, None] = collections.OrderedDict()
         self.skipped: dict[str, int] = {}
-        self.skipped_times: list[datetime] = []
+        self.skipped_oldest: datetime | None = None
+        self.skipped_newest: datetime | None = None
         self.resync_pending = False
         self.resync_causes: dict[str, None] = {}
         self.delay = _WATCH_BACKOFF_START
@@ -514,7 +515,9 @@ class ChannelWorker:
         per_topic = "; ".join(
             f"{self._topic_words(topic_id)}: {count}" for topic_id, count in self.skipped.items()
         )
-        oldest, newest = min(self.skipped_times), max(self.skipped_times)
+        oldest, newest = self.skipped_oldest, self.skipped_newest
+        assert oldest is not None
+        assert newest is not None
         if self.first_run:
             content = (
                 "This channel has no earlier position to resume from (first run), so it did not "
@@ -539,7 +542,8 @@ class ChannelWorker:
             }
         self._push(content, meta)
         self.skipped.clear()
-        self.skipped_times.clear()
+        self.skipped_oldest = None
+        self.skipped_newest = None
 
     def _live_edge(self) -> None:
         """Tell Claude, once, that the channel started at the live edge: there is no backlog to
@@ -737,7 +741,10 @@ class ChannelWorker:
         created = _parse_time(event.get("created_at"))
         if not after_head and created is not None and created < self.cutoff:
             self.skipped[topic_id] = self.skipped.get(topic_id, 0) + 1
-            self.skipped_times.append(created)
+            if self.skipped_oldest is None or created < self.skipped_oldest:
+                self.skipped_oldest = created
+            if self.skipped_newest is None or created > self.skipped_newest:
+                self.skipped_newest = created
             self._remember(seen_key)
             return
         self._push_message(
