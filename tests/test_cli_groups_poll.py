@@ -1392,6 +1392,75 @@ def test_cursor_paths_without_a_trailing_slash_still_round_trip(tmp_path):
     assert cli._read_cursor_state(str(path)) == 13
 
 
+@pytest.mark.parametrize("suffix", ["/.", "/./", "/./."])
+def test_a_dangling_symlink_with_a_dot_component_is_refused_and_unmodified(tmp_path, suffix):
+    """VR-084294b6, VR-57db1456: pathlib strips a final dot component, so
+    "<link>/." would lock and replace the link itself; it must be refused."""
+    target = tmp_path / "missing"
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(f"{path}{suffix}")
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(f"{path}{suffix}", 12)
+    with pytest.raises(ValueError, match="symbolic link"), cli._cursor_file_lock(f"{path}{suffix}"):
+        pass
+
+    assert path.is_symlink()
+    assert not target.exists()
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_regular_file_and_a_missing_name_with_a_dot_component_are_refused(tmp_path):
+    """VR-57db1456: the dot form names a directory, never the file, so it is refused
+    instead of creating the name and failing on the next advance."""
+    path = tmp_path / "cursor"
+    path.write_text("30\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="trailing slash"):
+        cli._read_cursor_state(f"{path}/.")
+    with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+        cli._advance_cursor_file(f"{path}/.", 12)
+
+    assert path.read_text(encoding="utf-8") == "30\n"
+    assert not (tmp_path / "cursor.lock").exists()
+
+    missing = tmp_path / "newcursor"
+    with pytest.raises(ValueError, match="trailing slash"):
+        cli._read_cursor_state(f"{missing}/.")
+    with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+        cli._advance_cursor_file(f"{missing}/.", 12)
+
+    assert not missing.exists()
+    assert not (tmp_path / "newcursor.lock").exists()
+
+
+def test_a_directory_with_a_dot_component_is_refused_before_any_lock(tmp_path):
+    """VR-57db1456: no .lock inside the directory for the "/." form either."""
+    path = tmp_path / "cursor"
+    path.mkdir()
+    keep = path / "keep"
+    keep.write_text("keep\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        cli._read_cursor_state(f"{path}/.")
+    with pytest.raises(cli._CursorFileUnreadableError, match="not a regular file"):
+        cli._advance_cursor_file(f"{path}/.", 12)
+
+    assert list(path.iterdir()) == [keep]
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_an_empty_cursor_path_is_refused_instead_of_missing():
+    """VR-189d2790: Path("") is the working directory, so "" must fail closed
+    rather than read as an absent file and crash later on the first save."""
+    with pytest.raises(ValueError, match="empty"):
+        cli._read_cursor_state("")
+    with pytest.raises(cli._CursorFileUnreadableError, match="empty"):
+        cli._advance_cursor_file("", 12)
+
+
 def test_an_unscoped_write_never_overwrites_a_scoped_file_found_mid_run(tmp_path):
     path = str(tmp_path / "cursor")
     scoped = cli._ScopedCursor(

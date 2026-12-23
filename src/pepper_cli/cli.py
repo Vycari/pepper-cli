@@ -8130,42 +8130,55 @@ def _scoped_cursor_from_text(text: str) -> _ScopedCursor | None:
 def _cursor_path(path: str) -> str:
     r"""The cursor path to use, refusing forms that name something else.
 
-    A trailing separator (``/`` on POSIX, ``/`` or ``\\`` on Windows) makes
-    the name look like a directory: joining a lock name onto it would land
-    inside a directory or a symlink target, and classifying the name with
-    the slash in ``lstat`` follows a dangling link into a missing error.
-    Stripping the trailing separators (keeping a lone root) and classifying
-    that final component refuses every trailing form: a symlink (dangling
-    or not), a directory or other non-regular file, a regular file (POSIX
-    would answer ENOTDIR if the slash form were opened), and a missing
-    name. With no trailing separator a regular file and a genuinely absent
-    name (even under a missing parent) pass through unchanged, while an
-    existing link or non-regular file is refused here so no lock file or
-    write is attempted for it.
+    An empty path is refused: ``Path("")`` is the current directory, so the
+    lock and the write would act on the working directory while the read
+    treated the name as absent (VR-189d2790). A trailing separator (``/`` on
+    POSIX, ``/`` or ``\\`` on Windows) or a final dot component (``/.``,
+    ``/..``) makes the name a directory form: joining a lock name onto it
+    would land inside a directory or a symlink target, ``lstat`` with the
+    component in the name follows a dangling link into a missing error, and
+    ``pathlib.Path`` silently strips a final ``/.``, so the lock and the
+    write would act on a different path than the one classified
+    (VR-084294b6, VR-57db1456). Stripping the trailing separators (keeping a
+    lone root), normalizing a final dot component, and classifying that
+    final component refuses every such form: a symlink (dangling or not), a
+    directory or other non-regular file, a regular file (POSIX would answer
+    ENOTDIR if the slash form were opened), and a missing name. With no
+    directory form a regular file and a genuinely absent name (even under a
+    missing parent) pass through unchanged, while an existing link or
+    non-regular file is refused here so no lock file or write is attempted
+    for it.
     """
     import stat
 
     path = os.fspath(path)
+    if not path:
+        msg = "cursor file path is empty; refusing to use it"
+        raise ValueError(msg)
     separators = [os.sep, *([os.altsep] if os.altsep else [])]
-    has_trailing = bool(path) and path[-1] in separators
-    candidate = path.rstrip("".join(separators)) if has_trailing else path
-    if has_trailing and not candidate:
-        candidate = path
+    stripped = path.rstrip("".join(separators))
+    has_trailing = stripped != path or not stripped
+    candidate = stripped or path
+    if os.path.basename(candidate) in (".", ".."):
+        # "<name>/." and "<name>/.." are directory forms that pathlib would
+        # later normalize away, so classify the normalized target and refuse.
+        has_trailing = True
+        candidate = os.path.normpath(candidate)
     try:
         mode = os.lstat(candidate).st_mode
     except FileNotFoundError:
         if has_trailing:
             msg = (
-                f"cursor file {path!r} has a trailing slash but is not an existing "
-                "regular file; refusing to use it"
+                f"cursor file {path!r} has a trailing slash or dot component but is not "
+                "an existing regular file; refusing to use it"
             )
             raise ValueError(msg) from None
         return path
     except NotADirectoryError:
         if has_trailing:
             msg = (
-                f"cursor file {path!r} has a trailing slash but is not an existing "
-                "regular file; refusing to use it"
+                f"cursor file {path!r} has a trailing slash or dot component but is not "
+                "an existing regular file; refusing to use it"
             )
             raise ValueError(msg) from None
         raise
@@ -8177,8 +8190,8 @@ def _cursor_path(path: str) -> str:
         raise ValueError(msg)
     if has_trailing:
         msg = (
-            f"cursor file {path!r} has a trailing slash but {candidate!r} is a "
-            "regular file, not a directory; refusing to use it"
+            f"cursor file {path!r} has a trailing slash or dot component but "
+            f"{candidate!r} is a regular file; refusing to use it"
         )
         raise ValueError(msg)
     return path
