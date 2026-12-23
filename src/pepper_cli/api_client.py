@@ -2570,6 +2570,159 @@ def _profile_from_dict(raw: object) -> ProfileResponse:
     )
 
 
+# MIRROR: src/pepper/api/usage.py::UsageNight
+@dataclass(frozen=True)
+class UsageNight:
+    """One midnight's refill: the days saved once the local day ``day`` (``YYYY-MM-DD``) has
+    begun, and whether the allowance is full from then."""
+
+    day: str
+    days: float
+    full: bool = False
+
+
+# MIRROR: src/pepper/api/usage.py::UsageBucket
+@dataclass(frozen=True)
+class UsageBucket:
+    """What one charged kind of work used over the last 7 local days. ``bucket`` is open."""
+
+    bucket: str
+    label: str
+    days: float
+
+
+# MIRROR: src/pepper/api/usage.py::UsagePaused
+@dataclass(frozen=True)
+class UsagePaused:
+    """A feature paused while the allowance is used up. ``feature`` is open."""
+
+    feature: str
+    label: str
+
+
+# MIRROR: src/pepper/api/usage.py::UsageSkippedRun
+@dataclass(frozen=True)
+class UsageSkippedRun:
+    """A scheduled run the allowance skipped, and the local day it was due."""
+
+    task: str
+    day: str
+
+
+# MIRROR: src/pepper/api/usage.py::UsageHeaviestDay
+@dataclass(frozen=True)
+class UsageHeaviestDay:
+    """When behind: the day that used the most, and the label of what used most of it."""
+
+    day: str
+    days: float
+    mostly: str
+
+
+# MIRROR: src/pepper/api/usage.py::UsageResponse
+@dataclass(frozen=True)
+class UsageResponse:
+    """``GET /api/v1/usage``: the token owner's allowance, in days. Every date is the person's
+    own local day as ``YYYY-MM-DD``. It never carries a price."""
+
+    metered: bool
+    unavailable: bool
+    state: str
+    days_saved: float
+    cap_days: int
+    tier: str
+    tier_title: str
+    full: bool
+    behind: bool
+    no_refill: bool
+    chat_degraded: bool
+    brief_free: bool
+    today: str | None = None
+    full_on: str | None = None
+    back_on: str | None = None
+    refill_on: str | None = None
+    nights: list[UsageNight] = field(default_factory=list)
+    used_7d: list[UsageBucket] = field(default_factory=list)
+    paused: list[UsagePaused] = field(default_factory=list)
+    skipped: list[UsageSkippedRun] = field(default_factory=list)
+    heaviest: UsageHeaviestDay | None = None
+
+
+def _usage_from_dict(raw: object) -> UsageResponse:
+    what = "usage response"
+    body = _wire_row(raw, what)
+
+    def days(row: dict[str, Any], key: str = "days") -> float:
+        return float(_wire_get(row, key, what, int, float))
+
+    def flag(key: str) -> bool:
+        return bool(_wire_opt(body, key, what, False, bool))
+
+    def day(key: str) -> str | None:
+        return _wire_opt(body, key, what, None, str)
+
+    def rows[T](key: str, parse: Callable[[dict[str, Any]], T]) -> list[T]:
+        return _wire_rows(_wire_opt(body, key, what, [], list), what, parse)
+
+    heaviest: UsageHeaviestDay | None = None
+    if (raw_heaviest := _wire_opt(body, "heaviest", what, None, dict)) is not None:
+        heaviest = UsageHeaviestDay(
+            day=str(_wire_get(raw_heaviest, "day", what, str)),
+            days=days(raw_heaviest),
+            mostly=str(_wire_get(raw_heaviest, "mostly", what, str)),
+        )
+
+    return UsageResponse(
+        metered=bool(_wire_get(body, "metered", what, bool)),
+        unavailable=flag("unavailable"),
+        state=str(_wire_opt(body, "state", what, "normal", str)),
+        days_saved=float(_wire_opt(body, "days_saved", what, 0.0, int, float)),
+        cap_days=int(_wire_opt(body, "cap_days", what, 0, int)),
+        tier=str(_wire_opt(body, "tier", what, "", str)),
+        tier_title=str(_wire_opt(body, "tier_title", what, "", str)),
+        full=flag("full"),
+        behind=flag("behind"),
+        no_refill=flag("no_refill"),
+        chat_degraded=flag("chat_degraded"),
+        brief_free=flag("brief_free"),
+        today=day("today"),
+        full_on=day("full_on"),
+        back_on=day("back_on"),
+        refill_on=day("refill_on"),
+        nights=rows(
+            "nights",
+            lambda r: UsageNight(
+                day=str(_wire_get(r, "day", what, str)),
+                days=days(r),
+                full=bool(_wire_opt(r, "full", what, False, bool)),
+            ),
+        ),
+        used_7d=rows(
+            "used_7d",
+            lambda r: UsageBucket(
+                bucket=str(_wire_get(r, "bucket", what, str)),
+                label=str(_wire_get(r, "label", what, str)),
+                days=days(r),
+            ),
+        ),
+        paused=rows(
+            "paused",
+            lambda r: UsagePaused(
+                feature=str(_wire_get(r, "feature", what, str)),
+                label=str(_wire_get(r, "label", what, str)),
+            ),
+        ),
+        skipped=rows(
+            "skipped",
+            lambda r: UsageSkippedRun(
+                task=str(_wire_get(r, "task", what, str)),
+                day=str(_wire_get(r, "day", what, str)),
+            ),
+        ),
+        heaviest=heaviest,
+    )
+
+
 # MIRROR: src/pepper/api/hubs.py::HubsResponse
 @dataclass(frozen=True)
 class Hubs:
@@ -3355,6 +3508,13 @@ class ApiClient:
         404 when the ``profiles`` rollout does not reach the caller (or an older server).
         """
         return _profile_from_dict(self._request("GET", "/api/v1/profile").json())
+
+    def usage(self) -> UsageResponse:
+        """``GET /api/v1/usage``: the token owner's allowance, in days.
+
+        404 when the ``allowance-view`` rollout does not reach the caller (or an older server).
+        """
+        return _usage_from_dict(self._request("GET", "/api/v1/usage").json())
 
     def graph_people(
         self,

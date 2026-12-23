@@ -167,6 +167,7 @@ from pepper_cli import (
     stickers_view,
     todos_view,
     turn,
+    usage_view,
     whimsy,
     window_title,
 )
@@ -756,6 +757,7 @@ _GATED_COMMANDS = {
     "graph": "entity-graph",
     "stickers": "achievements",
     "profile": "profiles",
+    "usage": "allowance-view",
 }
 
 #: Absolute deadline for the help-time rollout read. httpx timeouts are per step,
@@ -1300,6 +1302,21 @@ def _build_parser(
         parents=[_json_parent],
     )
     p.set_defaults(handler=cmd_profile)
+
+    p = _add_gated_subparser(
+        sub,
+        "usage",
+        hidden=hidden,
+        help_text="Your allowance: days saved, when it refills and what used it.",
+        description=(
+            "Show your allowance in days: how many you have saved (or how far behind you are), "
+            "the next nights' refills, what is paused while it is used up, and what used it over "
+            "the last 7 days. Read-only. Only available once the allowance view is turned on "
+            "for your account."
+        ),
+        parents=[_json_parent],
+    )
+    p.set_defaults(handler=cmd_usage)
 
     p_hubs = sub.add_parser(
         "hubs",
@@ -12519,6 +12536,31 @@ def cmd_profile(args: argparse.Namespace) -> int:
         return 0
 
     return _run_personal(args, run, _report_profile_error)
+
+
+def _report_usage_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
+    """A 404 means the ``allowance-view`` rollout does not reach this account (or an older
+    server has no such route); say so rather than printing a bare "Not Found"."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "Your allowance is not available here yet (or this server is too old).",
+            status=404,
+        )
+        return 1
+    return _fail_api(args, exc)
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    """``pepper usage [--json]``: ``GET /api/v1/usage``."""
+
+    def run(api: api_client.ApiClient) -> int:
+        result = api.usage()
+        _emit(result, args, lambda: usage_view.show(result))
+        return 0
+
+    return _run_personal(args, run, _report_usage_error)
 
 
 def _report_graph_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
