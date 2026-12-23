@@ -1452,6 +1452,24 @@ def test_a_directory_with_a_dot_component_is_refused_before_any_lock(tmp_path):
     assert not (tmp_path / "cursor.lock").exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="drive-only and UNC roots are Windows forms")
+def test_a_drive_only_or_unc_root_cursor_path_is_refused(monkeypatch):
+    """VR-57db1456: an absent drive or share root has an empty Path name, so the
+    lock's with_name would fail mid-run; refuse it at startup instead."""
+
+    def absent(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(cli.os, "lstat", absent)
+    for form in ("Z:", "\\\\server\\share", "//server/share"):
+        with pytest.raises(ValueError, match="trailing slash"):
+            cli._read_cursor_state(form)
+        with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+            cli._advance_cursor_file(form, 12)
+        with pytest.raises(ValueError, match="trailing slash"), cli._cursor_file_lock(form):
+            pass
+
+
 def test_an_empty_cursor_path_is_refused_instead_of_missing():
     """VR-189d2790: Path("") is the working directory, so "" must fail closed
     rather than read as an absent file and crash later on the first save."""

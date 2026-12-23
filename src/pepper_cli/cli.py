@@ -8159,26 +8159,30 @@ def _cursor_path(path: str) -> str:
     stripped = path.rstrip("".join(separators))
     has_trailing = stripped != path or not stripped
     candidate = stripped or path
-    if os.path.basename(candidate) in (".", ".."):
+    final_name = os.path.basename(candidate)
+    if final_name in (".", "..") or not final_name:
         # "<name>/." and "<name>/.." are directory forms that pathlib would
-        # later normalize away, so classify the normalized target and refuse.
+        # later normalize away, and an empty final name (a Windows drive-only
+        # "Z:" or a UNC share root) can never name a cursor file: Path().name is
+        # empty there and with_name raises mid-run. Classify and refuse them.
         has_trailing = True
-        candidate = os.path.normpath(candidate)
+        if final_name in (".", ".."):
+            candidate = os.path.normpath(candidate)
     try:
         mode = os.lstat(candidate).st_mode
     except FileNotFoundError:
         if has_trailing:
             msg = (
-                f"cursor file {path!r} has a trailing slash or dot component but is not "
-                "an existing regular file; refusing to use it"
+                f"cursor file {path!r} has a trailing slash, dot component or root form "
+                "but is not an existing regular file; refusing to use it"
             )
             raise ValueError(msg) from None
         return path
     except NotADirectoryError:
         if has_trailing:
             msg = (
-                f"cursor file {path!r} has a trailing slash or dot component but is not "
-                "an existing regular file; refusing to use it"
+                f"cursor file {path!r} has a trailing slash, dot component or root form "
+                "but is not an existing regular file; refusing to use it"
             )
             raise ValueError(msg) from None
         raise
@@ -8190,8 +8194,8 @@ def _cursor_path(path: str) -> str:
         raise ValueError(msg)
     if has_trailing:
         msg = (
-            f"cursor file {path!r} has a trailing slash or dot component but "
-            f"{candidate!r} is a regular file; refusing to use it"
+            f"cursor file {path!r} has a trailing slash, dot component or root form "
+            f"but {candidate!r} is a regular file; refusing to use it"
         )
         raise ValueError(msg)
     return path
