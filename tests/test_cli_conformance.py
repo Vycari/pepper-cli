@@ -25,6 +25,7 @@ import itertools
 import json
 import os
 import re
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,18 @@ import pytest
 
 from pepper_cli import api_client, cli, credentials, feed, following_search
 from pepper_cli.secret import SecretStr
+
+
+def _takeout_zip_bytes() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("manifest.json", '{"account": "alice"}')
+    return buffer.getvalue()
+
+
+#: The fake server's takeout body: a real ZIP, because download_takeout
+#: validates the staged archive before replacing the destination (#534).
+_TAKEOUT_ZIP_BYTES = _takeout_zip_bytes()
 
 # ---------------------------------------------------------------------------
 # The contract's vocabularies
@@ -1389,6 +1402,8 @@ class _Server:
     def handle(self, request: httpx.Request) -> httpx.Response:
         key = (request.method, request.url.path)
         self.seen.append(key)
+        if request.url.path == "/api/v1/takeout":
+            return httpx.Response(200, content=_TAKEOUT_ZIP_BYTES)
         table = ROUTES if request.method == "GET" else POST_ROUTES
         if request.url.path in table:
             return httpx.Response(200, json=table[request.url.path])

@@ -24,6 +24,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import email.utils
+import importlib
 import json as _json
 import math
 import os
@@ -34,6 +35,8 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
+import zlib
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
 from typing import Any, NoReturn, Self, cast
@@ -318,6 +321,22 @@ class ArtifactConflictError(ApiError):
         self.current_body = current_body
         self.current_etag = current_etag
         self.current_updated_at = current_updated_at
+
+
+class InvalidTakeoutArchiveError(ApiError):
+    """A 2xx takeout response whose streamed body is not a readable ZIP archive (#534).
+
+    A subclass of :class:`ApiError`, like :class:`ArtifactConflictError`, rather
+    than a standalone exception, so the CLI's existing ``except ApiError``
+    handling (``_run_personal`` and ``_fail_api``) reports it and exits 1
+    instead of the failure leaking past as a traceback. ``status`` is the
+    HTTP status actually received (a 2xx: the request succeeded, the body
+    did not), ``body`` is empty because the body was streamed to disk and
+    never held in memory, and ``detail`` states that nothing was replaced.
+    """
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(status, "", detail=detail)
 
 
 # MIRROR: src/pepper/api/groups/_bodies.py::AgentSelf
@@ -6153,15 +6172,22 @@ class ApiClient:
 
         The archive streams into a uniquely named temporary file in the
         destination directory and replaces the destination only after the
-        whole body arrives. A failed or interrupted download leaves an
-        existing archive untouched.
+        whole body arrives, the staged file is flushed and fsynced, and it
+        validates as a readable ZIP archive with at least one entry
+        (:func:`_validate_takeout_archive`, #534). After the rename the
+        destination directory is fsynced where the platform supports it
+        (#535, :func:`_fsync_directory`). A failed or interrupted download
+        leaves an existing archive untouched.
 
-        The archive holds your data but none of your credentials — the
+        The archive holds your data but none of your credentials: the
         server excludes OAuth tokens and API-token hashes, listing the
         accounts to reconnect in the manifest instead.
 
         Raises :class:`ApiError` on a non-2xx response before anything is
-        written to disk.
+        written to disk, and :class:`InvalidTakeoutArchiveError` when a 2xx
+        body is empty, truncated, or otherwise not a readable ZIP archive;
+        in that case the staging file is removed and any existing
+        destination is preserved.
         """
         url = f"{self._server_url}/api/v1/takeout"
         headers = {
@@ -6196,11 +6222,24 @@ class ApiClient:
             try:
                 with os.fdopen(fd, "wb") as fh:
                     fh.writelines(resp.iter_bytes())
+                    # Flush and fsync before the rename (#535), following the
+                    # _write_cursor_file precedent in cli.py: a rename alone is
+                    # atomic for readers, but a crash can still leave the
+                    # renamed file's data unwritten.
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                # Validate the staged file before it may replace the
+                # destination (#534): an empty, truncated, or non-ZIP 2xx
+                # body must not displace a previously valid backup.
+                _validate_takeout_archive(part_path, status=resp.status_code)
                 os.replace(part_path, resolved_path)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.unlink(part_path)
                 raise
+            # The file data is durable; sync the directory so the rename
+            # itself is durable too (#535), where the platform allows it.
+            _fsync_directory(target_dir)
         return resolved_path
 
     # ------------------------------------------------------------------
@@ -6993,6 +7032,108 @@ def _filename_from_content_disposition(value: str | None) -> str | None:
     if name in ("", ".", ".."):
         return None
     return name
+
+
+def _takeout_archive_error_types() -> tuple[type[BaseException], ...]:
+    """The exception types reading a malformed archive raises in :mod:`zipfile`.
+
+    Every entry is a failure the archive bytes themselves cause inside the
+    small ``try`` in :func:`_validate_takeout_archive`, which only opens the
+    staged file we just wrote: structure errors, truncated reads, encrypted
+    entries, and damaged deflate streams, plus the failures ``zipfile``
+    dispatches on fields taken from the archive. An unsupported compression
+    method or ZIP version raises ``NotImplementedError``, a name that is not
+    valid UTF-8 raises ``UnicodeError`` (also a ``ValueError``, named here
+    for the name decoding case), corrupt header offsets raise ``ValueError``
+    when ``zipfile`` seeks with them, and a damaged LZMA or Zstandard stream
+    raises that decompressor's own error type. The LZMA and Zstandard types
+    are looked up by module name so a Python built without one of them (or
+    older than ``compression.zstd``, which arrived in 3.14) still validates
+    takeout archives instead of failing to import this module.
+    """
+    errors: list[type[BaseException]] = [
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        EOFError,
+        OSError,
+        RuntimeError,
+        zlib.error,
+        NotImplementedError,
+        UnicodeError,
+        ValueError,
+    ]
+    for module_name, error_name in (
+        ("lzma", "LZMAError"),
+        ("compression.zstd", "ZstdError"),
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        error_type = getattr(module, error_name, None)
+        if isinstance(error_type, type) and issubclass(error_type, BaseException):
+            errors.append(error_type)
+    return tuple(errors)
+
+
+#: Malformed archive failures translated by :func:`_validate_takeout_archive`
+#: into :class:`InvalidTakeoutArchiveError` (#540), so a damaged or hostile
+#: 2xx body is reported like every other server failure instead of leaking
+#: past the CLI's ``ApiError`` handling as a traceback.
+_INVALID_TAKEOUT_ARCHIVE_ERRORS = _takeout_archive_error_types()
+
+
+def _validate_takeout_archive(part_path: str, *, status: int) -> None:
+    """Raise :class:`InvalidTakeoutArchiveError` unless ``part_path`` is a readable ZIP.
+
+    Reopens the staged file by path (#534) and reads every entry in bounded
+    chunks to check its CRC, so validation never buffers the whole archive
+    (or a whole entry) in memory, matching the streaming download. Each
+    :class:`zipfile.ZipInfo` is opened directly and streamed to EOF: going
+    through :meth:`zipfile.ZipFile.testzip` would reopen duplicate names by
+    filename, resolving to the last copy and never checking a corrupt
+    earlier duplicate (#540). A zero-entry archive (a bare end-of-central-
+    directory record) is refused too: a real takeout always carries entries,
+    and an empty body fails here either way because it is not a ZIP file at
+    all. ``status`` is the HTTP status the 2xx response arrived with, carried
+    through so the error reports what the server actually sent. Decompressor
+    and name decoding failures on malformed archives are translated the same
+    way (#540, :data:`_INVALID_TAKEOUT_ARCHIVE_ERRORS`).
+    """
+    detail = "Downloaded takeout body is not a readable ZIP archive; no file was replaced."
+    try:
+        with zipfile.ZipFile(part_path) as archive:
+            entries = archive.infolist()
+            if not entries:
+                raise InvalidTakeoutArchiveError(status, detail)
+            for entry in entries:
+                with archive.open(entry) as stream:
+                    while stream.read(64 * 1024):
+                        pass
+    except InvalidTakeoutArchiveError:
+        raise
+    except _INVALID_TAKEOUT_ARCHIVE_ERRORS as exc:
+        raise InvalidTakeoutArchiveError(status, detail) from exc
+
+
+def _fsync_directory(path: str) -> None:
+    """Best-effort fsync of a directory after a rename into it (#535).
+
+    Syncing the directory entry makes the rename itself durable across a
+    crash, complementing the staging file's own fsync before it. Some
+    platforms refuse to open or fsync a directory (Windows does both):
+    there the durability is best effort only, the download has already
+    replaced the destination, and that refusal must not fail a completed
+    download, so ``OSError`` and ``AttributeError`` (a platform without the
+    calls at all) are suppressed here and nowhere else is affected.
+    """
+    with contextlib.suppress(OSError, AttributeError):
+        dir_fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
 
 
 #: The most one SSE frame may carry, in bytes of its ``event:`` / ``data:`` / ``id:`` lines

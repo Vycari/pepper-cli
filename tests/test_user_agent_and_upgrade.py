@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.metadata
+import io
 import re
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -95,7 +97,10 @@ def test_feed_stream_and_takeout_send_user_agent(tmp_path: Path) -> None:
     feed = httpx.Response(200, content=": ping\n\n", headers={"content-type": "text/event-stream"})
     with _api(_recorder(feed, seen)) as api:
         list(api.watch_agent_events())
-    zipped = httpx.Response(200, content=b"zip")
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as archive:
+        archive.writestr("data.txt", "zip")
+    zipped = httpx.Response(200, content=zip_buffer.getvalue())
     with _api(_recorder(zipped, seen)) as api:
         api.download_takeout(out_path=str(tmp_path / "t.zip"))
     assert [r.headers["user-agent"] for r in seen] == [api_client.USER_AGENT] * 2
