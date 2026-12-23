@@ -524,6 +524,15 @@ ever want to look back at a specific conversation in detail.
   only shows; turn pages on or off in the app. If your public page is off, or
   your plan no longer includes names, the names are listed without links.
 <!-- /rollout -->
+<!-- rollout: allowance-view -->
+- **Your allowance:** `pepper usage` shows how many days of allowance you have
+  saved and the most your plan saves up, when it's full again, and what the
+  next few nights add. If you've used it up, it says how far behind you are,
+  what's paused until you're back above zero, which scheduled tasks were
+  skipped, and when things come back. It also shows what used it over the last
+  seven days (chat, scheduled tasks, voice). It's the same as the allowance
+  card in Settings, without the plan prices.
+<!-- /rollout -->
 <!-- rollout: profile-booking -->
 - **Book time buttons:** `pepper profile` also shows which of your booking
   pages each profile page offers as its Book time button, with the booking
