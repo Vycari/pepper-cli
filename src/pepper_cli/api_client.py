@@ -140,7 +140,12 @@ def _malformed_no_proxy_entries() -> list[str]:
     return found
 
 
-def make_http_client(*, timeout: float, **client_kwargs: Any) -> httpx.Client:
+def make_http_client(
+    *,
+    timeout: float,
+    client_factory: Callable[..., httpx.Client] | None = None,
+    **client_kwargs: Any,
+) -> httpx.Client:
     """An ``httpx.Client`` built from the proxy environment, or :class:`ProxyEnvironmentError`.
 
     ``httpx`` parses the proxy environment when the client is built and raises
@@ -153,11 +158,16 @@ def make_http_client(*, timeout: float, **client_kwargs: Any) -> httpx.Client:
     Construction (and the entry probe on the error path) runs under
     :data:`_PROXY_ENV_LOCK`, so the probe's temporary environment can never be
     observed by a client built in another thread. Extra keyword arguments pass
-    through to ``httpx.Client`` (headers, transport, event hooks, and so on).
+    through to the client (headers, transport, event hooks, and so on).
+    ``client_factory`` builds it (default ``httpx.Client``), for callers that
+    need an ``httpx.Client`` subclass such as the article reader's pinned
+    client; it runs under the same lock, so every client construction path is
+    serialized.
     """
+    factory = client_factory or httpx.Client
     with _PROXY_ENV_LOCK:
         try:
-            return httpx.Client(timeout=timeout, **client_kwargs)
+            return factory(timeout=timeout, **client_kwargs)
         except (httpx.InvalidURL, ValueError) as exc:
             bad_entries = _malformed_no_proxy_entries()
             if bad_entries:
