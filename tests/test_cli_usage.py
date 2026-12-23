@@ -157,6 +157,13 @@ def test_an_unparseable_skipped_day_is_printed_literally(server, capsys) -> None
     assert not any(line.startswith("INJECTED") for line in out.splitlines())
 
 
+def test_an_uppercase_tag_in_mostly_stays_literal(server, capsys) -> None:
+    mostly = "[RED]x[/RED] [LINK=evil.example]y[/LINK]"
+    server.reply(_behind(heaviest={"day": "2026-12-19", "days": 3.5, "mostly": mostly}))
+    assert cli.main(["usage"]) == 0
+    assert "mostly [red]x[/red] [link=evil.example]y[/link]." in capsys.readouterr().out
+
+
 def test_behind_at_exactly_zero_is_used_up(server, capsys) -> None:
     server.reply(_behind(days_saved=0, brief_free=False, chat_degraded=False, heaviest=None))
     assert cli.main(["usage"]) == 0

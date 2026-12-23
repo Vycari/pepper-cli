@@ -203,7 +203,7 @@ def _show_right_now(usage: UsageResponse) -> None:
         when = _day(heaviest.day)
         weekday = when.strftime("%A") if when else _s(heaviest.day)
         _line(
-            f"{weekday} used {days_text(heaviest.days)}, mostly {_s(heaviest.mostly).lower()}. "
+            f"{weekday} used {days_text(heaviest.days)}, mostly {_s(heaviest.mostly.lower())}. "
             "Work that has started always finishes, so it can take you below zero."
         )
 
