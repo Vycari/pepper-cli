@@ -148,6 +148,15 @@ def test_behind_says_what_is_paused_and_when_it_is_back(server, capsys) -> None:
     assert "Saturday used 3½ days, mostly chat." in out
 
 
+def test_an_unparseable_skipped_day_is_printed_literally(server, capsys) -> None:
+    day = "[red]x[/red] [link=evil.example]y[/link]\r\nINJECTED [/bold]"
+    server.reply(_behind(skipped=[{"task": "Weekly review", "day": day}]))
+    assert cli.main(["usage"]) == 0
+    out = capsys.readouterr().out
+    assert "[red]x[/red]" in out and "[link=evil.example]y[/link]" in out
+    assert not any(line.startswith("INJECTED") for line in out.splitlines())
+
+
 def test_behind_at_exactly_zero_is_used_up(server, capsys) -> None:
     server.reply(_behind(days_saved=0, brief_free=False, chat_degraded=False, heaviest=None))
     assert cli.main(["usage"]) == 0

@@ -93,7 +93,7 @@ def _skipped_by_task(usage: UsageResponse) -> str:
     days: dict[str, list[str]] = {}
     for run in usage.skipped:
         when = _day(run.day)
-        days.setdefault(run.task, []).append(when.strftime("%a") if when else run.day)
+        days.setdefault(run.task, []).append(when.strftime("%a") if when else _s(run.day))
     return ", ".join(f"{_s(task)} ({', '.join(d)})" for task, d in days.items())
 
 
