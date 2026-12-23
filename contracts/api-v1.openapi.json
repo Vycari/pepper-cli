@@ -15104,6 +15104,238 @@
         ],
         "type": "object"
       },
+      "UsageBucket": {
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "days": {
+            "type": "number"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "bucket",
+          "label",
+          "days"
+        ],
+        "type": "object"
+      },
+      "UsageHeaviestDay": {
+        "properties": {
+          "day": {
+            "format": "date",
+            "type": "string"
+          },
+          "days": {
+            "type": "number"
+          },
+          "mostly": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "day",
+          "days",
+          "mostly"
+        ],
+        "type": "object"
+      },
+      "UsageNight": {
+        "properties": {
+          "day": {
+            "format": "date",
+            "type": "string"
+          },
+          "days": {
+            "type": "number"
+          },
+          "full": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "day",
+          "days",
+          "full"
+        ],
+        "type": "object"
+      },
+      "UsagePaused": {
+        "properties": {
+          "feature": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "feature",
+          "label"
+        ],
+        "type": "object"
+      },
+      "UsageResponse": {
+        "properties": {
+          "back_on": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "behind": {
+            "type": "boolean"
+          },
+          "brief_free": {
+            "type": "boolean"
+          },
+          "cap_days": {
+            "type": "integer"
+          },
+          "chat_degraded": {
+            "type": "boolean"
+          },
+          "days_saved": {
+            "type": "number"
+          },
+          "full": {
+            "type": "boolean"
+          },
+          "full_on": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "heaviest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageHeaviestDay"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metered": {
+            "type": "boolean"
+          },
+          "nights": {
+            "items": {
+              "$ref": "#/components/schemas/UsageNight"
+            },
+            "type": "array"
+          },
+          "no_refill": {
+            "type": "boolean"
+          },
+          "paused": {
+            "items": {
+              "$ref": "#/components/schemas/UsagePaused"
+            },
+            "type": "array"
+          },
+          "refill_on": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/UsageSkippedRun"
+            },
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string"
+          },
+          "tier_title": {
+            "type": "string"
+          },
+          "today": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unavailable": {
+            "type": "boolean"
+          },
+          "used_7d": {
+            "items": {
+              "$ref": "#/components/schemas/UsageBucket"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "metered",
+          "unavailable",
+          "state",
+          "today",
+          "days_saved",
+          "cap_days",
+          "tier",
+          "tier_title",
+          "full",
+          "full_on",
+          "behind",
+          "back_on",
+          "no_refill",
+          "refill_on",
+          "nights",
+          "used_7d",
+          "paused",
+          "chat_degraded",
+          "skipped",
+          "heaviest",
+          "brief_free"
+        ],
+        "type": "object"
+      },
+      "UsageSkippedRun": {
+        "properties": {
+          "day": {
+            "format": "date",
+            "type": "string"
+          },
+          "task": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "day"
+        ],
+        "type": "object"
+      },
       "UsePictureImageIn": {
         "properties": {
           "image": {
@@ -43742,6 +43974,52 @@
         },
         "tags": [
           "client-api"
+        ]
+      }
+    },
+    "/api/v1/usage": {
+      "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "client-api-usage"
         ]
       }
     },
