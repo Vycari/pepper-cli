@@ -112,7 +112,7 @@ def test_label_create_refuses_invalid_input_before_any_request(server, capsys, a
 
 def test_label_create_404_names_the_people_page(server, capsys) -> None:
     server.reply("POST", _LABELS, {"detail": "Not Found"}, status=404)
-    assert cli.main(["graph", "label-create", "Family", "--json"]) == 0 or True
+    assert cli.main(["graph", "label-create", "Family", "--json"]) == 1
     captured = capsys.readouterr()
     assert json.loads(captured.err.strip().splitlines()[-1])["error"]["code"] == "not_found"
 
