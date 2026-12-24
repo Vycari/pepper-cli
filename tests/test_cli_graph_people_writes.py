@@ -345,8 +345,9 @@ def test_birthday_confirmation_echoes_the_submitted_year_when_the_response_omits
     assert "Birthday: 3/5/1990" in capsys.readouterr().out
 
 
-def test_birthday_json_echoes_the_submitted_year_when_the_response_omits_it(server, capsys) -> None:
-    """--json must carry the submitted year too when BirthdayOut omits it."""
+def test_birthday_json_passes_the_response_through_verbatim(server, capsys) -> None:
+    """VR-786174bb: --json never injects the submitted year (BirthdayOut has
+    none); the human confirmation is the only place it is echoed."""
     server.reply("PUT", _PERSON_BIRTHDAY, {"birthday": {"month": 3, "day": 5, "source": "user"}})
     assert (
         cli.main(
@@ -355,8 +356,47 @@ def test_birthday_json_echoes_the_submitted_year_when_the_response_omits_it(serv
         == 0
     )
     assert json.loads(capsys.readouterr().out) == {
-        "birthday": {"month": 3, "day": 5, "source": "user", "year": 1990}
+        "birthday": {"month": 3, "day": 5, "source": "user"}
     }
+
+
+def test_birthday_json_does_not_overwrite_an_explicit_null_year(server, capsys) -> None:
+    """VR-786174bb: an explicit year:null is the server saying no year; keep it."""
+    server.reply(
+        "PUT",
+        _PERSON_BIRTHDAY,
+        {"birthday": {"month": 3, "day": 5, "year": None, "source": "user"}},
+    )
+    assert (
+        cli.main(
+            ["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990", "--json"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "birthday": {"month": 3, "day": 5, "year": None, "source": "user"}
+    }
+
+
+def test_birthday_empty_object_response_stays_cleared_in_both_modes(server, capsys) -> None:
+    """VR-786174bb: an empty birthday object must not gain a fabricated year."""
+    server.reply("PUT", _PERSON_BIRTHDAY, {"birthday": {}})
+    assert cli.main(["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990"]) in (
+        0,
+        1,
+    )
+    out, err = capsys.readouterr()
+    assert "None/None" not in out and "None/None" not in err
+    assert "Birthday cleared." in out
+
+    server.reply("PUT", _PERSON_BIRTHDAY, {"birthday": {}})
+    assert (
+        cli.main(
+            ["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990", "--json"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {"birthday": {}}
 
 
 def test_birthday_malformed_success_body_is_a_server_error(server, capsys) -> None:
