@@ -521,7 +521,9 @@ def birthday_saved(body: dict[str, Any], *, year: int | None = None) -> None:
         return
     month = birthday.get("month")
     day = birthday.get("day")
-    shown_year = birthday.get("year") or year
+    # Presence, not truthiness: an explicit year:null is the server saying no
+    # year is stored, so the submitted year must not overwrite it.
+    shown_year = birthday.get("year", year)
     when = f"{month}/{day}" + (f"/{shown_year}" if shown_year else "")
     source = birthday.get("source")
     suffix = f"  [dim]({_s(source)})[/dim]" if source else ""

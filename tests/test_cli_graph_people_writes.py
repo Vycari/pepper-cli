@@ -378,6 +378,19 @@ def test_birthday_json_does_not_overwrite_an_explicit_null_year(server, capsys) 
     }
 
 
+def test_birthday_human_confirmation_keeps_an_explicit_null_year(server, capsys) -> None:
+    """VR-786174bb round 3: explicit year:null must not be overwritten by --year."""
+    server.reply(
+        "PUT",
+        _PERSON_BIRTHDAY,
+        {"birthday": {"month": 3, "day": 5, "year": None, "source": "user"}},
+    )
+    assert cli.main(["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990"]) == 0
+    out = capsys.readouterr().out
+    assert "Birthday: 3/5" in out
+    assert "1990" not in out
+
+
 def test_birthday_empty_object_response_stays_cleared_in_both_modes(server, capsys) -> None:
     """VR-786174bb: an empty birthday object must not gain a fabricated year."""
     server.reply("PUT", _PERSON_BIRTHDAY, {"birthday": {}})
