@@ -1534,6 +1534,87 @@ def _build_parser(
     p.set_defaults(handler=cmd_graph_labels)
     p = add_graph_verb(
         sub_graph,
+        "label-create",
+        help="Make a label for your people.",
+        description=(
+            "Make a people label (Family, Work, ...). It starts worn by nobody; put it on "
+            "someone with 'graph person-labels'. Needs the people-page rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument("name", metavar="NAME", help="The label's name.")
+    p.add_argument("--colour", metavar="COLOUR", help="The label's colour (optional).")
+    p.set_defaults(handler=cmd_graph_label_create)
+    p = add_graph_verb(
+        sub_graph,
+        "label-update",
+        help="Rename a label or change its colour.",
+        description=(
+            "Rename a label or recolour it; pass at least one of --name or --colour. "
+            "--colour '' clears the colour. Needs the people-page rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument("label_id", metavar="LABEL_ID", help="A label id (see 'graph labels').")
+    p.add_argument("--name", metavar="NAME", help="The label's new name.")
+    p.add_argument(
+        "--colour",
+        metavar="COLOUR",
+        help="The label's new colour (an empty value clears it).",
+    )
+    p.set_defaults(handler=cmd_graph_label_update)
+    p = add_graph_verb(
+        sub_graph,
+        "label-delete",
+        help="Delete a label you made.",
+        description=(
+            "Delete a label for good. People wearing it keep the rest of their labels; "
+            "the label itself cannot be brought back. Needs the people-page rollout."
+        ),
+        parents=[_json_parent, _yes_parent],
+    )
+    p.add_argument("label_id", metavar="LABEL_ID", help="A label id (see 'graph labels').")
+    p.set_defaults(handler=cmd_graph_label_delete)
+    p = add_graph_verb(
+        sub_graph,
+        "person-labels",
+        help="Set the labels a person wears.",
+        description=(
+            "Replace a person's labels wholesale: pass each label id with --label "
+            "(repeatable), or no --label to clear them all. Needs the people-page rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument("entity_id", metavar="ID", help="A person's id (see 'graph list').")
+    p.add_argument(
+        "--label",
+        action="append",
+        default=[],
+        metavar="LABEL_ID",
+        help="A label id to set (repeatable, up to 400); omit to clear all labels.",
+    )
+    p.set_defaults(handler=cmd_graph_person_labels)
+    p = add_graph_verb(
+        sub_graph,
+        "birthday",
+        help="Set or clear a person's birthday.",
+        description=(
+            "Set a person's birthday with --month and --day (and --year when known), or "
+            "clear it with --clear. Needs the people-page rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument("entity_id", metavar="ID", help="A person's id (see 'graph list').")
+    p.add_argument("--month", type=int, metavar="N", help="The month, 1 to 12.")
+    p.add_argument("--day", type=int, metavar="N", help="The day of the month, 1 to 31.")
+    p.add_argument("--year", type=int, metavar="YYYY", help="The year, 1 to 9999 (optional).")
+    clear = p.add_mutually_exclusive_group()
+    clear.add_argument(
+        "--clear", action="store_true", help="Clear the birthday instead of setting it."
+    )
+    p.set_defaults(handler=cmd_graph_birthday)
+    p = add_graph_verb(
+        sub_graph,
         "meeting",
         help="The People section of one meeting: who is coming and what is open with them.",
         description=(
@@ -12655,6 +12736,157 @@ def _report_graph_filter_error(args: argparse.Namespace, exc: api_client.ApiErro
         )
         return 2
     return _fail_api(args, exc)
+
+
+def _report_people_write_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
+    """A People page write: 404 means the id is not the caller's person or label, or the
+    rollout is off; 422 means the server rejected a value (a blank or over-long name, a
+    bad month or day, a label id that is not yours)."""
+    if exc.status == 404:
+        _emit_error(
+            args,
+            "not_found",
+            "Not found: that id is not one of your people or labels, the People page is "
+            "not available for your account, or this server is too old.",
+            status=404,
+        )
+        return 1
+    if exc.status == 422:
+        _emit_error(args, "usage", f"The server rejected that value: {exc.detail}", status=422)
+        return 2
+    return _fail_api(args, exc)
+
+
+def cmd_graph_label_create(args: argparse.Namespace) -> int:
+    """``pepper graph label-create NAME [--colour COLOUR] [--json]``:
+    ``POST /api/v1/graph/labels``."""
+    name = args.name.strip()
+    if not name:
+        _emit_error(args, "usage", "NAME must not be blank.")
+        return 2
+    if len(name) > 200:
+        _emit_error(args, "usage", "NAME must be at most 200 characters.")
+        return 2
+    colour = args.colour.strip() if args.colour is not None else None
+    if colour == "":
+        _emit_error(args, "usage", "--colour must not be blank; omit it for no colour.")
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_label_create(name=name, colour=colour)
+        _emit(body, args, lambda: graph_view.label_saved(body, verb="Created"))
+        return 0
+
+    return _run_personal(args, run, _report_people_write_error)
+
+
+def cmd_graph_label_update(args: argparse.Namespace) -> int:
+    """``pepper graph label-update LABEL_ID [--name NAME] [--colour COLOUR] [--json]``:
+    ``PATCH /api/v1/graph/labels/{id}``."""
+    if (ids := _graph_ids(args, "label_id")) is None:
+        return 2
+    name = args.name.strip() if args.name is not None else None
+    paint = args.colour.strip() if args.colour is not None else None
+    if name is None and paint is None:
+        _emit_error(args, "usage", "Pass --name and/or --colour: nothing to change.")
+        return 2
+    if name == "":
+        _emit_error(args, "usage", "--name must not be blank.")
+        return 2
+    if name is not None and len(name) > 200:
+        _emit_error(args, "usage", "--name must be at most 200 characters.")
+        return 2
+    # A blank --colour is the clear form (sent as null by the client).
+    colour_field: str | None = paint
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_label_update(ids[0], name=name, colour=colour_field)
+        _emit(body, args, lambda: graph_view.label_saved(body, verb="Updated"))
+        return 0
+
+    return _run_personal(args, run, _report_people_write_error)
+
+
+def cmd_graph_label_delete(args: argparse.Namespace) -> int:
+    """``pepper graph label-delete LABEL_ID [--yes] [--json]``:
+    ``DELETE /api/v1/graph/labels/{id}``."""
+    if (ids := _graph_ids(args, "label_id")) is None:
+        return 2
+    if (
+        code := _confirm_destructive(
+            args, f"Delete label {ids[0]}? This cannot be undone.", yes=args.yes
+        )
+    ) is not None:
+        return code
+
+    def run(api: api_client.ApiClient) -> int:
+        api.graph_label_delete(ids[0])
+        _emit(
+            _mutation_result(None, ids[0]),
+            args,
+            lambda: render.info(f"Deleted label {ids[0]}."),
+        )
+        return 0
+
+    return _run_personal(args, run, _report_people_write_error)
+
+
+def cmd_graph_person_labels(args: argparse.Namespace) -> int:
+    """``pepper graph person-labels ID [--label LABEL_ID]... [--json]``:
+    ``PUT /api/v1/graph/people/{id}/labels``."""
+    if (ids := _graph_ids(args, "entity_id")) is None:
+        return 2
+    label_ids = [item.strip() for item in args.label]
+    if not all(label_ids):
+        _emit_error(args, "usage", "--label must not be blank.")
+        return 2
+    if len(label_ids) > 400:
+        _emit_error(args, "usage", "Too many labels: at most 400.")
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_person_labels_set(ids[0], label_ids)
+        _emit(body, args, lambda: graph_view.person_labels(body))
+        return 0
+
+    return _run_personal(args, run, _report_people_write_error)
+
+
+def cmd_graph_birthday(args: argparse.Namespace) -> int:
+    """``pepper graph birthday ID (--month M --day D [--year Y] | --clear) [--json]``:
+    ``PUT|DELETE /api/v1/graph/people/{id}/birthday``."""
+    if (ids := _graph_ids(args, "entity_id")) is None:
+        return 2
+    if args.clear:
+        if args.month is not None or args.day is not None or args.year is not None:
+            _emit_error(args, "usage", "--clear takes no --month, --day or --year.")
+            return 2
+
+        def clear_run(api: api_client.ApiClient) -> int:
+            body = api.graph_person_birthday_clear(ids[0])
+            _emit(body, args, lambda: graph_view.birthday_saved(body))
+            return 0
+
+        return _run_personal(args, clear_run, _report_people_write_error)
+    if args.month is None or args.day is None:
+        _emit_error(args, "usage", "Pass --month and --day, or --clear.")
+        return 2
+    if not 1 <= args.month <= 12:
+        _emit_error(args, "usage", "--month must be between 1 and 12.")
+        return 2
+    if not 1 <= args.day <= 31:
+        _emit_error(args, "usage", "--day must be between 1 and 31.")
+        return 2
+    if args.year is not None and not 1 <= args.year <= 9999:
+        _emit_error(args, "usage", "--year must be between 1 and 9999.")
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_person_birthday_set(ids[0], month=args.month, day=args.day, year=args.year)
+        _emit(body, args, lambda: graph_view.birthday_saved(body))
+        return 0
+
+    return _run_personal(args, run, _report_people_write_error)
 
 
 def cmd_graph_labels(args: argparse.Namespace) -> int:

@@ -495,6 +495,35 @@ def me_marked(body: dict[str, Any]) -> None:
         _line(f"  {_s(body.get('stripped'))} address(es) taken off an entity that keeps others")
 
 
+def label_saved(body: dict[str, Any], *, verb: str) -> None:
+    """The result of creating or updating a label."""
+    _line(
+        f"{verb} label {_s(body.get('name'))}  "
+        f"[dim]{_s(body.get('colour'))} · {_s(body.get('id'))}[/dim]"
+    )
+
+
+def person_labels(body: dict[str, Any]) -> None:
+    """The labels a person wears after setting them."""
+    names = _labels(body.get("labels") or [])
+    _line(f"Labels: {names}" if names else "Labels: none")
+
+
+def birthday_saved(body: dict[str, Any]) -> None:
+    """The result of setting or clearing a birthday."""
+    birthday = body.get("birthday")
+    if not isinstance(birthday, dict) or not birthday:
+        _line("Birthday cleared.")
+        return
+    month = birthday.get("month")
+    day = birthday.get("day")
+    year = birthday.get("year")
+    when = f"{month}/{day}" + (f"/{year}" if year else "")
+    source = birthday.get("source")
+    suffix = f"  [dim]({_s(source)})[/dim]" if source else ""
+    _line(f"Birthday: {_s(when)}{suffix}")
+
+
 def me_unmarked(body: dict[str, Any]) -> None:
     """The result of unmarking an address."""
     if body.get("unmarked"):
