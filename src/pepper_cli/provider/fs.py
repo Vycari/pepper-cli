@@ -418,6 +418,52 @@ def _showable(text: str) -> bool:
     return True
 
 
+def _display_name(text: str) -> str:
+    r"""``text`` made safe to print: control characters shown as escapes.
+
+    A name can carry a newline, an escape sequence or a bidi control into a
+    tool result, where it would read as extra lines or misleading terminal
+    text. Escaping them visibly (``\\n``, ``\\x1b``, ``\\u202e``) keeps
+    the answer unambiguous and still reveals the name; the real path used
+    for filesystem operations is never this string (#552).
+    """
+    import unicodedata
+
+    out: list[str] = []
+    for char in text:
+        if char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif unicodedata.category(char) in ("Cc", "Cf"):
+            out.append(f"\\u{ord(char):04x}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _unique_labels(roots: list[_ResolvedRoot]) -> list[_ResolvedRoot]:
+    """Roots with duplicate labels made unique, stably, by a numeric suffix.
+
+    Two shared folders with the same basename ("notes" under two parents)
+    would otherwise present identical labels in the manifest, listings and
+    grep results, and ``<label>/path`` could not tell them apart (#549).
+    The first keeps the plain name; later collisions get ``-2``, ``-3``.
+    """
+    counts: dict[str, int] = {}
+    labels: list[_ResolvedRoot] = []
+    for root in roots:
+        seen_count = counts.get(root.label, 0) + 1
+        counts[root.label] = seen_count
+        if seen_count == 1:
+            labels.append(root)
+        else:
+            labels.append(_ResolvedRoot(label=f"{root.label}-{seen_count}", path=root.path))
+    return labels
+
+
 def _text_arg(arguments: dict[str, Any], key: str, limit: int) -> str:
     """``arguments[key]`` as a string, or a refusal; absent means empty.
 
@@ -472,7 +518,7 @@ class FilesystemProvider:
             resolved.append(_ResolvedRoot(label=real.name or str(real), path=real))
         if not resolved:
             raise PathRefused("no readable roots")
-        self._roots = tuple(resolved)
+        self._roots = tuple(_unique_labels(resolved))
 
     @property
     def roots(self) -> tuple[Path, ...]:
@@ -492,7 +538,7 @@ class FilesystemProvider:
         "your notes folder" — a label, never a path, and never something the
         server may treat as a guarantee.
         """
-        where = ", ".join(r.label for r in self._roots)
+        where = ", ".join(_display_name(r.label) for r in self._roots)
         return [
             {
                 "name": "fs_list",
@@ -670,8 +716,9 @@ class FilesystemProvider:
         for root in self._roots:
             if _is_within(path, root.path):
                 rel = path.relative_to(root.path)
-                return f"{root.label}/{rel}" if str(rel) != "." else root.label
-        return path.name
+                rendered = f"{root.label}/{rel}" if str(rel) != "." else root.label
+                return _display_name(rendered)
+        return _display_name(path.name)
 
     # -- tools ---------------------------------------------------------
 
@@ -681,7 +728,7 @@ class FilesystemProvider:
             # folders, not the first one. Falling through to ``_roots[0]``
             # would make the second folder reachable only by a name the
             # model was never shown.
-            names = "\n".join(f"{r.label}/" for r in self._roots)
+            names = "\n".join(f"{_display_name(r.label)}/" for r in self._roots)
             return f"Shared folders:\n{names}"
         target = self._resolve(relative) if relative else self._roots[0].path
         if not target.is_dir():
@@ -715,10 +762,11 @@ class FilesystemProvider:
                 # Replaced by a link between the check and the stat: not
                 # listed, like any other entry outside the grant.
                 continue
+            shown = _display_name(name)
             if stat.S_ISDIR(info.st_mode):
-                rows.append(f"{name}/")
+                rows.append(f"{shown}/")
             elif stat.S_ISREG(info.st_mode):
-                rows.append(f"{name} ({info.st_size} bytes)")
+                rows.append(f"{shown} ({info.st_size} bytes)")
             # Anything else (fifo, socket, device) is simply not listed:
             # naming it invites the model to read it, and it cannot.
         hidden = (
@@ -824,6 +872,42 @@ class FilesystemProvider:
             if budget.exhausted:
                 return
 
+    @staticmethod
+    def _grep_snippet(line: str, match_at: int, needle_len: int) -> str:
+        """A bounded window of ``line`` around the match, match always included (#551).
+
+        The window centers the match and is then widened to ``GREP_SNIPPET_CHARS``
+        where the line allows; omitted prefix/suffix are marked with an
+        ellipsis. A short line is returned whole (stripped), as before.
+        """
+        stripped = line.strip()
+        # match_at is an index into the unstripped line; map it onto stripped.
+        offset = len(line) - len(line.lstrip())
+        at = max(match_at - offset, 0)
+        budget = GREP_SNIPPET_CHARS
+        if len(stripped) <= budget:
+            return stripped
+        start = max(0, min(at - (budget - needle_len) // 2, len(stripped) - budget))
+        window = stripped[start : start + budget]
+        if start > 0:
+            window = "…" + window[1:]
+        if start + budget < len(stripped):
+            window = window[:-1] + "…"
+        return window
+
+    @staticmethod
+    def _grep_context(
+        lines: list[str], index: int
+    ) -> tuple[tuple[int, str] | None, tuple[int, str] | None]:
+        """The line before and after ``index`` (each ``(lineno, text)``), in order (#550)."""
+        before = (index, lines[index - 1].strip()[:GREP_SNIPPET_CHARS]) if index > 0 else None
+        after = (
+            (index + 2, lines[index + 1].strip()[:GREP_SNIPPET_CHARS])
+            if index + 1 < len(lines)
+            else None
+        )
+        return before, after
+
     def _grep(self, query: str, relative: str) -> str:
         needle = query.strip()
         if not needle:
@@ -883,11 +967,20 @@ class FilesystemProvider:
                 continue
             if truncated:
                 cut_files.append(label)
-            for lineno, line in enumerate(content.splitlines(), start=1):
-                if lowered not in line.lower():
+            file_lines = content.splitlines()
+            for index, line in enumerate(file_lines):
+                lowered_at = line.lower().find(lowered)
+                if lowered_at < 0:
                     continue
-                snippet = line.strip()[:GREP_SNIPPET_CHARS]
-                hits.append(f"{label}:{lineno}: {snippet}")
+                lineno = index + 1
+                before, after = self._grep_context(file_lines, index)
+                if before is not None:
+                    hits.append(f"{label}:{before[0]}: {before[1]}")
+                if len(hits) < MAX_GREP_MATCHES:
+                    snippet = self._grep_snippet(line, lowered_at, len(needle))
+                    hits.append(f"{label}:{lineno}: {snippet}")
+                if after is not None and len(hits) < MAX_GREP_MATCHES:
+                    hits.append(f"{label}:{after[0]}: {after[1]}")
                 if len(hits) >= MAX_GREP_MATCHES:
                     break
         notes = self._grep_notes(budget, cut_files)
