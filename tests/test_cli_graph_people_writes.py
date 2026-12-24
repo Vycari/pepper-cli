@@ -345,6 +345,20 @@ def test_birthday_confirmation_echoes_the_submitted_year_when_the_response_omits
     assert "Birthday: 3/5/1990" in capsys.readouterr().out
 
 
+def test_birthday_json_echoes_the_submitted_year_when_the_response_omits_it(server, capsys) -> None:
+    """--json must carry the submitted year too when BirthdayOut omits it."""
+    server.reply("PUT", _PERSON_BIRTHDAY, {"birthday": {"month": 3, "day": 5, "source": "user"}})
+    assert (
+        cli.main(
+            ["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990", "--json"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "birthday": {"month": 3, "day": 5, "source": "user", "year": 1990}
+    }
+
+
 def test_birthday_malformed_success_body_is_a_server_error(server, capsys) -> None:
     server.reply_raw("PUT", _PERSON_BIRTHDAY, b"not json")
     assert cli.main(["graph", "birthday", _ID, "--month", "3", "--day", "5"]) == 1

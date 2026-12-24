@@ -12906,6 +12906,11 @@ def cmd_graph_birthday(args: argparse.Namespace) -> int:
 
     def run(api: api_client.ApiClient) -> int:
         body = api.graph_person_birthday_set(ids[0], month=args.month, day=args.day, year=args.year)
+        # BirthdayOut declares no year, so a contract-following server may omit
+        # it; echo the submitted year in --json too when the response has none.
+        birthday = body.get("birthday")
+        if args.year is not None and isinstance(birthday, dict) and not birthday.get("year"):
+            body = {**body, "birthday": {**birthday, "year": args.year}}
         _emit(body, args, lambda: graph_view.birthday_saved(body, year=args.year))
         return 0
 
