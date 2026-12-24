@@ -313,6 +313,38 @@ def test_birthday_server_422_is_usage(server, capsys) -> None:
     assert _json_error(capsys)["code"] == "usage"
 
 
+def test_a_fastapi_422_list_detail_shows_the_validation_reason(server, capsys) -> None:
+    """VR-ed335ca2: FastAPI puts a list in detail; show its first msg+loc, never None."""
+    payload = {
+        "detail": [
+            {
+                "type": "uuid_parsing",
+                "loc": ["path", "label_id"],
+                "msg": "Input should be a valid UUID",
+                "input": "not-a-uuid",
+            }
+        ]
+    }
+    server.reply("PATCH", "/api/v1/graph/labels/not-a-uuid", payload, status=422)
+    assert cli.main(["graph", "label-update", "not-a-uuid", "--name", "Kin", "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    error = json.loads(captured.err.strip().splitlines()[-1])["error"]
+    assert error["code"] == "usage"
+    assert error["status"] == 422
+    assert "Input should be a valid UUID (path.label_id)" in error["message"]
+    assert "None" not in error["message"]
+
+
+def test_birthday_confirmation_echoes_the_submitted_year_when_the_response_omits_it(
+    server, capsys
+) -> None:
+    """BirthdayOut declares no year, so a contract-following server may omit it."""
+    server.reply("PUT", _PERSON_BIRTHDAY, {"birthday": {"month": 3, "day": 5, "source": "user"}})
+    assert cli.main(["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990"]) == 0
+    assert "Birthday: 3/5/1990" in capsys.readouterr().out
+
+
 def test_birthday_malformed_success_body_is_a_server_error(server, capsys) -> None:
     server.reply_raw("PUT", _PERSON_BIRTHDAY, b"not json")
     assert cli.main(["graph", "birthday", _ID, "--month", "3", "--day", "5"]) == 1

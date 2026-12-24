@@ -12738,10 +12738,31 @@ def _report_graph_filter_error(args: argparse.Namespace, exc: api_client.ApiErro
     return _fail_api(args, exc)
 
 
+def _validation_reason(exc: api_client.ApiError) -> str:
+    """The reason a 422 validation response carries, for display.
+
+    FastAPI's standard validation error puts a list of per-field objects in
+    ``detail``, which ``ApiError.detail`` leaves as ``None`` (it only carries a
+    string detail), so parse the body the way ``_report_blog_api_error`` does:
+    the first entry's message and its location. Falls back to a string detail,
+    then to a generic line, so a reason is never ``None``.
+    """
+    if exc.detail:
+        return exc.detail
+    try:
+        body = json.loads(exc.body)
+        first = body["detail"][0]
+        return f"{first['msg']} ({'.'.join(str(part) for part in first['loc'])})"
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return "the server did not say why"
+
+
 def _report_people_write_error(args: argparse.Namespace, exc: api_client.ApiError) -> int:
     """A People page write: 404 means the id is not the caller's person or label, or the
     rollout is off; 422 means the server rejected a value (a blank or over-long name, a
-    bad month or day, a label id that is not yours)."""
+    bad month or day, a label id that is not yours). A FastAPI 422 carries its reason as
+    a list in ``detail``, which arrives here as ``exc.detail=None``; show the first
+    entry's message and location instead of ``None``."""
     if exc.status == 404:
         _emit_error(
             args,
@@ -12752,7 +12773,9 @@ def _report_people_write_error(args: argparse.Namespace, exc: api_client.ApiErro
         )
         return 1
     if exc.status == 422:
-        _emit_error(args, "usage", f"The server rejected that value: {exc.detail}", status=422)
+        _emit_error(
+            args, "usage", f"The server rejected that value: {_validation_reason(exc)}", status=422
+        )
         return 2
     return _fail_api(args, exc)
 
@@ -12883,7 +12906,7 @@ def cmd_graph_birthday(args: argparse.Namespace) -> int:
 
     def run(api: api_client.ApiClient) -> int:
         body = api.graph_person_birthday_set(ids[0], month=args.month, day=args.day, year=args.year)
-        _emit(body, args, lambda: graph_view.birthday_saved(body))
+        _emit(body, args, lambda: graph_view.birthday_saved(body, year=args.year))
         return 0
 
     return _run_personal(args, run, _report_people_write_error)

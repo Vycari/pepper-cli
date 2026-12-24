@@ -509,16 +509,20 @@ def person_labels(body: dict[str, Any]) -> None:
     _line(f"Labels: {names}" if names else "Labels: none")
 
 
-def birthday_saved(body: dict[str, Any]) -> None:
-    """The result of setting or clearing a birthday."""
+def birthday_saved(body: dict[str, Any], *, year: int | None = None) -> None:
+    """The result of setting or clearing a birthday.
+
+    ``BirthdayOut`` declares no year, so a contract-following server need not
+    echo one back; when the response omits it, the year the caller submitted
+    is shown instead, so the confirmation names what was accepted."""
     birthday = body.get("birthday")
     if not isinstance(birthday, dict) or not birthday:
         _line("Birthday cleared.")
         return
     month = birthday.get("month")
     day = birthday.get("day")
-    year = birthday.get("year")
-    when = f"{month}/{day}" + (f"/{year}" if year else "")
+    shown_year = birthday.get("year") or year
+    when = f"{month}/{day}" + (f"/{shown_year}" if shown_year else "")
     source = birthday.get("source")
     suffix = f"  [dim]({_s(source)})[/dim]" if source else ""
     _line(f"Birthday: {_s(when)}{suffix}")
