@@ -630,6 +630,111 @@ def test_windows_literal_u00xx_dir_with_escaped_filename_resolves(
     assert not err and "esc dir" in body
     body, err = provider.call("fs_read", {"path": "projects\\u0000\\a\\u202eb.md"})
     assert not err and "nul dir" in body
+    body, err = provider.call("fs_grep", {"query": "esc dir", "path": "projects\\u001b"})
+    assert not err and "esc dir" in body
+    listing, err = provider.call("fs_list", {"path": "projects\\u001b"})
+    assert not err and "a\\u202eb.md" in listing
+
+
+def test_windows_forward_slash_rooted_paths_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-0d890353: forward-slash rooted Windows paths are refused before resolution."""
+    root = tmp_path / "notes"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "\u2028note.md").write_text("line sep")
+    (root / "\u202eplan.md").write_text("top")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    for rooted in (
+        "/sub/\u2028note.md",
+        "/sub/\\u2028note.md",
+        "/\u202eplan.md",
+        "/etc/passwd",
+    ):
+        body, err = provider.call("fs_read", {"path": rooted})
+        assert err
+        assert "absolute" in body.lower()
+        assert "line sep" not in body
+        assert "top" not in body
+
+    body, err = provider.call("fs_list", {"path": "/sub"})
+    assert err and "absolute" in body.lower()
+    body, err = provider.call("fs_grep", {"query": "line", "path": "/sub"})
+    assert err and "absolute" in body.lower()
+
+
+def test_windows_del_and_c1_escaped_names_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-0e259d19: DEL/C1 are legal Windows filename chars and round-trip; C0 is refused."""
+    root = tmp_path / "notes"
+    (root / "sub").mkdir(parents=True)
+    (root / "\u007fplan.md").write_text("del top")
+    (root / "\u0085plan.md").write_text("c1 top")
+    (root / "sub" / "a\u007fb.md").write_text("del nested")
+    (root / "sub" / "a\u0085b.md").write_text("c1 nested")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    top, err = provider.call("fs_list", {})
+    assert not err
+    assert "\\u007fplan.md" in top
+    assert "\\u0085plan.md" in top
+
+    body, err = provider.call("fs_read", {"path": _display_name("\u007fplan.md")})
+    assert not err and "del top" in body
+    body, err = provider.call("fs_read", {"path": _display_name("\u0085plan.md")})
+    assert not err and "c1 top" in body
+    body, err = provider.call("fs_read", {"path": "sub/" + _display_name("a\u007fb.md")})
+    assert not err and "del nested" in body
+    body, err = provider.call("fs_grep", {"query": "c1 nested", "path": "sub"})
+    assert not err and "c1 nested" in body
+
+    # C0 controls remain illegal and are not treated as display-encoded rooted names.
+    for rooted in (r"\\u0000.txt", r"\\u001f.txt"):
+        body, err = provider.call("fs_read", {"path": rooted})
+        assert err
+        assert "absolute" in body.lower()
+
+
+def test_windows_nested_leading_unicode_root_round_trips_doubled_backslash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-1dd574cf: nested labels under a leading-unicode root round-trip on Windows."""
+    root = tmp_path / "\u200bnotes"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / "plan.md").write_text("nested plan")
+    (root / "sub" / "\u202enote.md").write_text("bidi nested")
+    work = tmp_path / "work"
+    work.mkdir()
+    provider = FilesystemProvider([root, work])
+    monkeypatch.setattr(os, "name", "nt")
+
+    top, err = provider.call("fs_list", {})
+    assert not err
+    assert "\\u200bnotes/" in top
+
+    # Grep/list output uses forward slashes; copied label round-trips.
+    body, err = provider.call("fs_grep", {"query": "nested plan"})
+    assert not err and "nested plan" in body
+    displayed = _display_name("\u200bnotes") + "/sub/plan.md"
+    body, err = provider.call("fs_read", {"path": displayed})
+    assert not err and "nested plan" in body
+    body, err = provider.call("fs_list", {"path": _display_name("\u200bnotes") + "/sub"})
+    assert not err and "plan.md" in body
+
+    # A doubled-backslash form (from Windows-style rel display) is also accepted.
+    doubled = _display_name("\u200bnotes") + "/sub\\\\plan.md"
+    body, err = provider.call("fs_read", {"path": doubled})
+    assert not err and "nested plan" in body
+
+    # Nested path containing an escaped char also round-trips.
+    body, err = provider.call(
+        "fs_read", {"path": _display_name("\u200bnotes") + "/sub/" + _display_name("\u202enote.md")}
+    )
+    assert not err and "bidi nested" in body
 
 
 def test_windows_backslash_paths_with_escaped_filenames_resolve(

@@ -553,35 +553,58 @@ def _unescape_name(text: str) -> str:
     return "".join(out)
 
 
-_WINDOWS_FILENAME_ESCAPE_CATEGORIES = frozenset({"Cf", "Zl", "Zp"})
+def _is_windows_filename_char(char: str) -> bool:
+    """True when ``char`` can legally appear in a Windows/NTFS filename.
+
+    C0 controls (U+0000-U+001F) are illegal on Windows; DEL (U+007F) and
+    C1 controls (U+0080-U+009F) are legal NTFS filename characters even
+    though they are Unicode category Cc. Format and line/paragraph
+    separator characters (Cf/Zl/Zp) are also legal.
+    """
+    cat = unicodedata.category(char)
+    if cat in {"Cf", "Zl", "Zp"}:
+        return True
+    if cat == "Cc":
+        code = ord(char)
+        return code == 0x7F or 0x80 <= code <= 0x9F
+    return False
 
 
 def _is_display_encoded_path(relative: str) -> bool:
-    r"""True when every backslash in ``relative`` is a Windows-safe display escape.
+    r"""True when ``relative`` is a display-encoded path, not a rooted Windows path.
 
     A displayed path copied from ``fs_list``/``fs_grep`` uses ``/`` as a
-    separator and only uses ``\`` to introduce a canonical ``\u`` escape for
-    a Unicode format or line/paragraph separator character (Cf/Zl/Zp), which
-    are legal in Windows filenames. A real Windows root-relative path uses
-    ``\`` as a separator or root marker (for example ``\Windows\win.ini`` or
-    ``\u202e\secret.txt``).
+    separator and uses ``\`` only for display escapes. A real Windows
+    root-relative path uses ``\`` as a root marker or separator (for
+    example ``\Windows\win.ini`` or ``\u202e\secret.txt``).
 
-    So for a rooted-no-drive path, "every backslash is a canonical Cf/Zl/Zp
-    ``\u`` escape" means the backslashes are display escapes, not Windows
-    separators. Any bare backslash (not a Cf/Zl/Zp ``\u`` escape) means the
-    path is root-relative.
+    For a rooted-no-drive path, this returns True only when the path
+    starts with a canonical ``\u`` escape for a Windows-legal filename
+    character and every other backslash is a valid display escape
+    (``\\`` for a literal backslash, or a canonical ``\u`` escape for a
+    Windows-legal filename character). That means no backslash acts as a
+    Windows root/separator; forward slashes remain ordinary path
+    separators in the displayed form.
     """
-    saw_escape = False
+    if not relative.startswith("\\"):
+        return False
     index = 0
+    saw_escape = False
     while index < len(relative):
         if relative[index] != "\\":
             index += 1
             continue
+        # Escaped literal backslash (display_name emits this for '\').
+        if index + 1 < len(relative) and relative[index + 1] == "\\":
+            # A literal backslash is never a Windows filename char and never a
+            # leading display-escape form for a rooted display path.
+            if index == 0:
+                return False
+            saw_escape = True
+            index += 2
+            continue
         escape = _unicode_escape_at(relative, index)
-        if (
-            escape is None
-            or unicodedata.category(escape[0]) not in _WINDOWS_FILENAME_ESCAPE_CATEGORIES
-        ):
+        if escape is None or not _is_windows_filename_char(escape[0]):
             return False
         saw_escape = True
         index += 2 + escape[1]
@@ -598,12 +621,12 @@ def _windows_absolute(relative: str) -> bool:
 
     Drive/UNC paths are unambiguous and always refused. Root-relative paths
     (``\plan.md``, ``/plan.md``) are also refused. The only rooted-no-drive
-    form accepted as a relative display path is one where every backslash is
-    a canonical ``\u`` escape for a Windows-valid filename character
-    (Cf/Zl/Zp), which is exactly how :func:`_display_name` renders such
-    names; normal decode and containment checks then resolve it. A bare
-    backslash (separator/root marker) or a Cc escape (not a legal Windows
-    filename char, e.g. ``\u0000.txt``) keeps the path refused.
+    form accepted as a relative display path is one whose backslashes are
+    only display escapes and whose leading escape is a Windows-legal
+    filename character (Cf/Zl/Zp/DEL/C1); normal decode and containment
+    checks then resolve it. A bare backslash separator/root marker or a C0
+    control escape (illegal Windows filename char, e.g. ``\u0000.txt``)
+    keeps the path refused.
     """
     win = PureWindowsPath(relative)
     if win.drive:
@@ -623,13 +646,13 @@ def _windows_display_parts(relative: str) -> list[str]:
     decoding the whole string first turns a separator before an ``n``,
     ``r`` or ``t`` segment into a control character. So a backslash only
     starts an escape here when it opens a canonical ``\u`` escape for a
-    character that is legal in a Windows filename (Cf/Zl/Zp); every other
-    backslash (and every forward slash) is a separator. Control-character
-    escapes (Cc) are not Windows filename characters, so treating them as
-    escapes would misread a literal directory named like ``u001b`` as a
-    control char and corrupt the separator. Ambiguous strings are settled
-    by the caller trying candidates in order and keeping the one that
-    resolves inside a root.
+    character that is legal in a Windows filename (Cf/Zl/Zp, DEL, C1);
+    every other backslash (and every forward slash) is a separator. C0
+    control escapes (U+0000-U+001F) are not Windows filename characters,
+    so treating them as escapes would misread a literal directory named
+    like ``u001b`` as a control char and corrupt the separator. Ambiguous
+    strings are settled by the caller trying candidates in order and
+    keeping the one that resolves inside a root.
     """
     segments: list[str] = []
     current: list[str] = []
@@ -638,10 +661,7 @@ def _windows_display_parts(relative: str) -> list[str]:
         char = relative[index]
         if char == "\\":
             escape = _unicode_escape_at(relative, index)
-            if (
-                escape is not None
-                and unicodedata.category(escape[0]) in _WINDOWS_FILENAME_ESCAPE_CATEGORIES
-            ):
+            if escape is not None and _is_windows_filename_char(escape[0]):
                 current.append(escape[0])
                 index += 2 + escape[1]
                 continue
@@ -911,7 +931,7 @@ class FilesystemProvider:
                 if native not in candidates:
                     candidates.append(native)
         for candidate in candidates:
-            if candidate.is_absolute() or (os.name == "nt" and candidate.drive):
+            if candidate.is_absolute() or (os.name == "nt" and (candidate.drive or candidate.root)):
                 raise PathRefused(
                     "Paths must be relative to the shared folder — absolute paths aren't allowed."
                 )
@@ -985,7 +1005,8 @@ class FilesystemProvider:
         for root in self._roots:
             if _is_within(path, root.path):
                 rel = path.relative_to(root.path)
-                rendered = f"{root.label}/{rel}" if str(rel) != "." else root.label
+                rel_text = rel.as_posix()
+                rendered = f"{root.label}/{rel_text}" if rel_text != "." else root.label
                 return _display_name(rendered)
         return _display_name(path.name)
 
