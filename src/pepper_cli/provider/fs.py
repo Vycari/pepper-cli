@@ -553,6 +553,41 @@ def _unescape_name(text: str) -> str:
     return "".join(out)
 
 
+_WINDOWS_FILENAME_ESCAPE_CATEGORIES = frozenset({"Cf", "Zl", "Zp"})
+
+
+def _is_display_encoded_path(relative: str) -> bool:
+    r"""True when every backslash in ``relative`` is a Windows-safe display escape.
+
+    A displayed path copied from ``fs_list``/``fs_grep`` uses ``/`` as a
+    separator and only uses ``\`` to introduce a canonical ``\u`` escape for
+    a Unicode format or line/paragraph separator character (Cf/Zl/Zp), which
+    are legal in Windows filenames. A real Windows root-relative path uses
+    ``\`` as a separator or root marker (for example ``\Windows\win.ini`` or
+    ``\u202e\secret.txt``).
+
+    So for a rooted-no-drive path, "every backslash is a canonical Cf/Zl/Zp
+    ``\u`` escape" means the backslashes are display escapes, not Windows
+    separators. Any bare backslash (not a Cf/Zl/Zp ``\u`` escape) means the
+    path is root-relative.
+    """
+    saw_escape = False
+    index = 0
+    while index < len(relative):
+        if relative[index] != "\\":
+            index += 1
+            continue
+        escape = _unicode_escape_at(relative, index)
+        if (
+            escape is None
+            or unicodedata.category(escape[0]) not in _WINDOWS_FILENAME_ESCAPE_CATEGORIES
+        ):
+            return False
+        saw_escape = True
+        index += 2 + escape[1]
+    return saw_escape
+
+
 def _windows_absolute(relative: str) -> bool:
     r"""True when ``relative`` is absolute in Windows path terms, judged raw.
 
@@ -561,21 +596,21 @@ def _windows_absolute(relative: str) -> bool:
     into a single backslash and lose the drive, letting an absolute path
     slip past the refusal in :meth:`FilesystemProvider._resolve`.
 
-    Drive-relative and drive-absolute paths have a drive. Root-relative
-    paths (``\plan.md``, ``/plan.md``) have none, but they do have a
-    root, and ``PureWindowsPath.is_absolute()`` is ``False`` for them in
-    Python 3.13, so the root is what must be judged: a leading separator
-    here is a refusal, never a segment to strip and resolve against the
-    shared folder. This includes a path whose first segment begins with a
-    canonical ``\u`` display escape (for example ``\u0000.txt`` or
-    ``\u202e\secret.txt``): on Windows that leading backslash is a root
-    separator, so the path is root-relative and must be refused before
-    the raw-parts fallback can strip it.
+    Drive/UNC paths are unambiguous and always refused. Root-relative paths
+    (``\plan.md``, ``/plan.md``) are also refused. The only rooted-no-drive
+    form accepted as a relative display path is one where every backslash is
+    a canonical ``\u`` escape for a Windows-valid filename character
+    (Cf/Zl/Zp), which is exactly how :func:`_display_name` renders such
+    names; normal decode and containment checks then resolve it. A bare
+    backslash (separator/root marker) or a Cc escape (not a legal Windows
+    filename char, e.g. ``\u0000.txt``) keeps the path refused.
     """
     win = PureWindowsPath(relative)
     if win.drive:
         return True
-    return bool(win.root)
+    if not win.root:
+        return False
+    return not _is_display_encoded_path(relative)
 
 
 def _windows_display_parts(relative: str) -> list[str]:
@@ -587,13 +622,14 @@ def _windows_display_parts(relative: str) -> list[str]:
     blindly on every backslash breaks the filename at its escapes, and
     decoding the whole string first turns a separator before an ``n``,
     ``r`` or ``t`` segment into a control character. So a backslash only
-    starts an escape here when it opens a canonical ``\u`` escape for an
-    escaped-category character; every other backslash (and every forward
-    slash) is a separator. That covers the escapes a Windows filename
-    can actually carry (format and separator characters), since newline,
-    tab and literal backslash cannot occur in one. Ambiguous strings are
-    settled by the caller trying candidates in order and keeping the one
-    that resolves inside a root.
+    starts an escape here when it opens a canonical ``\u`` escape for a
+    character that is legal in a Windows filename (Cf/Zl/Zp); every other
+    backslash (and every forward slash) is a separator. Control-character
+    escapes (Cc) are not Windows filename characters, so treating them as
+    escapes would misread a literal directory named like ``u001b`` as a
+    control char and corrupt the separator. Ambiguous strings are settled
+    by the caller trying candidates in order and keeping the one that
+    resolves inside a root.
     """
     segments: list[str] = []
     current: list[str] = []
@@ -602,7 +638,10 @@ def _windows_display_parts(relative: str) -> list[str]:
         char = relative[index]
         if char == "\\":
             escape = _unicode_escape_at(relative, index)
-            if escape is not None:
+            if (
+                escape is not None
+                and unicodedata.category(escape[0]) in _WINDOWS_FILENAME_ESCAPE_CATEGORIES
+            ):
                 current.append(escape[0])
                 index += 2 + escape[1]
                 continue

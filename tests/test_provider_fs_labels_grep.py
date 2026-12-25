@@ -414,7 +414,6 @@ def test_windows_rooted_paths_are_refused_before_resolution(
         r"\u001b.txt",
         r"\u202e\secret.txt",
         r"\u202e\..\plan.md",
-        r"\u202e",
     ):
         body, err = provider.call("fs_read", {"path": rooted})
         assert err
@@ -424,10 +423,12 @@ def test_windows_rooted_paths_are_refused_before_resolution(
         assert "lead bidi" not in body
         assert "bidi dir secret" not in body
 
-    # fs_list is refused the same way (no directory listing leak).
-    body, err = provider.call("fs_list", {"path": r"\u202e"})
+    # A rooted path whose backslash is followed by a display escape but also by
+    # bare separator content is still refused (multi-segment root-relative).
+    body, err = provider.call("fs_list", {"path": r"\u202e\secret.txt"})
     assert err
     assert "absolute" in body.lower()
+    assert "bidi dir secret" not in body
 
     # The same files remain reachable as normal relative paths (no leading root
     # separator), so the refusal is only about the rooted form.
@@ -542,6 +543,93 @@ def test_unicode_escape_decoding_keeps_canonical_display_forms(tmp_path: Path) -
     assert "a\\nb.txt" in text
     assert "a\\rb.txt" in text
     assert "a\\u202eb.txt" in text
+
+
+def test_windows_display_encoded_leading_unicode_names_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-1dd574cf: copied display names starting with escaped chars still resolve on Windows."""
+    root = tmp_path / "notes"
+    (root / "sub").mkdir(parents=True)
+    (root / "\u202eplan.md").write_text("top file")
+    (root / "\u200bprojects").mkdir()
+    (root / "\u200bprojects" / "secret.txt").write_text("nested")
+    (root / "sub" / "\u2028note.md").write_text("sub file")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    # Top-level file: displayed name is copied back from fs_list.
+    listing, err = provider.call("fs_list", {})
+    assert not err
+    assert "\\u202eplan.md" in listing
+    body, err = provider.call("fs_read", {"path": _display_name("\u202eplan.md")})
+    assert not err and "top file" in body
+
+    # Top-level directory: copied name works for fs_list and nested access.
+    assert "\\u200bprojects/" in listing
+    text, err = provider.call("fs_list", {"path": _display_name("\u200bprojects")})
+    assert not err and "secret.txt" in text
+    body, err = provider.call("fs_read", {"path": _display_name("\u200bprojects") + "/secret.txt"})
+    assert not err and "nested" in body
+
+    # Nested path where a non-first segment starts with an escaped char.
+    body, err = provider.call("fs_read", {"path": "sub/" + _display_name("\u2028note.md")})
+    assert not err and "sub file" in body
+
+    # fs_grep accepts the same displayed path form.
+    body, err = provider.call(
+        "fs_grep", {"query": "nested", "path": _display_name("\u200bprojects")}
+    )
+    assert not err and "nested" in body
+
+    # Root-relative paths remain refused (bare backslash separators, not display escapes).
+    for rooted in (r"\Windows\win.ini", "/plan.md", r"\u202e\secret.txt", r"\u0000.txt"):
+        body, err = provider.call("fs_read", {"path": rooted})
+        assert err
+        assert "absolute" in body.lower()
+
+
+def test_windows_multi_root_label_with_leading_unicode_round_trips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-1dd574cf: multi-root labels starting with escaped chars round-trip on Windows."""
+    a = tmp_path / "\u200bnotes"
+    b = tmp_path / "work"
+    a.mkdir()
+    b.mkdir()
+    (a / "plan.md").write_text("alpha")
+    (b / "plan.md").write_text("beta")
+    provider = FilesystemProvider([a, b])
+    monkeypatch.setattr(os, "name", "nt")
+
+    top, err = provider.call("fs_list", {})
+    assert not err
+    assert "\\u200bnotes/" in top
+    # Read through the copied displayed label path.
+    body, err = provider.call("fs_read", {"path": _display_name("\u200bnotes") + "/plan.md"})
+    assert not err and "alpha" in body
+    body, err = provider.call("fs_read", {"path": "work/plan.md"})
+    assert not err and "beta" in body
+
+
+def test_windows_literal_u00xx_dir_with_escaped_filename_resolves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-ac57f861: a literal u001b/u0000 dir name is not eaten as a Cc escape on Windows."""
+    root = tmp_path / "notes"
+    (root / "projects" / "u001b").mkdir(parents=True)
+    (root / "projects" / "u0000").mkdir(parents=True)
+    (root / "projects" / "u001b" / "a\u202eb.md").write_text("esc dir")
+    (root / "projects" / "u0000" / "a\u202eb.md").write_text("nul dir")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    # Backslash-separated path: the backslash before u001b is a separator, not
+    # a \u escape, even though \u001b is a canonical Cc escape string.
+    body, err = provider.call("fs_read", {"path": "projects\\u001b\\a\\u202eb.md"})
+    assert not err and "esc dir" in body
+    body, err = provider.call("fs_read", {"path": "projects\\u0000\\a\\u202eb.md"})
+    assert not err and "nul dir" in body
 
 
 def test_windows_backslash_paths_with_escaped_filenames_resolve(
