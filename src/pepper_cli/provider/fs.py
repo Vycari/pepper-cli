@@ -464,6 +464,36 @@ def _display_name(text: str) -> str:
     return "".join(out)
 
 
+def _unicode_escape_at(text: str, index: int) -> tuple[str, int] | None:
+    r"""The decoded character and width of a ``\u`` escape at ``index``.
+
+    Only canonical escapes count: the widths :func:`_display_name` can
+    produce for a code point, with no leading zero padding beyond the
+    minimum width. So a five-digit escape must encode at least U+10000
+    and a six-digit one at least U+100000, and the decoded character must
+    be in the escaped categories. A zero-padded sequence such as
+    ``\u02028`` or ``\u0e0067`` is not a display escape and returns
+    ``None``, leaving a raw name containing it to resolve as itself.
+    Widths are tried shortest first, so a BMP escape followed by a hex
+    character is not swallowed into a longer read.
+    """
+    if index + 1 >= len(text) or text[index] != "\\" or text[index + 1] != "u":
+        return None
+    for width in (4, 5, 6):
+        digits = text[index + 2 : index + 2 + width]
+        if len(digits) < width or not all(c in "0123456789abcdefABCDEF" for c in digits):
+            return None
+        value = int(digits, 16)
+        if value > 0x10FFFF:
+            return None
+        if width > 4 and value < 16 ** (width - 1):
+            continue
+        char = chr(value)
+        if unicodedata.category(char) in _ESCAPED_CATEGORIES:
+            return char, width
+    return None
+
+
 def _unescape_name(text: str) -> str:
     r"""The inverse of :func:`_display_name`, for a copied-back path argument.
 
@@ -472,10 +502,11 @@ def _unescape_name(text: str) -> str:
     displayed name select the file it was shown for, instead of a literal
     backslash lookalike (#552). Only sequences the display encoding can
     produce are decoded (``\\``, ``\n``, ``\r``, ``\t`` and ``\uXXXX`` for
-    the escaped categories above, extended to five or six digits for code
-    points above the BMP, since the ``04x`` format is a minimum width);
-    anything else, including a trailing or unknown escape, passes through
-    unchanged so a raw name containing a backslash still resolves as itself.
+    the escaped categories above, extended to the canonical five or six
+    digits for code points above the BMP, since the ``04x`` format is a
+    minimum width and never zero-pads a longer escape); anything else,
+    including a trailing or unknown escape, passes through unchanged so
+    a raw name containing a backslash still resolves as itself.
     """
     out: list[str] = []
     index = 0
@@ -499,28 +530,9 @@ def _unescape_name(text: str) -> str:
             out.append("\t")
             index += 2
         elif nxt == "u":
-            decoded = ""
-            width = 0
-            # BMP escapes are exactly four digits. A four-digit read that
-            # lands outside the escaped categories may be the head of a
-            # five- or six-digit non-BMP escape (U+E0067 shows as
-            # ``\ue0067``), so keep extending while the longer read still
-            # names an escaped character.
-            for candidate_width in (4, 5, 6):
-                digits = text[index + 2 : index + 2 + candidate_width]
-                if len(digits) < candidate_width or not all(
-                    c in "0123456789abcdefABCDEF" for c in digits
-                ):
-                    break
-                value = int(digits, 16)
-                if value > 0x10FFFF:
-                    break
-                candidate = chr(value)
-                if unicodedata.category(candidate) in _ESCAPED_CATEGORIES:
-                    decoded = candidate
-                    width = candidate_width
-                    break
-            if decoded:
+            escape = _unicode_escape_at(text, index)
+            if escape is not None:
+                decoded, width = escape
                 out.append(decoded)
                 index += 2 + width
             else:
@@ -538,26 +550,68 @@ def _windows_absolute(relative: str) -> bool:
     The check runs on the argument as passed, before display decoding:
     unescaping first would collapse a UNC prefix (``\\server\share``)
     into a single backslash and lose the drive, letting an absolute path
-    slip past the refusal in :meth:`FilesystemProvider._resolve`. A
-    leading ``\uXXXX`` display escape is segment content, not a root,
-    so it does not count as root-relative.
+    slip past the refusal in :meth:`FilesystemProvider._resolve`.
+
+    Drive-relative and drive-absolute paths have a drive. Root-relative
+    paths (``\plan.md``, ``/plan.md``) have none, but they do have a
+    root, and ``PureWindowsPath.is_absolute()`` is ``False`` for them in
+    Python 3.13, so the root is what must be judged: a leading separator
+    here is a refusal, never a segment to strip and resolve against the
+    shared folder. The one exception is a leading canonical ``\uXXXX``
+    display escape, whose backslash introduces segment content (a name
+    starting with a format character) rather than a root.
     """
     win = PureWindowsPath(relative)
     if win.drive:
         return True
-    if not win.is_absolute():
+    if not win.root:
         return False
-    if relative.startswith("\\u"):
-        probe = _unescape_name(relative[:6])
-        if len(probe) == 1 and unicodedata.category(probe) in _ESCAPED_CATEGORIES:
-            return False
-    return True
+    return _unicode_escape_at(relative, 0) is None
+
+
+def _windows_display_parts(relative: str) -> list[str]:
+    r"""``relative`` split for a Windows caller, escapes in segments decoded.
+
+    A native backslash-separated path copied together with a displayed
+    filename mixes two uses of backslash: separators between segments,
+    and the introducer of a ``\uXXXX`` escape inside a segment. Splitting
+    blindly on every backslash breaks the filename at its escapes, and
+    decoding the whole string first turns a separator before an ``n``,
+    ``r`` or ``t`` segment into a control character. So a backslash only
+    starts an escape here when it opens a canonical ``\u`` escape for an
+    escaped-category character; every other backslash (and every forward
+    slash) is a separator. That covers the escapes a Windows filename
+    can actually carry (format and separator characters), since newline,
+    tab and literal backslash cannot occur in one. Ambiguous strings are
+    settled by the caller trying candidates in order and keeping the one
+    that resolves inside a root.
+    """
+    segments: list[str] = []
+    current: list[str] = []
+    index = 0
+    while index < len(relative):
+        char = relative[index]
+        if char == "\\":
+            escape = _unicode_escape_at(relative, index)
+            if escape is not None:
+                current.append(escape[0])
+                index += 2 + escape[1]
+                continue
+        if char in "\\/":
+            segments.append("".join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    segments.append("".join(current))
+    return [part for part in segments if part not in ("", ".")]
 
 
 def _windows_parts(relative: str) -> list[str]:
     r"""``relative`` split into segments on either Windows separator.
 
-    The fallback reading for :meth:`FilesystemProvider._resolve` on
+    The last fallback reading for :meth:`FilesystemProvider._resolve` on
     Windows: a caller there passes ordinary backslash-separated paths
     (``projects\notes.md``), and decoding display escapes first would
     turn the separator before an ``n``, ``r`` or ``t`` segment into a
@@ -780,12 +834,17 @@ class FilesystemProvider:
         ``_text_arg`` cannot see one spelled ``\\u0000``.
 
         On Windows the raw argument is also judged as a Windows path
-        before any decoding, so a UNC or drive path is refused as
-        absolute instead of being collapsed into a relative one by
-        unescaping. A native backslash-separated relative path is then
-        tried as a second candidate, split on either separator, because
-        decoding it as display form would corrupt segment names that
-        start with ``n``, ``r`` or ``t``.
+        before any decoding, so a UNC, drive or root-relative path is
+        refused as absolute instead of being collapsed into a relative
+        one by unescaping or by stripping its leading separator. Two
+        further readings are then tried in order, because neither global
+        decoding nor a raw split can read every copied-back form: the
+        escape-aware segment split (native separators, ``\\u`` escapes
+        inside segments decoded) for a path joined with Windows
+        separators around a displayed filename, and the raw split for a
+        native path whose segments are meant literally. A candidate
+        whose decoded segment contains a NUL is skipped rather than
+        tried, so the literal reading can still resolve.
         """
         if os.name == "nt" and _windows_absolute(relative):
             raise PathRefused(
@@ -797,8 +856,9 @@ class FilesystemProvider:
         if not saw_nul:
             candidates.append(Path(decoded))
         if os.name == "nt":
-            parts = _windows_parts(relative)
-            if parts:
+            for parts in (_windows_display_parts(relative), _windows_parts(relative)):
+                if not parts or any("\x00" in part for part in parts):
+                    continue
                 native = Path(*parts)
                 if native not in candidates:
                     candidates.append(native)

@@ -233,6 +233,21 @@ def test_grep_snippet_units() -> None:
         assert len(snippet) <= max(GREP_SNIPPET_CHARS, length) + 2
 
 
+def test_grep_snippet_preserves_phrase_at_line_edges() -> None:
+    """#551 recheck: the whole phrase shows at the start, middle and end."""
+    for length in (240, 1000):
+        phrase = ("abcdefghijklmnopqrstuvwxyz" * 40)[:length]
+        lines = [
+            phrase + "z" * 100,
+            "y" * 100 + phrase,
+            "y" * 50 + phrase + "z" * 50,
+            phrase,
+        ]
+        for line in lines:
+            snippet = FilesystemProvider._grep_snippet(line, phrase.lower())
+            assert phrase in snippet
+
+
 def test_display_name_escapes_controls_visibly() -> None:
     assert _display_name("plain.md") == "plain.md"
     assert _display_name("a\nb") == "a\\nb"
@@ -271,6 +286,30 @@ def test_display_name_round_trips_through_unescape() -> None:
     assert _unescape_name("a\\xb\\q") == "a\\xb\\q"
     assert _unescape_name("end\\") == "end\\"
     assert _unescape_name("\\u0041") == "\\u0041"
+
+
+def test_unescape_name_passes_zero_padded_escapes_through() -> None:
+    """#552: only canonical widths decode, never zero-padded longer ones."""
+    for text in (r"\u02028", r"\u00200b", r"\u00202e", r"\u00feff", r"\u0e0067"):
+        assert _unescape_name(text) == text
+    # Canonical forms still decode, BMP and non-BMP alike.
+    assert _unescape_name("\\u2028x") == "\u2028x"
+    assert _unescape_name("\\ue0067") == "\U000e0067"
+    assert _unescape_name("\\u001b") == "\x1b"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain backslash")
+def test_zero_padded_escape_filename_resolves_as_itself(tmp_path: Path) -> None:
+    """#552: a literal zero-padded escape in a name is not decoded away."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a\\u02028.txt").write_text("literal padded")
+    (root / "a\u2028.txt").write_text("separator char")
+    provider = FilesystemProvider([root])
+    body, err = provider.call("fs_read", {"path": "a\\u02028.txt"})
+    assert not err and "literal padded" in body
+    body, err = provider.call("fs_read", {"path": "a\\u2028.txt"})
+    assert not err and "separator char" in body
 
 
 def test_display_name_round_trips_non_bmp_format_characters() -> None:
@@ -339,6 +378,63 @@ def test_windows_backslash_relative_paths_resolve_and_unc_is_refused(
         body, err = provider.call("fs_read", {"path": absolute})
         assert err
         assert "absolute" in body.lower()
+
+
+def test_windows_rooted_paths_are_refused_before_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-fa313207: a leading separator is refused, never stripped to a segment."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "plan.md").write_text("secret plan")
+    (root / "u0000.txt").write_text("nul name")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    for rooted in ("/plan.md", r"\plan.md", r"\Windows\win.ini", "/Windows/win.ini", r"\notes"):
+        body, err = provider.call("fs_read", {"path": rooted})
+        assert err
+        assert "absolute" in body.lower()
+        assert "secret plan" not in body
+
+    # A leading canonical \u escape is segment content, not a root, even
+    # for a five-digit non-BMP escape at the very start of the path.
+    (root / "\u202eplan.md").write_text("lead bidi")
+    (root / "\U000e0067trip.md").write_text("lead tag")
+    body, err = provider.call("fs_read", {"path": "\\u202eplan.md"})
+    assert not err and "lead bidi" in body
+    body, err = provider.call("fs_read", {"path": "\\ue0067trip.md"})
+    assert not err and "lead tag" in body
+
+
+def test_windows_backslash_paths_with_escaped_filenames_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-2c9051d4: native separators around a displayed filename resolve.
+
+    The filename is joined to its folder with a single Windows separator
+    exactly as a caller holding the listing would build it: global
+    decoding would corrupt the separator before a segment starting with
+    n, and a raw split would break the filename at its escapes.
+    """
+    root = tmp_path / "notes"
+    sub = root / "projects" / "notes"
+    sub.mkdir(parents=True)
+    flag = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f trip.md"
+    (sub / flag).write_text("London plans")
+    (sub / "a\u202eb.md").write_text("mid bidi")
+    (root / "projects" / "\u202eplan.md").write_text("lead bidi")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    body, err = provider.call("fs_read", {"path": f"projects\\notes\\{_display_name(flag)}"})
+    assert not err and "London plans" in body
+    body, err = provider.call(
+        "fs_read", {"path": f"projects\\{_display_name(chr(0x202E) + 'plan.md')}"}
+    )
+    assert not err and "lead bidi" in body
+    body, err = provider.call("fs_read", {"path": "projects\\notes\\a\\u202eb.md"})
+    assert not err and "mid bidi" in body
 
 
 @pytest.mark.skipif(
