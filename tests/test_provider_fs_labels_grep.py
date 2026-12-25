@@ -804,6 +804,10 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (unc_root / "sub" / "u200ealone.md").write_text("literal nested unc")
     work = tmp_path / "work"
     work.mkdir()
+    (work / "sub").mkdir()
+    (work / "sub" / "plain.txt").write_text("work plain")
+    (work / "sub" / "u200ealone.md").write_text("literal work nested")
+    (work / "sub" / "\u200e-real.md").write_text("work real escaped")
     provider = FilesystemProvider([drive_root, unc_root, work])
     monkeypatch.setattr(os, "name", "nt")
 
@@ -876,6 +880,26 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     # An ambiguous native backslash + \uXXXX path must not fall back to a literal file.
     body, err = provider.call("fs_read", {"path": r"C:/projects\u202e\secret.txt"})
     assert err and "literal secret" not in body
+
+    # Named root (ordinary label, unprefixed branch): nested escaped paths must
+    # not fall back to literal uXXXX files; forward-slash display paths resolve.
+    body, err = provider.call("fs_read", {"path": "work/sub/\\u200ealone.md"})
+    assert err and "literal work nested" not in body
+    body, err = provider.call("fs_read", {"path": "work/sub/\\u200e-real.md"})
+    assert not err and "work real escaped" in body
+    body, err = provider.call("fs_list", {"path": "work/sub"})
+    assert not err and "plain.txt" in body
+    body, err = provider.call("fs_grep", {"query": "work real escaped", "path": "work/sub"})
+    assert not err and "work real escaped" in body
+    body, err = provider.call("fs_grep", {"query": "literal work nested", "path": "work/sub"})
+    assert not err and "literal work nested" in body
+    # Ordinary nested path with native backslash separator (no \u escape) resolves.
+    body, err = provider.call("fs_read", {"path": r"work\sub\plain.txt"})
+    assert not err and "work plain" in body
+    body, err = provider.call("fs_list", {"path": r"work\sub"})
+    assert not err and "plain.txt" in body
+    body, err = provider.call("fs_grep", {"query": "work plain", "path": r"work\sub"})
+    assert not err and "work plain" in body
 
     # VR-e3f2d796: a nonexistent display-escaped top-level path must not
     # fall back to an unrelated literal uXXXX file/dir (drive root).
