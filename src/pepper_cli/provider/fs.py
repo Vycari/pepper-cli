@@ -709,23 +709,37 @@ def _shown_root_match(
 
     Only roots whose shown label differs from the stored label qualify:
     on Windows that is a drive or UNC root, whose label is the fallback
-    ``str(real)`` form. The match is on the exact shown prefix plus a
-    forward-slash boundary, i.e. the form listings and headers emit.
-    Anything else returns ``None`` and is judged by the ordinary
-    absolute-path refusal.
+    ``str(real)`` form. Listings and headers emit that label through
+    :func:`_display_name`, so the copied form to match is the displayed
+    shown label (``_display_name(_label_text(label))``); the raw shown
+    label is accepted too for a hand-typed prefix with no escaped
+    characters. The match is on the exact shown prefix plus a
+    forward-slash boundary. A rest beginning with a backslash is only
+    accepted when it is itself a display-encoded path (its first
+    segment starts with a Windows-legal ``\u`` escape), which is the
+    form emitted for a top-level name starting with an escaped
+    character. Anything else returns ``None`` and is judged by the
+    ordinary absolute-path refusal.
     """
     for root in roots:
-        shown = _label_text(root.label)
-        if shown == root.label:
+        shown_label = _label_text(root.label)
+        if shown_label == root.label:
             continue
-        if relative == shown:
-            return root, ""
-        prefix = shown + "/"
-        if relative.startswith(prefix):
-            rest = relative[len(prefix) :]
-            if rest.startswith(("/", "\\")):
-                continue
-            return root, rest
+        shown_forms = []
+        for shown in (_display_name(shown_label), shown_label):
+            if shown not in shown_forms:
+                shown_forms.append(shown)
+        for shown in shown_forms:
+            if relative == shown:
+                return root, ""
+            prefix = shown + "/"
+            if relative.startswith(prefix):
+                rest = relative[len(prefix) :]
+                if rest.startswith("/"):
+                    continue
+                if rest.startswith("\\") and not _is_display_encoded_path(rest):
+                    continue
+                return root, rest
     return None
 
 
@@ -968,11 +982,13 @@ class FilesystemProvider:
                     return shown_root.path.resolve(strict=True)
                 rest_candidates: list[Path] = []
                 decoded_rest = _unescape_name(rest)
-                if "\x00" not in decoded_rest:
+                saw_nul_rest = "\x00" in decoded_rest
+                if not saw_nul_rest:
                     rest_candidates.append(Path(decoded_rest))
-                rest_parts = _windows_display_parts(rest)
-                if rest_parts and not any("\x00" in part for part in rest_parts):
-                    native_rest = Path(*rest_parts)
+                for rest_reading in (_windows_display_parts(rest), _windows_parts(rest)):
+                    if not rest_reading or any("\x00" in part for part in rest_reading):
+                        continue
+                    native_rest = Path(*rest_reading)
                     if native_rest not in rest_candidates:
                         rest_candidates.append(native_rest)
                 for rest_candidate in rest_candidates:
@@ -988,6 +1004,8 @@ class FilesystemProvider:
                         continue
                     if _is_within(real, shown_root.path):
                         return real
+                if saw_nul_rest:
+                    raise PathRefused("`path` must not contain a NUL character.")
                 raise PathRefused("That path isn't inside the folder you shared, or doesn't exist.")
         if os.name == "nt" and _windows_absolute(relative):
             raise PathRefused(

@@ -781,9 +781,20 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     drive_root = tmp_path / "C:\\"
     drive_root.mkdir()
     (drive_root / "plan.md").write_text("drive plan")
+    (drive_root / "\u202eplan.md").write_text("bidi plan")
+    (drive_root / "\u200bprojects").mkdir()
+    (drive_root / "\u200bprojects" / "secret.txt").write_text("nested bidi")
+    (drive_root / "sub").mkdir()
+    (drive_root / "sub" / "\u2028note.md").write_text("line sep")
+    (drive_root / "projects" / "u202e").mkdir(parents=True)
+    (drive_root / "projects" / "u202e" / "secret.txt").write_text("literal secret")
+    unc_root = tmp_path / "\\\\server\\sh\u202eare\\"
+    unc_root.mkdir()
+    (unc_root / "plan.md").write_text("unc plan")
+    (unc_root / "\u202eplan.md").write_text("unc bidi")
     work = tmp_path / "work"
     work.mkdir()
-    provider = FilesystemProvider([drive_root, work])
+    provider = FilesystemProvider([drive_root, unc_root, work])
     monkeypatch.setattr(os, "name", "nt")
 
     manifest_text = " ".join(str(m) for m in provider.manifest())
@@ -812,6 +823,37 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     assert err and "absolute" in body.lower() and "drive plan" not in body
     body, err = provider.call("fs_read", {"path": "C:/../plan.md"})
     assert err and "drive plan" not in body
+
+    # VR-12514225: display-escaped top-level names under a drive root copy
+    # back and resolve, for fs_read, fs_list, and fs_grep alike.
+    body, err = provider.call("fs_grep", {"query": "bidi plan"})
+    assert not err and "C:/\\u202eplan.md:" in body
+    body, err = provider.call("fs_read", {"path": "C:/\\u202eplan.md"})
+    assert not err and "bidi plan" in body
+    body, err = provider.call("fs_list", {"path": "C:/\\u200bprojects"})
+    assert not err and "secret.txt" in body
+    body, err = provider.call("fs_read", {"path": "C:/\\u200bprojects/secret.txt"})
+    assert not err and "nested bidi" in body
+    body, err = provider.call("fs_read", {"path": "C:/sub/\\u2028note.md"})
+    assert not err and "line sep" in body
+
+    # VR-cce93592/VR-12514225: an escaped UNC share name is matched in its
+    # displayed form, and escaped top-level names under it round-trip.
+    body, err = provider.call("fs_grep", {"query": "unc plan"})
+    assert not err and "//server/sh\\u202eare/plan.md:" in body
+    body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/plan.md"})
+    assert not err and "unc plan" in body
+    body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/\\u202eplan.md"})
+    assert not err and "unc bidi" in body
+    body, err = provider.call("fs_list", {"path": "//server/sh\\u202eare"})
+    assert not err and "plan.md" in body
+
+    # VR-2c9051d4: the shown prefix followed by a native backslash path
+    # through a literal uXXXX directory resolves like the unprefixed form.
+    body, err = provider.call("fs_read", {"path": r"projects\u202e\secret.txt"})
+    assert not err and "literal secret" in body
+    body, err = provider.call("fs_read", {"path": r"C:/projects\u202e\secret.txt"})
+    assert not err and "literal secret" in body
 
 
 @pytest.mark.skipif(
