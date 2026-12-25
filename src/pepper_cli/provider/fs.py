@@ -985,7 +985,14 @@ class FilesystemProvider:
                 saw_nul_rest = "\x00" in decoded_rest
                 if not saw_nul_rest:
                     rest_candidates.append(Path(decoded_rest))
-                for rest_reading in (_windows_display_parts(rest), _windows_parts(rest)):
+                rest_readings = [_windows_display_parts(rest)]
+                if not PureWindowsPath(rest).root:
+                    # Literal-segment fallback for native backslash paths like
+                    # projects\u202e\secret.txt copied after a shown prefix.
+                    # A rooted display-encoded rest (e.g. \u202eplan.md) must
+                    # not fall back to literal uXXXX segments.
+                    rest_readings.append(_windows_parts(rest))
+                for rest_reading in rest_readings:
                     if not rest_reading or any("\x00" in part for part in rest_reading):
                         continue
                     native_rest = Path(*rest_reading)

@@ -788,10 +788,17 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (drive_root / "sub" / "\u2028note.md").write_text("line sep")
     (drive_root / "projects" / "u202e").mkdir(parents=True)
     (drive_root / "projects" / "u202e" / "secret.txt").write_text("literal secret")
+    # Literal top-level uXXXX names with no matching real escaped names.
+    (drive_root / "u200ealone.md").write_text("literal alone drive")
+    (drive_root / "u200enotes").mkdir()
+    (drive_root / "u200enotes" / "secret.txt").write_text("literal alone dir")
     unc_root = tmp_path / "\\\\server\\sh\u202eare\\"
     unc_root.mkdir()
     (unc_root / "plan.md").write_text("unc plan")
     (unc_root / "\u202eplan.md").write_text("unc bidi")
+    (unc_root / "u200ealone.md").write_text("literal alone unc")
+    (unc_root / "u200enotes").mkdir()
+    (unc_root / "u200enotes" / "secret.txt").write_text("literal alone unc dir")
     work = tmp_path / "work"
     work.mkdir()
     provider = FilesystemProvider([drive_root, unc_root, work])
@@ -854,6 +861,33 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     assert not err and "literal secret" in body
     body, err = provider.call("fs_read", {"path": r"C:/projects\u202e\secret.txt"})
     assert not err and "literal secret" in body
+    body, err = provider.call("fs_list", {"path": r"C:/projects\u202e"})
+    assert not err and "secret.txt" in body
+    body, err = provider.call("fs_grep", {"query": "literal secret", "path": r"C:/projects\u202e"})
+    assert not err and "secret.txt" in body and "literal secret" in body
+
+    # VR-e3f2d796: a nonexistent display-escaped top-level path must not
+    # fall back to an unrelated literal uXXXX file/dir (drive root).
+    body, err = provider.call("fs_read", {"path": "C:/\\u200ealone.md"})
+    assert err and "literal alone drive" not in body
+    body, err = provider.call("fs_read", {"path": "C:/\\u200enotes/secret.txt"})
+    assert err and "literal alone dir" not in body
+    body, err = provider.call("fs_list", {"path": "C:/\\u200enotes"})
+    assert err and "secret.txt" not in body
+    body, err = provider.call("fs_grep", {"query": "literal alone", "path": "C:/\\u200enotes"})
+    assert err and "literal alone dir" not in body
+
+    # Same guard for UNC roots: no literal fallback, but real escaped names still work.
+    body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/\\u200ealone.md"})
+    assert err and "literal alone unc" not in body
+    body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/\\u200enotes/secret.txt"})
+    assert err and "literal alone unc dir" not in body
+    body, err = provider.call("fs_list", {"path": "//server/sh\\u202eare/\\u200enotes"})
+    assert err and "secret.txt" not in body
+    body, err = provider.call(
+        "fs_grep", {"query": "literal alone unc", "path": "//server/sh\\u202eare/\\u200enotes"}
+    )
+    assert err and "literal alone unc dir" not in body
 
 
 @pytest.mark.skipif(
