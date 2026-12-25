@@ -570,6 +570,27 @@ def _is_windows_filename_char(char: str) -> bool:
     return False
 
 
+def _has_canonical_u_escape(value: str) -> bool:
+    r"""True when ``value`` contains a canonical ``\u`` display escape.
+
+    A ``\uXXXX``/``\UXXXXXXXX`` escape is unambiguous in copied tool
+    output (it names a control/format character). In a hand-typed native
+    Windows path the same text can also mean a backslash separator
+    followed by a literal ``uXXXX`` name, so callers must not treat a
+    path containing one as a literal-segment fallback candidate.
+    """
+    index = 0
+    while index < len(value):
+        if value[index] == "\\":
+            escape = _unicode_escape_at(value, index)
+            if escape is not None and value[index + 1] == "u":
+                return True
+            index += 2 + escape[1] if escape is not None else 1
+            continue
+        index += 1
+    return False
+
+
 def _is_display_encoded_path(relative: str) -> bool:
     r"""True when ``relative`` is a display-encoded path, not a rooted Windows path.
 
@@ -986,11 +1007,13 @@ class FilesystemProvider:
                 if not saw_nul_rest:
                     rest_candidates.append(Path(decoded_rest))
                 rest_readings = [_windows_display_parts(rest)]
-                if not PureWindowsPath(rest).root:
-                    # Literal-segment fallback for native backslash paths like
-                    # projects\u202e\secret.txt copied after a shown prefix.
-                    # A rooted display-encoded rest (e.g. \u202eplan.md) must
-                    # not fall back to literal uXXXX segments.
+                if not PureWindowsPath(rest).root and not _has_canonical_u_escape(rest):
+                    # Literal-segment fallback for native backslash-separated
+                    # paths that contain no canonical \u display escape. A path
+                    # with a \u escape is ambiguous (display-escaped control
+                    # char vs. separator plus literal uXXXX name), so do not
+                    # fall back to literal segments that could expose an
+                    # unrelated file.
                     rest_readings.append(_windows_parts(rest))
                 for rest_reading in rest_readings:
                     if not rest_reading or any("\x00" in part for part in rest_reading):
@@ -1028,8 +1051,11 @@ class FilesystemProvider:
             # The raw split strips a leading root separator, so it is only a
             # valid reading for a path that had no Windows root to begin with.
             # A rooted display path admitted above must not fall through to
-            # the literal segments it would expose.
-            if not PureWindowsPath(relative).root:
+            # the literal segments it would expose. A path with a canonical
+            # \u display escape is ambiguous (display-escaped control char
+            # vs. separator plus literal uXXXX name), so do not fall back to
+            # literal segments that could expose an unrelated file.
+            if not PureWindowsPath(relative).root and not _has_canonical_u_escape(relative):
                 part_readings.append(_windows_parts(relative))
             for parts in part_readings:
                 if not parts or any("\x00" in part for part in parts):

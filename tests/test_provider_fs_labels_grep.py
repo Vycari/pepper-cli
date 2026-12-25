@@ -792,6 +792,7 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (drive_root / "u200ealone.md").write_text("literal alone drive")
     (drive_root / "u200enotes").mkdir()
     (drive_root / "u200enotes" / "secret.txt").write_text("literal alone dir")
+    (drive_root / "sub" / "u200ealone.md").write_text("literal nested drive")
     unc_root = tmp_path / "\\\\server\\sh\u202eare\\"
     unc_root.mkdir()
     (unc_root / "plan.md").write_text("unc plan")
@@ -799,6 +800,8 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (unc_root / "u200ealone.md").write_text("literal alone unc")
     (unc_root / "u200enotes").mkdir()
     (unc_root / "u200enotes" / "secret.txt").write_text("literal alone unc dir")
+    (unc_root / "sub").mkdir(exist_ok=True)
+    (unc_root / "sub" / "u200ealone.md").write_text("literal nested unc")
     work = tmp_path / "work"
     work.mkdir()
     provider = FilesystemProvider([drive_root, unc_root, work])
@@ -855,16 +858,24 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     body, err = provider.call("fs_list", {"path": "//server/sh\\u202eare"})
     assert not err and "plan.md" in body
 
-    # VR-2c9051d4: the shown prefix followed by a native backslash path
-    # through a literal uXXXX directory resolves like the unprefixed form.
-    body, err = provider.call("fs_read", {"path": r"projects\u202e\secret.txt"})
+    # VR-2c9051d4: literal uXXXX directory names resolve via forward-slash
+    # paths (no backslash+uXXXX ambiguity). Native backslash-separated paths
+    # remain supported when they do not contain a canonical \u display escape.
+    body, err = provider.call("fs_read", {"path": "projects/u202e/secret.txt"})
     assert not err and "literal secret" in body
-    body, err = provider.call("fs_read", {"path": r"C:/projects\u202e\secret.txt"})
+    body, err = provider.call("fs_read", {"path": "C:/projects/u202e/secret.txt"})
     assert not err and "literal secret" in body
-    body, err = provider.call("fs_list", {"path": r"C:/projects\u202e"})
+    body, err = provider.call("fs_list", {"path": "C:/projects/u202e"})
     assert not err and "secret.txt" in body
-    body, err = provider.call("fs_grep", {"query": "literal secret", "path": r"C:/projects\u202e"})
+    body, err = provider.call("fs_grep", {"query": "literal secret", "path": "C:/projects/u202e"})
     assert not err and "secret.txt" in body and "literal secret" in body
+    # A native backslash-separated path with no \u escape still resolves.
+    body, err = provider.call("fs_read", {"path": r"C:/sub\note.txt"})
+    # No note.txt exists; this must be a normal not-found, not a wrong-file hit.
+    assert err
+    # An ambiguous native backslash + \uXXXX path must not fall back to a literal file.
+    body, err = provider.call("fs_read", {"path": r"C:/projects\u202e\secret.txt"})
+    assert err and "literal secret" not in body
 
     # VR-e3f2d796: a nonexistent display-escaped top-level path must not
     # fall back to an unrelated literal uXXXX file/dir (drive root).
@@ -877,6 +888,13 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     body, err = provider.call("fs_grep", {"query": "literal alone", "path": "C:/\\u200enotes"})
     assert err and "literal alone dir" not in body
 
+    # Nested escaped name after a forward slash (not at rest index 0) must also
+    # not fall back to a literal uXXXX file (drive root, shown prefix).
+    body, err = provider.call("fs_read", {"path": "C:/sub/\\u200ealone.md"})
+    assert err and "literal nested drive" not in body
+    body, err = provider.call("fs_grep", {"query": "literal nested drive", "path": "C:/sub"})
+    assert not err and "literal nested drive" in body and "u200ealone.md" in body
+
     # Same guard for UNC roots: no literal fallback, but real escaped names still work.
     body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/\\u200ealone.md"})
     assert err and "literal alone unc" not in body
@@ -888,6 +906,8 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
         "fs_grep", {"query": "literal alone unc", "path": "//server/sh\\u202eare/\\u200enotes"}
     )
     assert err and "literal alone unc dir" not in body
+    body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/sub/\\u200ealone.md"})
+    assert err and "literal nested unc" not in body
 
 
 @pytest.mark.skipif(
