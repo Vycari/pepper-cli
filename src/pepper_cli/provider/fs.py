@@ -25,12 +25,13 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
 import sys
 import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import IO, Any
 
 #: Bytes of one file ``fs_read`` will return. Past it the content is cut and
@@ -471,9 +472,10 @@ def _unescape_name(text: str) -> str:
     displayed name select the file it was shown for, instead of a literal
     backslash lookalike (#552). Only sequences the display encoding can
     produce are decoded (``\\``, ``\n``, ``\r``, ``\t`` and ``\uXXXX`` for
-    the escaped categories above); anything else, including a trailing or
-    unknown escape, passes through unchanged so a raw name containing a
-    backslash still resolves as itself.
+    the escaped categories above, extended to five or six digits for code
+    points above the BMP, since the ``04x`` format is a minimum width);
+    anything else, including a trailing or unknown escape, passes through
+    unchanged so a raw name containing a backslash still resolves as itself.
     """
     out: list[str] = []
     index = 0
@@ -497,13 +499,30 @@ def _unescape_name(text: str) -> str:
             out.append("\t")
             index += 2
         elif nxt == "u":
-            digits = text[index + 2 : index + 6]
             decoded = ""
-            if len(digits) == 4 and all(c in "0123456789abcdefABCDEF" for c in digits):
-                decoded = chr(int(digits, 16))
-            if decoded and unicodedata.category(decoded) in _ESCAPED_CATEGORIES:
+            width = 0
+            # BMP escapes are exactly four digits. A four-digit read that
+            # lands outside the escaped categories may be the head of a
+            # five- or six-digit non-BMP escape (U+E0067 shows as
+            # ``\ue0067``), so keep extending while the longer read still
+            # names an escaped character.
+            for candidate_width in (4, 5, 6):
+                digits = text[index + 2 : index + 2 + candidate_width]
+                if len(digits) < candidate_width or not all(
+                    c in "0123456789abcdefABCDEF" for c in digits
+                ):
+                    break
+                value = int(digits, 16)
+                if value > 0x10FFFF:
+                    break
+                candidate = chr(value)
+                if unicodedata.category(candidate) in _ESCAPED_CATEGORIES:
+                    decoded = candidate
+                    width = candidate_width
+                    break
+            if decoded:
                 out.append(decoded)
-                index += 6
+                index += 2 + width
             else:
                 out.append(char)
                 index += 1
@@ -511,6 +530,41 @@ def _unescape_name(text: str) -> str:
             out.append(char)
             index += 1
     return "".join(out)
+
+
+def _windows_absolute(relative: str) -> bool:
+    r"""True when ``relative`` is absolute in Windows path terms, judged raw.
+
+    The check runs on the argument as passed, before display decoding:
+    unescaping first would collapse a UNC prefix (``\\server\share``)
+    into a single backslash and lose the drive, letting an absolute path
+    slip past the refusal in :meth:`FilesystemProvider._resolve`. A
+    leading ``\uXXXX`` display escape is segment content, not a root,
+    so it does not count as root-relative.
+    """
+    win = PureWindowsPath(relative)
+    if win.drive:
+        return True
+    if not win.is_absolute():
+        return False
+    if relative.startswith("\\u"):
+        probe = _unescape_name(relative[:6])
+        if len(probe) == 1 and unicodedata.category(probe) in _ESCAPED_CATEGORIES:
+            return False
+    return True
+
+
+def _windows_parts(relative: str) -> list[str]:
+    r"""``relative`` split into segments on either Windows separator.
+
+    The fallback reading for :meth:`FilesystemProvider._resolve` on
+    Windows: a caller there passes ordinary backslash-separated paths
+    (``projects\notes.md``), and decoding display escapes first would
+    turn the separator before an ``n``, ``r`` or ``t`` segment into a
+    control character. Segments are kept raw here; ``..`` stays for the
+    containment check to judge.
+    """
+    return [part for part in re.split(r"[\\/]+", relative) if part not in ("", ".")]
 
 
 def _unique_labels(roots: list[_ResolvedRoot]) -> list[_ResolvedRoot]:
@@ -724,26 +778,48 @@ class FilesystemProvider:
         escape's backslash from being read as a separator on Windows.
         A decoded NUL is refused here because the raw-argument check in
         ``_text_arg`` cannot see one spelled ``\\u0000``.
+
+        On Windows the raw argument is also judged as a Windows path
+        before any decoding, so a UNC or drive path is refused as
+        absolute instead of being collapsed into a relative one by
+        unescaping. A native backslash-separated relative path is then
+        tried as a second candidate, split on either separator, because
+        decoding it as display form would corrupt segment names that
+        start with ``n``, ``r`` or ``t``.
         """
-        decoded = _unescape_name(relative)
-        if "\x00" in decoded:
-            raise PathRefused("`path` must not contain a NUL character.")
-        candidate = Path(decoded)
-        if candidate.is_absolute() or (os.name == "nt" and candidate.drive):
+        if os.name == "nt" and _windows_absolute(relative):
             raise PathRefused(
                 "Paths must be relative to the shared folder — absolute paths aren't allowed."
             )
-        for root, rest in self._candidates(candidate):
-            try:
-                real = (root.path / rest).resolve(strict=True)
-            except (OSError, RuntimeError):
-                # Missing, or a symlink loop. Try the next root; if none
-                # matches, the refusal below is deliberately the same one an
-                # out-of-root path gets, so "does this file exist" cannot be
-                # answered for anything outside the grant.
-                continue
-            if _is_within(real, root.path):
-                return real
+        decoded = _unescape_name(relative)
+        saw_nul = "\x00" in decoded
+        candidates: list[Path] = []
+        if not saw_nul:
+            candidates.append(Path(decoded))
+        if os.name == "nt":
+            parts = _windows_parts(relative)
+            if parts:
+                native = Path(*parts)
+                if native not in candidates:
+                    candidates.append(native)
+        for candidate in candidates:
+            if candidate.is_absolute() or (os.name == "nt" and candidate.drive):
+                raise PathRefused(
+                    "Paths must be relative to the shared folder — absolute paths aren't allowed."
+                )
+            for root, rest in self._candidates(candidate):
+                try:
+                    real = (root.path / rest).resolve(strict=True)
+                except (OSError, RuntimeError):
+                    # Missing, or a symlink loop. Try the next root; if none
+                    # matches, the refusal below is deliberately the same one an
+                    # out-of-root path gets, so "does this file exist" cannot be
+                    # answered for anything outside the grant.
+                    continue
+                if _is_within(real, root.path):
+                    return real
+        if saw_nul:
+            raise PathRefused("`path` must not contain a NUL character.")
         raise PathRefused("That path isn't inside the folder you shared, or doesn't exist.")
 
     def _candidates(self, relative: Path) -> Iterator[tuple[_ResolvedRoot, Path]]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -270,6 +271,74 @@ def test_display_name_round_trips_through_unescape() -> None:
     assert _unescape_name("a\\xb\\q") == "a\\xb\\q"
     assert _unescape_name("end\\") == "end\\"
     assert _unescape_name("\\u0041") == "\\u0041"
+
+
+def test_display_name_round_trips_non_bmp_format_characters() -> None:
+    """Non-BMP format characters show as five-digit escapes and decode back.
+
+    Subdivision flag emojis are built from tag characters above U+FFFF,
+    whose escape is five hex digits; decoding only four would leave the
+    shown name pointing at no file.
+    """
+    samples = [chr(cp) for cp in (0xE0067, 0xE0020, 0xE007F, 0x13430, 0x1D173, 0x110BD, 0xE0001)]
+    samples += ["\U000e0067abc", "a\u202eabc", "\U0001d173text"]
+    for sample in samples:
+        assert _unescape_name(_display_name(sample)) == sample
+    assert _display_name("\U000e0067") == "\\ue0067"
+
+
+def test_flag_emoji_filename_reads_back_from_listing(tmp_path: Path) -> None:
+    """A subdivision flag name shown by fs_list opens via fs_read with that path."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    name = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f trip.md"
+    (root / name).write_text("London plans")
+    provider = FilesystemProvider([root])
+
+    listing, err = provider.call("fs_list", {})
+    assert not err
+    shown = listing.splitlines()[1].rsplit(" (", 1)[0]
+    assert shown == _display_name(name)
+    body, read_err = provider.call("fs_read", {"path": shown})
+    assert not read_err
+    assert "London plans" in body
+
+
+def test_windows_backslash_relative_paths_resolve_and_unc_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Windows, native backslash paths resolve and UNC paths are refused.
+
+    Display decoding must not turn a native separator before an ``n``,
+    ``r`` or ``t`` segment into a control character, and must not
+    collapse a UNC prefix into a relative path. Simulated by patching
+    ``os.name``; candidates are judged with ``PureWindowsPath`` either way.
+    """
+    root = tmp_path / "notes"
+    (root / "projects").mkdir(parents=True)
+    (root / "projects" / "notes.md").write_text("hello")
+    (root / "docs").mkdir()
+    (root / "docs" / "readme.md").write_text("world")
+    (root / "src" / "tests").mkdir(parents=True)
+    (root / "src" / "tests" / "a.py").write_text("ok")
+    (root / "dir").mkdir()
+    (root / "dir" / "u0000.txt").write_text("nul name")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    body, err = provider.call("fs_read", {"path": r"projects\notes.md"})
+    assert not err and "hello" in body
+    body, err = provider.call("fs_read", {"path": r"docs\readme.md"})
+    assert not err and "world" in body
+    text, err = provider.call("fs_list", {"path": r"src\tests"})
+    assert not err and "a.py" in text
+    body, err = provider.call("fs_read", {"path": r"dir\u0000.txt"})
+    assert not err and "nul name" in body
+
+    for absolute in (r"\\server\share\secret.txt", r"C:\secret.txt"):
+        body, err = provider.call("fs_read", {"path": absolute})
+        assert err
+        assert "absolute" in body.lower()
 
 
 @pytest.mark.skipif(
