@@ -383,28 +383,137 @@ def test_windows_backslash_relative_paths_resolve_and_unc_is_refused(
 def test_windows_rooted_paths_are_refused_before_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """VR-fa313207: a leading separator is refused, never stripped to a segment."""
+    r"""VR-fa313207: a leading separator is refused, never stripped to a segment.
+
+    That includes a backslash followed by a canonical ``\u`` display escape:
+    on Windows the leading backslash is still a root separator, so the path is
+    root-relative and must be refused before the raw-parts fallback can strip
+    it and resolve inside the shared root.
+    """
     root = tmp_path / "notes"
     root.mkdir()
     (root / "plan.md").write_text("secret plan")
     (root / "u0000.txt").write_text("nul name")
+    (root / "\u202eplan.md").write_text("lead bidi")
+    bidi = root / "u202e"
+    bidi.mkdir()
+    (bidi / "secret.txt").write_text("bidi dir secret")
     provider = FilesystemProvider([root])
     monkeypatch.setattr(os, "name", "nt")
 
-    for rooted in ("/plan.md", r"\plan.md", r"\Windows\win.ini", "/Windows/win.ini", r"\notes"):
+    for rooted in (
+        "/plan.md",
+        r"\plan.md",
+        r"\Windows\win.ini",
+        "/Windows/win.ini",
+        r"\notes",
+        # VR-fa313207: root-relative paths that begin with a canonical \u
+        # escape must not bypass the absolute-path check.
+        r"\u0000.txt",
+        r"\u001b.txt",
+        r"\u202e\secret.txt",
+        r"\u202e\..\plan.md",
+        r"\u202e",
+    ):
         body, err = provider.call("fs_read", {"path": rooted})
         assert err
         assert "absolute" in body.lower()
         assert "secret plan" not in body
+        assert "nul name" not in body
+        assert "lead bidi" not in body
+        assert "bidi dir secret" not in body
 
-    # A leading canonical \u escape is segment content, not a root, even
-    # for a five-digit non-BMP escape at the very start of the path.
-    (root / "\u202eplan.md").write_text("lead bidi")
-    (root / "\U000e0067trip.md").write_text("lead tag")
-    body, err = provider.call("fs_read", {"path": "\\u202eplan.md"})
+    # fs_list is refused the same way (no directory listing leak).
+    body, err = provider.call("fs_list", {"path": r"\u202e"})
+    assert err
+    assert "absolute" in body.lower()
+
+    # The same files remain reachable as normal relative paths (no leading root
+    # separator), so the refusal is only about the rooted form.
+    body, err = provider.call("fs_read", {"path": "u0000.txt"})
+    assert not err and "nul name" in body
+    body, err = provider.call("fs_read", {"path": "u202e/secret.txt"})
+    assert not err and "bidi dir secret" in body
+    # The real (unescaped) relative name is not root-relative on Windows.
+    body, err = provider.call("fs_read", {"path": "\u202eplan.md"})
     assert not err and "lead bidi" in body
-    body, err = provider.call("fs_read", {"path": "\\ue0067trip.md"})
-    assert not err and "lead tag" in body
+
+
+def test_unicode_escape_decoding_is_canonical_only(tmp_path: Path) -> None:
+    r"""VR-ac57f861: only display-emitted \u escapes decode; non-canonical pass through.
+
+    ``_display_name`` never emits ``\u0009``/``\u000a``/``\u000d`` (it emits
+    ``\t``/``\n``/``\r``) and never emits uppercase hex, so those sequences
+    are not display escapes. Decoding them would turn a literal filename that
+    happens to contain that text into a different name.
+    """
+    root = tmp_path / "notes"
+    root.mkdir()
+    # Literal filenames whose names spell the non-canonical escape text.
+    literal_u0009 = "a\\u0009b.txt"
+    literal_u000a = "a\\u000ab.txt"
+    literal_u000d = "a\\u000db.txt"
+    literal_upper = "a\\u202Eb.txt"
+    for name, content in (
+        (literal_u0009, "tab-literal"),
+        (literal_u000a, "lf-literal"),
+        (literal_u000d, "cr-literal"),
+        (literal_upper, "upper-literal"),
+    ):
+        (root / name).write_text(content)
+
+    provider = FilesystemProvider([root])
+
+    # Raw path arguments containing these literal sequences resolve to the
+    # literal filenames (the sequences are not decoded).
+    for name, content in (
+        (literal_u0009, "tab-literal"),
+        (literal_u000a, "lf-literal"),
+        (literal_u000d, "cr-literal"),
+        (literal_upper, "upper-literal"),
+    ):
+        body, err = provider.call("fs_read", {"path": name})
+        assert not err
+        assert content in body
+
+    # A displayed listing keeps each literal backslash-u sequence visible as an
+    # escaped backslash plus text (not as a control character / bidi mark).
+    text, err = provider.call("fs_list", {})
+    assert not err
+    assert "a\\\\u0009b.txt" in text
+    assert "a\\\\u000ab.txt" in text
+    assert "a\\\\u000db.txt" in text
+    assert "a\\\\u202Eb.txt" in text
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows filenames cannot contain newline or tab controls"
+)
+def test_unicode_escape_decoding_keeps_canonical_display_forms(tmp_path: Path) -> None:
+    """VR-ac57f861: canonical escapes still resolve to the real named files."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "a\tb.txt").write_text("real-tab")
+    (root / "a\nb.txt").write_text("real-lf")
+    (root / "a\rb.txt").write_text("real-cr")
+    (root / "a\u202eb.txt").write_text("real-bidi")
+    provider = FilesystemProvider([root])
+
+    body, err = provider.call("fs_read", {"path": "a\\tb.txt"})
+    assert not err and "real-tab" in body
+    body, err = provider.call("fs_read", {"path": "a\\nb.txt"})
+    assert not err and "real-lf" in body
+    body, err = provider.call("fs_read", {"path": "a\\rb.txt"})
+    assert not err and "real-cr" in body
+    body, err = provider.call("fs_read", {"path": "a\\u202eb.txt"})
+    assert not err and "real-bidi" in body
+
+    text, err = provider.call("fs_list", {})
+    assert not err
+    assert "a\\tb.txt" in text
+    assert "a\\nb.txt" in text
+    assert "a\\rb.txt" in text
+    assert "a\\u202eb.txt" in text
 
 
 def test_windows_backslash_paths_with_escaped_filenames_resolve(

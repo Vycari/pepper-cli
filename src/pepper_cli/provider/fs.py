@@ -467,28 +467,37 @@ def _display_name(text: str) -> str:
 def _unicode_escape_at(text: str, index: int) -> tuple[str, int] | None:
     r"""The decoded character and width of a ``\u`` escape at ``index``.
 
-    Only canonical escapes count: the widths :func:`_display_name` can
-    produce for a code point, with no leading zero padding beyond the
-    minimum width. So a five-digit escape must encode at least U+10000
-    and a six-digit one at least U+100000, and the decoded character must
-    be in the escaped categories. A zero-padded sequence such as
-    ``\u02028`` or ``\u0e0067`` is not a display escape and returns
-    ``None``, leaving a raw name containing it to resolve as itself.
-    Widths are tried shortest first, so a BMP escape followed by a hex
-    character is not swallowed into a longer read.
+    Only canonical escapes count: the widths and spelling
+    :func:`_display_name` can produce for a code point, with no leading
+    zero padding beyond the minimum width and with lowercase hex digits.
+    So a five-digit escape must encode at least U+10000 and a six-digit
+    one at least U+100000, and the decoded character must be in the
+    escaped categories. A zero-padded sequence such as ``\u02028`` or
+    ``\u0e0067`` is not a display escape and returns ``None``, leaving a
+    raw name containing it to resolve as itself. Widths are tried
+    shortest first, so a BMP escape followed by a hex character is not
+    swallowed into a longer read.
+
+    Tab, line feed and carriage return are also rejected: display
+    encoding emits them as ``\t``, ``\n`` and ``\r``, never as
+    ``\u0009``/``\u000a``/``\u000d``, so accepting those non-canonical
+    forms would decode a literal filename that happened to contain that
+    text.
     """
     if index + 1 >= len(text) or text[index] != "\\" or text[index + 1] != "u":
         return None
     for width in (4, 5, 6):
         digits = text[index + 2 : index + 2 + width]
-        if len(digits) < width or not all(c in "0123456789abcdefABCDEF" for c in digits):
-            return None
+        if len(digits) < width or not all(c in "0123456789abcdef" for c in digits):
+            continue
         value = int(digits, 16)
         if value > 0x10FFFF:
             return None
         if width > 4 and value < 16 ** (width - 1):
             continue
         char = chr(value)
+        if char in "\t\n\r":
+            return None
         if unicodedata.category(char) in _ESCAPED_CATEGORIES:
             return char, width
     return None
@@ -557,16 +566,16 @@ def _windows_absolute(relative: str) -> bool:
     root, and ``PureWindowsPath.is_absolute()`` is ``False`` for them in
     Python 3.13, so the root is what must be judged: a leading separator
     here is a refusal, never a segment to strip and resolve against the
-    shared folder. The one exception is a leading canonical ``\uXXXX``
-    display escape, whose backslash introduces segment content (a name
-    starting with a format character) rather than a root.
+    shared folder. This includes a path whose first segment begins with a
+    canonical ``\u`` display escape (for example ``\u0000.txt`` or
+    ``\u202e\secret.txt``): on Windows that leading backslash is a root
+    separator, so the path is root-relative and must be refused before
+    the raw-parts fallback can strip it.
     """
     win = PureWindowsPath(relative)
     if win.drive:
         return True
-    if not win.root:
-        return False
-    return _unicode_escape_at(relative, 0) is None
+    return bool(win.root)
 
 
 def _windows_display_parts(relative: str) -> list[str]:
