@@ -13,6 +13,7 @@ from pepper_cli.provider.fs import (
     FilesystemProvider,
     _display_name,
     _unescape_name,
+    _unicode_escape_at,
 )
 
 
@@ -439,7 +440,7 @@ def test_windows_rooted_paths_are_refused_before_resolution(
     assert not err and "lead bidi" in body
 
 
-def test_unicode_escape_decoding_is_canonical_only(tmp_path: Path) -> None:
+def test_unicode_escape_decoding_is_canonical_only() -> None:
     r"""VR-ac57f861: only display-emitted \u escapes decode; non-canonical pass through.
 
     ``_display_name`` never emits ``\u0009``/``\u000a``/``\u000d`` (it emits
@@ -447,6 +448,33 @@ def test_unicode_escape_decoding_is_canonical_only(tmp_path: Path) -> None:
     are not display escapes. Decoding them would turn a literal filename that
     happens to contain that text into a different name.
     """
+    # Decoder-level assertions are platform-independent (no filesystem needed).
+    assert _unicode_escape_at(r"\u0009", 0) is None
+    assert _unicode_escape_at(r"\u000a", 0) is None
+    assert _unicode_escape_at(r"\u000d", 0) is None
+    assert _unicode_escape_at(r"\u000A", 0) is None
+    assert _unicode_escape_at(r"\u000D", 0) is None
+    assert _unicode_escape_at(r"\u202E", 0) is None
+
+    # Non-canonical escape-text sequences are left unchanged by unescape.
+    assert _unescape_name("a\\u0009b.txt") == "a\\u0009b.txt"
+    assert _unescape_name("a\\u000ab.txt") == "a\\u000ab.txt"
+    assert _unescape_name("a\\u000db.txt") == "a\\u000db.txt"
+    assert _unescape_name("a\\u202Eb.txt") == "a\\u202Eb.txt"
+
+    # Canonical forms still decode to the real characters.
+    assert _unescape_name("a\\tb.txt") == "a\tb.txt"
+    assert _unescape_name("a\\nb.txt") == "a\nb.txt"
+    assert _unescape_name("a\\rb.txt") == "a\rb.txt"
+    assert _unescape_name("a\\u202eb.txt") == "a\u202eb.txt"
+    assert _unescape_name("a\\u001bb.txt") == "a\x1bb.txt"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows filenames cannot contain literal backslashes"
+)
+def test_unicode_escape_literal_backslash_filenames_resolve(tmp_path: Path) -> None:
+    """VR-ac57f861: literal backslash-u filenames on POSIX resolve as themselves."""
     root = tmp_path / "notes"
     root.mkdir()
     # Literal filenames whose names spell the non-canonical escape text.
