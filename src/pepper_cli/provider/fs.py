@@ -27,6 +27,7 @@ import errno
 import os
 import stat
 import sys
+import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,8 +45,10 @@ MAX_LIST_ENTRIES = 500
 #: Matches one ``fs_grep`` returns, and the characters of context around
 #: each. Both bound the snippets ``fs_grep`` returns. Context lines do not
 #: count against the match cap: the cap counts matching lines, so context
-#: can never displace a match, and the output cap below bounds the lines
-#: shown (one non-matching neighbour on each side of a match at most).
+#: can never displace a match. The output cap is a separate hard bound on
+#: lines shown (one non-matching neighbour on each side of a match at
+#: most): a context line never takes the slot reserved for its own match,
+#: and once the output cap is full further matches stop with a note.
 MAX_GREP_MATCHES = 40
 MAX_GREP_OUTPUT_LINES = MAX_GREP_MATCHES * 3
 GREP_SNIPPET_CHARS = 240
@@ -422,6 +425,13 @@ def _showable(text: str) -> bool:
     return True
 
 
+#: Unicode categories shown as escapes by :func:`_display_name`: controls
+#: and format characters, plus the line and paragraph separators (Zl/Zp),
+#: which are split on by ``str.splitlines()`` and Unicode-aware viewers
+#: even though they are not ASCII newlines.
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
 def _display_name(text: str) -> str:
     r"""``text`` made safe to print: control characters shown as escapes.
 
@@ -430,21 +440,76 @@ def _display_name(text: str) -> str:
     text. Escaping them visibly (``\\n``, ``\\x1b``, ``\\u202e``) keeps
     the answer unambiguous and still reveals the name; the real path used
     for filesystem operations is never this string (#552).
-    """
-    import unicodedata
 
+    Literal backslashes are escaped too (``\\``), so the encoding is
+    injective and reversible: a filename containing an actual newline and
+    one containing the two characters ``\n`` display differently, and
+    :func:`_unescape_name` turns a displayed name back into the real one.
+    """
     out: list[str] = []
     for char in text:
-        if char == "\n":
+        if char == "\\":
+            out.append("\\\\")
+        elif char == "\n":
             out.append("\\n")
         elif char == "\r":
             out.append("\\r")
         elif char == "\t":
             out.append("\\t")
-        elif unicodedata.category(char) in ("Cc", "Cf"):
+        elif unicodedata.category(char) in _ESCAPED_CATEGORIES:
             out.append(f"\\u{ord(char):04x}")
         else:
             out.append(char)
+    return "".join(out)
+
+
+def _unescape_name(text: str) -> str:
+    r"""The inverse of :func:`_display_name`, for a copied-back path argument.
+
+    Tool output shows names escaped, so a path read off a listing or a
+    result label arrives in that form; decoding it here is what lets the
+    displayed name select the file it was shown for, instead of a literal
+    backslash lookalike (#552). Only sequences the display encoding can
+    produce are decoded (``\\``, ``\n``, ``\r``, ``\t`` and ``\uXXXX`` for
+    the escaped categories above); anything else, including a trailing or
+    unknown escape, passes through unchanged so a raw name containing a
+    backslash still resolves as itself.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char != "\\" or index + 1 >= len(text):
+            out.append(char)
+            index += 1
+            continue
+        nxt = text[index + 1]
+        if nxt == "\\":
+            out.append("\\")
+            index += 2
+        elif nxt == "n":
+            out.append("\n")
+            index += 2
+        elif nxt == "r":
+            out.append("\r")
+            index += 2
+        elif nxt == "t":
+            out.append("\t")
+            index += 2
+        elif nxt == "u":
+            digits = text[index + 2 : index + 6]
+            decoded = ""
+            if len(digits) == 4 and all(c in "0123456789abcdefABCDEF" for c in digits):
+                decoded = chr(int(digits, 16))
+            if decoded and unicodedata.category(decoded) in _ESCAPED_CATEGORIES:
+                out.append(decoded)
+                index += 6
+            else:
+                out.append(char)
+                index += 1
+        else:
+            out.append(char)
+            index += 1
     return "".join(out)
 
 
@@ -645,15 +710,25 @@ class FilesystemProvider:
     # -- resolution ----------------------------------------------------
 
     def _resolve(self, relative: str) -> Path:
-        """Resolve ``relative`` inside exactly one root, or refuse.
+        r"""Resolve ``relative`` inside exactly one root, or refuse.
 
         The order is the point. An absolute path is refused *before*
         resolution rather than joined (``Path("/a") / "/etc/passwd"`` is
         ``/etc/passwd`` — the join silently discards the root), and the
         containment check runs on the ``realpath`` so a symlink is followed
         first and judged second.
+
+        The argument is decoded from its displayed form first (#552):
+        results show names escaped, so the path a caller copies back
+        carries those escapes, and decoding before ``Path`` also keeps an
+        escape's backslash from being read as a separator on Windows.
+        A decoded NUL is refused here because the raw-argument check in
+        ``_text_arg`` cannot see one spelled ``\\u0000``.
         """
-        candidate = Path(relative)
+        decoded = _unescape_name(relative)
+        if "\x00" in decoded:
+            raise PathRefused("`path` must not contain a NUL character.")
+        candidate = Path(decoded)
         if candidate.is_absolute() or (os.name == "nt" and candidate.drive):
             raise PathRefused(
                 "Paths must be relative to the shared folder — absolute paths aren't allowed."
@@ -883,26 +958,71 @@ class FilesystemProvider:
                 return
 
     @staticmethod
-    def _grep_snippet(line: str, match_at: int, needle_len: int) -> str:
+    def _match_span(line: str, lowered_needle: str) -> tuple[int, int] | None:
+        """``(start, end)`` of the first match in ``line``, in original indexes.
+
+        The search runs on ``line.lower()``, whose indexes are not the
+        line's: lowercasing can expand a character (U+0130 becomes two
+        code points), shifting every later offset. So the lowered string
+        is built character by character with a map back to the index of
+        the character each lowered code point came from, and the match is
+        translated through it. The lowered text itself is the ordinary
+        whole-string ``lower()``, so context-sensitive mappings (final
+        sigma) still match exactly as the caller's own search does; only
+        the per-character lengths are borrowed for the map.
+        """
+        offsets: list[int] = []
+        for original_index, char in enumerate(line):
+            offsets.extend([original_index] * len(char.lower()))
+        lowered_line = line.lower()
+        if len(offsets) != len(lowered_line):
+            # Lowercase expansion is per character in Python (the one
+            # context-sensitive mapping, final sigma, is one-to-one), so
+            # the lengths agree; if a future mapping broke that, clamp the
+            # translated span into the line instead of indexing past it.
+            at = lowered_line.find(lowered_needle)
+            if at < 0:
+                return None
+            last = min(at + len(lowered_needle) - 1, len(offsets) - 1)
+            return offsets[min(at, last)], offsets[last] + 1
+        at = lowered_line.find(lowered_needle)
+        if at < 0:
+            return None
+        return offsets[at], offsets[at + len(lowered_needle) - 1] + 1
+
+    @staticmethod
+    def _grep_snippet(line: str, lowered_needle: str) -> str:
         """A bounded window of ``line`` around the match, match always included (#551).
 
-        The window centers the match and is then widened to ``GREP_SNIPPET_CHARS``
-        where the line allows; omitted prefix/suffix are marked with an
-        ellipsis. A short line is returned whole (stripped), as before.
+        The window is centred on the match and widened to
+        ``GREP_SNIPPET_CHARS`` where the line allows, but never narrower
+        than the match itself: a query near ``MAX_QUERY_CHARS`` is shown
+        whole, markers and all, rather than clipped to the window. The
+        match span is mapped back to original indexes first (#551), and
+        an ellipsis only ever replaces a context character or is added
+        outside the window, so it cannot eat the first or last character
+        of the matched text. A short line is returned whole (stripped),
+        as before.
         """
         stripped = line.strip()
-        # match_at is an index into the unstripped line; map it onto stripped.
-        offset = len(line) - len(line.lstrip())
-        at = max(match_at - offset, 0)
         budget = GREP_SNIPPET_CHARS
-        if len(stripped) <= budget:
+        span = FilesystemProvider._match_span(line, lowered_needle)
+        if span is None:
+            return stripped[:budget]
+        # Map the span from the unstripped line onto the stripped one.
+        offset = len(line) - len(line.lstrip())
+        at = max(span[0] - offset, 0)
+        span_len = span[1] - span[0]
+        window_len = max(budget, span_len)
+        if len(stripped) <= window_len:
             return stripped
-        start = max(0, min(at - (budget - needle_len) // 2, len(stripped) - budget))
-        window = stripped[start : start + budget]
+        start = max(0, min(at - (window_len - span_len) // 2, len(stripped) - window_len))
+        end = start + window_len
+        window = stripped[start:end]
         if start > 0:
-            window = "…" + window[1:]
-        if start + budget < len(stripped):
-            window = window[:-1] + "…"
+            window = "…" + window[1:] if start < at else "…" + window
+        if end < len(stripped):
+            window = window[:-1] + "…" if end > at + span_len else window + "…"
         return window
 
     def _grep(self, query: str, relative: str) -> str:
@@ -922,10 +1042,11 @@ class FilesystemProvider:
         lowered = needle.lower()
         hits: list[str] = []
         match_count = 0
+        output_stopped = False
         budget = _GrepBudget()
         cut_files: list[str] = []
         for candidate in self._walk_all(starts, budget):
-            if match_count >= MAX_GREP_MATCHES:
+            if match_count >= MAX_GREP_MATCHES or output_stopped:
                 break
             # Containment, before anything is opened. A walked candidate is a
             # path this provider chose, not one the caller named, so it has
@@ -968,17 +1089,20 @@ class FilesystemProvider:
             file_lines = content.splitlines()
             lowered_lines = [line.lower() for line in file_lines]
             is_match = [lowered in lowered_line for lowered_line in lowered_lines]
-            # Matches are counted separately from context (#550): the cap
-            # bounds matching lines, every selected match is shown, and
-            # context is only a non-matching neighbour, deduplicated per
-            # file. A matching neighbour is shown as a match in its own
-            # turn (if the cap allows), never as context, so no matching
-            # line past the cap is displayed.
+            # Matches are counted separately from context (#550): the match
+            # cap bounds matching lines, context is only a non-matching
+            # neighbour deduplicated per file, and the output cap is a
+            # hard bound on lines shown. A matching neighbour is shown as
+            # a match in its own turn (if the caps allow), never as
+            # context, so no matching line past either cap is displayed.
             shown: set[int] = set()
             for index, matched in enumerate(is_match):
                 if not matched:
                     continue
                 if match_count >= MAX_GREP_MATCHES:
+                    break
+                if len(hits) >= MAX_GREP_OUTPUT_LINES:
+                    output_stopped = True
                     break
                 match_count += 1
                 neighbours: list[int] = []
@@ -987,16 +1111,25 @@ class FilesystemProvider:
                 neighbours.append(index)
                 if index + 1 < len(file_lines) and not is_match[index + 1]:
                     neighbours.append(index + 1)
-                for shown_index in neighbours:
+                for position, shown_index in enumerate(neighbours):
                     if shown_index in shown:
+                        continue
+                    # Reserve the last output slot for this match itself:
+                    # a before-context line (position 0, when present) is
+                    # only shown if a slot remains after it for the match.
+                    # An after-context line comes after the match, so it
+                    # may take that last slot itself.
+                    if (
+                        shown_index != index
+                        and position == 0
+                        and len(hits) + 1 >= MAX_GREP_OUTPUT_LINES
+                    ):
                         continue
                     if shown_index != index and len(hits) >= MAX_GREP_OUTPUT_LINES:
                         continue
                     shown.add(shown_index)
                     if shown_index == index:
-                        snippet = self._grep_snippet(
-                            file_lines[index], lowered_lines[index].find(lowered), len(needle)
-                        )
+                        snippet = self._grep_snippet(file_lines[index], lowered)
                     else:
                         snippet = file_lines[shown_index].strip()[:GREP_SNIPPET_CHARS]
                     hits.append(f"{label}:{shown_index + 1}: {snippet}")
@@ -1008,6 +1141,9 @@ class FilesystemProvider:
         body = "\n".join(hits)
         if match_count >= MAX_GREP_MATCHES:
             body += f"\n…[stopped at {MAX_GREP_MATCHES} matches; narrow the search]"
+        elif output_stopped:
+            noun = "line" if MAX_GREP_OUTPUT_LINES == 1 else "lines"
+            body += f"\n…[stopped at {MAX_GREP_OUTPUT_LINES} output {noun}; narrow the search]"
         return f"{body}\n{notes}" if notes else body
 
     @staticmethod
@@ -1045,6 +1181,7 @@ __all__ = [
     "MAX_GREP_ENTRIES",
     "MAX_GREP_FILES",
     "MAX_GREP_MATCHES",
+    "MAX_GREP_OUTPUT_LINES",
     "MAX_LIST_ENTRIES",
     "MAX_PATH_CHARS",
     "MAX_QUERY_CHARS",

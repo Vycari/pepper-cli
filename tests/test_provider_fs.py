@@ -620,9 +620,9 @@ def test_a_huge_folder_is_read_only_as_far_as_the_entry_budget(notes: Path, monk
 def test_a_symlinked_folder_inside_the_root_is_not_descended(notes: Path) -> None:
     (notes / "loop").symlink_to(notes, target_is_directory=True)
     text, _ = FilesystemProvider([notes]).call("fs_grep", {"query": "phase one"})
-    # #550: one context line on each side now travels with the match.
-    assert "notes/plan.md:2: Call it phase one." in text
-    assert "notes/plan.md:1: Ship the thing." in text
+    # Exact output (#550 context line included): the match once, its
+    # before-context once, and nothing repeated from descending the loop.
+    assert text == "notes/plan.md:1: Ship the thing.\nnotes/plan.md:2: Call it phase one."
 
 
 def test_one_budget_is_shared_across_roots(tmp_path: Path, monkeypatch) -> None:

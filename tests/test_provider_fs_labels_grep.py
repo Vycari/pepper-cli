@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from pepper_cli.provider.fs import GREP_SNIPPET_CHARS, FilesystemProvider, _display_name
+from pepper_cli.provider.fs import (
+    GREP_SNIPPET_CHARS,
+    FilesystemProvider,
+    _display_name,
+    _unescape_name,
+)
 
 
 def test_duplicate_root_basenames_get_unique_labels(tmp_path: Path) -> None:
@@ -120,6 +125,39 @@ def test_grep_match_cap_limits_displayed_matching_lines(tmp_path: Path, monkeypa
     ]
 
 
+def test_grep_output_cap_is_a_hard_limit(tmp_path: Path, monkeypatch) -> None:
+    """#550: MAX_GREP_OUTPUT_LINES bounds total lines, matches included."""
+    from pepper_cli.provider import fs as provider_fs
+
+    monkeypatch.setattr(provider_fs, "MAX_GREP_MATCHES", 5)
+    monkeypatch.setattr(provider_fs, "MAX_GREP_OUTPUT_LINES", 4)
+    root = tmp_path / "notes"
+    root.mkdir()
+    lines: list[str] = []
+    for i in range(10):
+        lines += [f"ctx{i}", f"needle{i}"]
+    (root / "many.md").write_text("\n".join(lines) + "\n")
+    text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not err
+    hit_lines = [ln for ln in text.splitlines() if "many.md:" in ln]
+    assert hit_lines == [
+        "notes/many.md:1: ctx0",
+        "notes/many.md:2: needle0",
+        "notes/many.md:3: ctx1",
+        "notes/many.md:4: needle1",
+    ]
+    assert "needle2" not in text
+    assert "stopped at 4 output lines" in text
+
+    # With a single output slot the match itself wins it over its context.
+    monkeypatch.setattr(provider_fs, "MAX_GREP_OUTPUT_LINES", 1)
+    text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not err
+    hit_lines = [ln for ln in text.splitlines() if "many.md:" in ln]
+    assert hit_lines == ["notes/many.md:2: needle0"]
+    assert "stopped at 1 output line" in text
+
+
 def test_grep_snippet_shows_a_match_beyond_the_old_prefix(tmp_path: Path) -> None:
     """#551: a match late in a long line is visible in its snippet."""
     root = tmp_path / "notes"
@@ -151,6 +189,27 @@ def test_grep_snippet_handles_leading_whitespace_and_case(tmp_path: Path) -> Non
     assert "…" in snippet_lines[0]
 
 
+def test_grep_snippet_shows_a_match_after_expanding_lowercase(tmp_path: Path) -> None:
+    """#551: lowercasing U+0130 before the match must not shift it out."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "turkish.md").write_text("\u0130" * 130 + "needle" + "x" * 250 + "\n")
+    text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not err
+    assert "needle" in text
+
+
+def test_grep_snippet_preserves_a_long_matched_phrase(tmp_path: Path) -> None:
+    """#551: a phrase near MAX_QUERY_CHARS is shown whole, not clipped."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    phrase = ("abcdefghijklmnopqrstuvwxyz" * 40)[:1000]
+    (root / "wide.md").write_text("y" * 10 + phrase + "z" * 10 + "\n")
+    text, err = FilesystemProvider([root]).call("fs_grep", {"query": phrase})
+    assert not err
+    assert phrase in text
+
+
 def test_grep_snippet_units() -> None:
     """#551: the window is centred on the match for awkward line shapes."""
     cases = [
@@ -158,12 +217,19 @@ def test_grep_snippet_units() -> None:
         ("z" * 500 + "needle", "needle"),
         ("    " + "z" * 600 + " NeEdLe " + "z" * 600, "needle"),
         ("\t\t" + "z" * 600 + "needle" + "z" * 600, "needle"),
+        ("\u0130" * 130 + "needle" + "x" * 250, "needle"),
+        ("x" * 300 + "\u0130needle" + "y" * 300, "\u0130needle"),
     ]
     for line, query in cases:
-        at = line.lower().find(query)
-        snippet = FilesystemProvider._grep_snippet(line, at, len(query))
-        assert query in snippet.lower()
-        assert len(snippet) <= GREP_SNIPPET_CHARS
+        snippet = FilesystemProvider._grep_snippet(line, query.lower())
+        assert query.lower() in snippet.lower()
+        assert len(snippet) <= max(GREP_SNIPPET_CHARS, len(query)) + 2
+
+    for length in (240, 1000):
+        phrase = ("abcdefghijklmnopqrstuvwxyz" * 40)[:length]
+        snippet = FilesystemProvider._grep_snippet("y" * 100 + phrase + "z" * 100, phrase.lower())
+        assert phrase in snippet
+        assert len(snippet) <= max(GREP_SNIPPET_CHARS, length) + 2
 
 
 def test_display_name_escapes_controls_visibly() -> None:
@@ -174,6 +240,36 @@ def test_display_name_escapes_controls_visibly() -> None:
     assert _display_name("a\x1bb") == "a\\u001bb"
     assert _display_name("a\u202eb") == "a\\u202eb"
     assert _display_name("a\x7fb") == "a\\u007fb"
+    # #552: separators split lines for Unicode-aware consumers too.
+    assert _display_name("a\u2028b") == "a\\u2028b"
+    assert _display_name("a\u2029b") == "a\\u2029b"
+    # A literal backslash is escaped, so it cannot look like an escape.
+    assert _display_name("a\\b") == "a\\\\b"
+    assert _display_name("a\\nb") != _display_name("a\nb")
+
+
+def test_display_name_round_trips_through_unescape() -> None:
+    """#552: the displayed form decodes back to the real name, exactly."""
+    samples = [
+        "plain.md",
+        "a\nb",
+        "a\\nb",
+        "a\\b",
+        "a\\\\b",
+        "a\tb",
+        "a\\tb",
+        "a\x1bb",
+        "a\u2028b",
+        "a\\u2028b",
+        "a\u202eb",
+        "trailing\\",
+    ]
+    for sample in samples:
+        assert _unescape_name(_display_name(sample)) == sample
+    # Sequences the encoding never produces pass through unchanged.
+    assert _unescape_name("a\\xb\\q") == "a\\xb\\q"
+    assert _unescape_name("end\\") == "end\\"
+    assert _unescape_name("\\u0041") == "\\u0041"
 
 
 @pytest.mark.skipif(
@@ -191,10 +287,60 @@ def test_control_character_names_are_escaped_in_listings(tmp_path: Path) -> None
     assert "with\\ttab.md" in text
     lines = text.splitlines()
     assert not any(ln == "newline.md (7 bytes)" for ln in lines)
-    # The real path still resolves through the escaped label form's sibling:
+    # The real path still resolves raw, and the displayed (escaped) form
+    # copied back from the listing resolves to the same entry (#552).
     read_text, read_err = FilesystemProvider([root]).call("fs_read", {"path": "with\nnewline.md"})
     assert not read_err
     assert "payload" in read_text
+    shown_text, shown_err = FilesystemProvider([root]).call(
+        "fs_read", {"path": "with\\nnewline.md"}
+    )
+    assert not shown_err
+    assert "payload" in shown_text
+    shown_tab, shown_tab_err = FilesystemProvider([root]).call("fs_read", {"path": "with\\ttab.md"})
+    assert not shown_tab_err
+    assert "payload" in shown_tab
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows filenames cannot contain them")
+def test_backslash_and_newline_names_display_and_resolve_distinctly(tmp_path: Path) -> None:
+    """#552: an actual newline and a literal backslash-n never look alike."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "with\nnewline.md").write_text("newline!")
+    (root / "with\\nnewline.md").write_text("literal!")
+    provider = FilesystemProvider([root])
+    text, err = provider.call("fs_list", {})
+    assert not err
+    assert "with\\nnewline.md (8 bytes)" in text
+    assert "with\\\\nnewline.md (8 bytes)" in text
+
+    shown_newline, err1 = provider.call("fs_read", {"path": "with\\nnewline.md"})
+    shown_literal, err2 = provider.call("fs_read", {"path": "with\\\\nnewline.md"})
+    assert not err1 and "newline!" in shown_newline
+    assert not err2 and "literal!" in shown_literal
+
+
+def test_line_separator_names_are_escaped_in_listings(tmp_path: Path) -> None:
+    """#552: U+2028/U+2029 in a name cannot forge extra listing lines."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "with\u2028newline.md").write_text("payload")
+    (root / "with\u2029para.md").write_text("payload")
+    provider = FilesystemProvider([root])
+    text, err = provider.call("fs_list", {})
+    assert not err
+    assert "\u2028" not in text
+    assert "\u2029" not in text
+    assert "with\\u2028newline.md" in text
+    assert "with\\u2029para.md" in text
+    lines = text.splitlines()
+    assert not any(ln == "newline.md (7 bytes)" for ln in lines)
+    assert not any(ln == "para.md (7 bytes)" for ln in lines)
+
+    shown, shown_err = provider.call("fs_read", {"path": "with\\u2028newline.md"})
+    assert not shown_err
+    assert "payload" in shown
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX filenames carry these controls")
