@@ -786,6 +786,8 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (drive_root / "\u200bprojects" / "secret.txt").write_text("nested bidi")
     (drive_root / "sub").mkdir()
     (drive_root / "sub" / "\u2028note.md").write_text("line sep")
+    (drive_root / "sub" / "u2028note.md").write_text("literal line sep")
+    (drive_root / "sub" / "notes.md").write_text("native backslash note")
     (drive_root / "projects" / "u202e").mkdir(parents=True)
     (drive_root / "projects" / "u202e" / "secret.txt").write_text("literal secret")
     # Literal top-level uXXXX names with no matching real escaped names.
@@ -802,12 +804,15 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (unc_root / "u200enotes" / "secret.txt").write_text("literal alone unc dir")
     (unc_root / "sub").mkdir(exist_ok=True)
     (unc_root / "sub" / "u200ealone.md").write_text("literal nested unc")
+    (unc_root / "sub" / "\u200f-real.md").write_text("unc real escaped")
+    (unc_root / "sub" / "u200f-real.md").write_text("unc literal wrong")
     work = tmp_path / "work"
     work.mkdir()
     (work / "sub").mkdir()
     (work / "sub" / "plain.txt").write_text("work plain")
     (work / "sub" / "u200ealone.md").write_text("literal work nested")
     (work / "sub" / "\u200e-real.md").write_text("work real escaped")
+    (work / "sub" / "u200e-real.md").write_text("literal work u200e-real")
     provider = FilesystemProvider([drive_root, unc_root, work])
     monkeypatch.setattr(os, "name", "nt")
 
@@ -874,9 +879,17 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     body, err = provider.call("fs_grep", {"query": "literal secret", "path": "C:/projects/u202e"})
     assert not err and "secret.txt" in body and "literal secret" in body
     # A native backslash-separated path with no \u escape still resolves.
-    body, err = provider.call("fs_read", {"path": r"C:/sub\note.txt"})
-    # No note.txt exists; this must be a normal not-found, not a wrong-file hit.
-    assert err
+    body, err = provider.call("fs_read", {"path": r"C:/sub\notes.md"})
+    assert not err and "native backslash note" in body
+    body, err = provider.call("fs_read", {"path": r"C:/sub\missing.txt"})
+    assert err and "absolute" not in body.lower()
+
+    # Greptile P1: native separator joined before a displayed escaped name must
+    # not collapse into a literal uXXXX path and open the wrong file.
+    body, err = provider.call("fs_read", {"path": "C:/sub\\\\u2028note.md"})
+    assert not err and "line sep" in body and "literal line sep" not in body
+    body, err = provider.call("fs_grep", {"query": "line sep", "path": "C:/sub"})
+    assert not err and "line sep" in body
     # An ambiguous native backslash + \uXXXX path must not fall back to a literal file.
     body, err = provider.call("fs_read", {"path": r"C:/projects\u202e\secret.txt"})
     assert err and "literal secret" not in body
@@ -893,6 +906,11 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     assert not err and "work real escaped" in body
     body, err = provider.call("fs_grep", {"query": "literal work nested", "path": "work/sub"})
     assert not err and "literal work nested" in body
+    # Native separator joined before a displayed escaped name must not open
+    # the wrong literal uXXXX file (named root / unprefixed branch).
+    body, err = provider.call("fs_read", {"path": "work/sub\\\\u200e-real.md"})
+    assert not err and "work real escaped" in body and "literal work u200e-real" not in body
+
     # Ordinary nested path with native backslash separator (no \u escape) resolves.
     body, err = provider.call("fs_read", {"path": r"work\sub\plain.txt"})
     assert not err and "work plain" in body
@@ -932,6 +950,8 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     assert err and "literal alone unc dir" not in body
     body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/sub/\\u200ealone.md"})
     assert err and "literal nested unc" not in body
+    body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/sub/\\\\u200f-real.md"})
+    assert not err and "unc real escaped" in body and "unc literal wrong" not in body
 
 
 @pytest.mark.skipif(

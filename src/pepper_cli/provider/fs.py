@@ -1004,10 +1004,9 @@ class FilesystemProvider:
                 rest_candidates: list[Path] = []
                 decoded_rest = _unescape_name(rest)
                 saw_nul_rest = "\x00" in decoded_rest
-                if not saw_nul_rest:
-                    rest_candidates.append(Path(decoded_rest))
+                has_u = _has_canonical_u_escape(rest)
                 rest_readings = [_windows_display_parts(rest)]
-                if not PureWindowsPath(rest).root and not _has_canonical_u_escape(rest):
+                if not PureWindowsPath(rest).root and not has_u:
                     # Literal-segment fallback for native backslash-separated
                     # paths that contain no canonical \u display escape. A path
                     # with a \u escape is ambiguous (display-escaped control
@@ -1015,12 +1014,30 @@ class FilesystemProvider:
                     # fall back to literal segments that could expose an
                     # unrelated file.
                     rest_readings.append(_windows_parts(rest))
-                for rest_reading in rest_readings:
-                    if not rest_reading or any("\x00" in part for part in rest_reading):
-                        continue
-                    native_rest = Path(*rest_reading)
-                    if native_rest not in rest_candidates:
-                        rest_candidates.append(native_rest)
+                # When a \u escape is present, prefer escape-aware segment
+                # reading over the whole-string decode. The whole-string decode
+                # can collapse a native separator plus an escaped name into a
+                # literal uXXXX segment and select the wrong file.
+                if has_u:
+                    for rest_reading in rest_readings:
+                        if not rest_reading or any("\x00" in part for part in rest_reading):
+                            continue
+                        native_rest = Path(*rest_reading)
+                        if native_rest not in rest_candidates:
+                            rest_candidates.append(native_rest)
+                    if not saw_nul_rest:
+                        decoded_candidate = Path(decoded_rest)
+                        if decoded_candidate not in rest_candidates:
+                            rest_candidates.append(decoded_candidate)
+                else:
+                    if not saw_nul_rest:
+                        rest_candidates.append(Path(decoded_rest))
+                    for rest_reading in rest_readings:
+                        if not rest_reading or any("\x00" in part for part in rest_reading):
+                            continue
+                        native_rest = Path(*rest_reading)
+                        if native_rest not in rest_candidates:
+                            rest_candidates.append(native_rest)
                 for rest_candidate in rest_candidates:
                     if (
                         rest_candidate.is_absolute()
@@ -1044,8 +1061,7 @@ class FilesystemProvider:
         decoded = _unescape_name(relative)
         saw_nul = "\x00" in decoded
         candidates: list[Path] = []
-        if not saw_nul:
-            candidates.append(Path(decoded))
+        has_u = os.name == "nt" and _has_canonical_u_escape(relative)
         if os.name == "nt":
             part_readings = [_windows_display_parts(relative)]
             # The raw split strips a leading root separator, so it is only a
@@ -1055,14 +1071,34 @@ class FilesystemProvider:
             # \u display escape is ambiguous (display-escaped control char
             # vs. separator plus literal uXXXX name), so do not fall back to
             # literal segments that could expose an unrelated file.
-            if not PureWindowsPath(relative).root and not _has_canonical_u_escape(relative):
+            if not PureWindowsPath(relative).root and not has_u:
                 part_readings.append(_windows_parts(relative))
-            for parts in part_readings:
-                if not parts or any("\x00" in part for part in parts):
-                    continue
-                native = Path(*parts)
-                if native not in candidates:
-                    candidates.append(native)
+            # When a \u escape is present, prefer escape-aware segment
+            # reading over the whole-string decode. The whole-string decode
+            # can collapse a native separator plus an escaped name into a
+            # literal uXXXX segment and select the wrong file.
+            if has_u:
+                for parts in part_readings:
+                    if not parts or any("\x00" in part for part in parts):
+                        continue
+                    native = Path(*parts)
+                    if native not in candidates:
+                        candidates.append(native)
+                if not saw_nul:
+                    decoded_candidate = Path(decoded)
+                    if decoded_candidate not in candidates:
+                        candidates.append(decoded_candidate)
+            else:
+                if not saw_nul:
+                    candidates.append(Path(decoded))
+                for parts in part_readings:
+                    if not parts or any("\x00" in part for part in parts):
+                        continue
+                    native = Path(*parts)
+                    if native not in candidates:
+                        candidates.append(native)
+        elif not saw_nul:
+            candidates.append(Path(decoded))
         for candidate in candidates:
             if candidate.is_absolute() or (os.name == "nt" and (candidate.drive or candidate.root)):
                 raise PathRefused(
