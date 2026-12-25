@@ -193,9 +193,7 @@ def test_grep_snippet_shows_a_match_after_expanding_lowercase(tmp_path: Path) ->
     """#551: lowercasing U+0130 before the match must not shift it out."""
     root = tmp_path / "notes"
     root.mkdir()
-    (root / "turkish.md").write_text(
-        "\u0130" * 130 + "needle" + "x" * 250 + "\n", encoding="utf-8"
-    )
+    (root / "turkish.md").write_text("\u0130" * 130 + "needle" + "x" * 250 + "\n", encoding="utf-8")
     text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
     assert not err
     assert "needle" in text
