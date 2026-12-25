@@ -129,7 +129,7 @@ import webbrowser
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, NamedTuple, NoReturn, TypeIs
+from typing import IO, Any, NamedTuple, NoReturn, TypeIs
 from urllib.parse import urlparse
 
 import httpx
@@ -9767,13 +9767,25 @@ def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] 
 
     Refuses (``None``, exit 2) a file that can't be read, is empty, is far over the upload
     limit, or isn't a picture a note can show, so a typo never leaves half the pictures
-    uploaded and the note unwritten.
+    uploaded and the note unwritten. The count and aggregate budgets (#554) are
+    refused here too, before a single upload starts: the count from the argument
+    list alone, the aggregate projected from each opened handle's size and then
+    enforced on the bytes actually read (#555).
     """
     from pathlib import Path
 
+    image_args = getattr(args, "image", None) or []
+    if len(image_args) > _MAX_NOTE_IMAGES:
+        _emit_error(
+            args,
+            "usage",
+            f"too many --image files ({len(image_args)}) for one note; at most {_MAX_NOTE_IMAGES}",
+        )
+        return None
     out: list[tuple[str, bytes, str]] = []
     seen: set[str] = set()
-    for raw in getattr(args, "image", None) or []:
+    total = 0
+    for raw in image_args:
         path = Path(raw)
         mime = artifacts_view.guess_mime(path.name)
         if artifacts_view.note_image_markdown("x", mime) is None:
@@ -9787,10 +9799,31 @@ def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] 
             _emit_error(args, "usage", f"two --image files are named {path.name!r}")
             return None
         try:
-            if path.stat().st_size > _UPLOAD_READ_LIMIT:
-                _emit_error(args, "usage", f"{raw!r} is far over the upload limit")
-                return None
-            content = path.read_bytes()
+            with path.open("rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                if size > _UPLOAD_READ_LIMIT:
+                    _emit_error(args, "usage", f"{raw!r} is far over the upload limit")
+                    return None
+                if total + size > _UPLOAD_AGGREGATE_LIMIT:
+                    _emit_error(
+                        args,
+                        "usage",
+                        f"the --image files together are at least {total + size} bytes, "
+                        f"over the {_UPLOAD_AGGREGATE_LIMIT} byte aggregate limit",
+                    )
+                    return None
+                try:
+                    content = _read_bounded(
+                        handle, min(_UPLOAD_READ_LIMIT, _UPLOAD_AGGREGATE_LIMIT - total)
+                    )
+                except _UploadTooLarge as exc:
+                    _emit_error(
+                        args,
+                        "usage",
+                        f"the --image files together are at least {total + exc.size} bytes, "
+                        f"over the {_UPLOAD_AGGREGATE_LIMIT} byte aggregate limit",
+                    )
+                    return None
         except OSError as exc:
             _emit_error(args, "usage", f"couldn't read {raw!r}: {exc.strerror or exc}")
             return None
@@ -9798,6 +9831,7 @@ def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] 
             _emit_error(args, "usage", f"{raw!r} is empty")
             return None
         seen.add(path.name.casefold())
+        total += len(content)
         out.append((path.name, content, mime))
     return out
 
@@ -11546,6 +11580,50 @@ _ARTIFACT_REF_HELP = "Number from the last 'artifacts list', or an artifact id (
 #: A file this big is refused before it is read; the server's own cap is lower
 #: (``artifact_max_blob_bytes``, 25 MiB by default) and its 413 is the real answer.
 _UPLOAD_READ_LIMIT = 100 * 1024 * 1024
+#: Aggregate budget for one note's pictures: every ``--image`` file is read into
+#: memory before the first upload starts, so the retained total is bounded here
+#: as well as per file (#554). A picture projected to take the total over this
+#: budget is refused before its bytes are read, and the bounded read of each
+#: file stops at the remaining budget, so growth after the size check cannot
+#: push the retained total past it either.
+_UPLOAD_AGGREGATE_LIMIT = 100 * 1024 * 1024
+#: Most pictures one ``notes create``/``notes edit`` may attach with ``--image``.
+#: Checked from the argument list alone, before any file is read (#554).
+_MAX_NOTE_IMAGES = 20
+
+
+class _UploadTooLarge(Exception):
+    """A bounded upload read passed its limit.
+
+    ``size`` is the byte count seen when the refusal triggered: the size from
+    the opened handle, or one past the limit when the read itself crossed it.
+    """
+
+    def __init__(self, size: int) -> None:
+        super().__init__(size)
+        self.size = size
+
+
+def _read_bounded(handle: IO[bytes], limit: int) -> bytes:
+    """Read from an already-open ``handle`` at most ``limit`` bytes (#555).
+
+    Reads at most ``limit + 1`` bytes in chunks and raises
+    :class:`_UploadTooLarge` past ``limit``, so the bytes actually read, not a
+    stat taken earlier on the pathname, are what the limit judges: a file that
+    grows after its size check is refused on what arrived. The caller owns the
+    handle and its size check; this is the read that makes that check honest.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while total <= limit:
+        chunk = handle.read(min(1024 * 1024, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > limit:
+        raise _UploadTooLarge(total)
+    return b"".join(chunks)
 
 
 def _report_artifacts_error(
@@ -11726,11 +11804,17 @@ def cmd_artifacts_create(args: argparse.Namespace) -> int:
 
     path = Path(args.file)
     try:
-        size = path.stat().st_size
-        if size > _UPLOAD_READ_LIMIT:
-            _emit_error(args, "usage", f"{args.file!r} is {size} bytes; far over the upload limit")
-            return 2
-        content = path.read_bytes()
+        with path.open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size > _UPLOAD_READ_LIMIT:
+                _emit_error(
+                    args, "usage", f"{args.file!r} is {size} bytes; far over the upload limit"
+                )
+                return 2
+            content = _read_bounded(handle, _UPLOAD_READ_LIMIT)
+    except _UploadTooLarge:
+        _emit_error(args, "usage", f"{args.file!r} grew past the upload limit while reading")
+        return 2
     except OSError as exc:
         _emit_error(args, "usage", f"couldn't read {args.file!r}: {exc.strerror or exc}")
         return 2

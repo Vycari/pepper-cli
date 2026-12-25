@@ -497,6 +497,73 @@ def test_artifacts_create_local_refusals(server, capsys, tmp_path) -> None:
     capsys.readouterr()
 
 
+def test_artifacts_create_refuses_oversized_before_upload(
+    server, capsys, tmp_path, monkeypatch
+) -> None:
+    """#555: a file already over the limit is refused from its opened handle."""
+    (tmp_path / "big.png").write_bytes(b"\x89PNG" + b"x" * 96)
+    monkeypatch.setattr(cli, "_UPLOAD_READ_LIMIT", 16)
+    assert cli.main(["artifacts", "create", "--file", "big.png", "--json"]) == 2
+    assert _err(capsys)["message"] == "'big.png' is 100 bytes; far over the upload limit"
+    assert not server.to("POST", "/api/v1/artifacts/upload")
+    capsys.readouterr()
+
+
+def test_artifacts_create_refuses_file_that_grows_after_size_check(
+    server, capsys, tmp_path, monkeypatch
+) -> None:
+    """#555: growth after the size check is refused on the bytes actually read."""
+    (tmp_path / "growing.png").write_bytes(b"\x89PNG" + b"x" * 96)
+    monkeypatch.setattr(cli, "_UPLOAD_READ_LIMIT", 16)
+    real_fstat = os.fstat
+
+    def small_fstat(fd):
+        st = real_fstat(fd)
+        return os.stat_result(
+            (
+                st.st_mode,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                st.st_uid,
+                st.st_gid,
+                4,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(os, "fstat", small_fstat)
+    assert cli.main(["artifacts", "create", "--file", "growing.png", "--json"]) == 2
+    assert "grew past the upload limit" in _err(capsys)["message"]
+    assert not server.to("POST", "/api/v1/artifacts/upload")
+    capsys.readouterr()
+
+
+def test_read_bounded_stops_at_limit_plus_one() -> None:
+    """#555: the bounded read judges the bytes read, chunk by chunk."""
+
+    class ShortReadHandle:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._pos = 0
+
+        def read(self, size: int = -1) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            want = 3 if size < 0 else min(3, size)
+            end = min(len(self._data), self._pos + want)
+            chunk = self._data[self._pos : end]
+            self._pos = end
+            return chunk
+
+    assert cli._read_bounded(ShortReadHandle(b"abcdef"), 16) == b"abcdef"
+    with pytest.raises(cli._UploadTooLarge) as excinfo:
+        cli._read_bounded(ShortReadHandle(b"x" * 100), 16)
+    assert excinfo.value.size == 17
+
+
 def test_artifacts_create_explains_a_refused_type(server, capsys, tmp_path) -> None:
     (tmp_path / "a.docx").write_bytes(b"PK")
     server.fail[("POST", "/api/v1/artifacts/upload")] = (415, "that file type isn't supported")
