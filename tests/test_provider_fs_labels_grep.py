@@ -693,16 +693,16 @@ def test_windows_del_and_c1_escaped_names_round_trip(
     assert not err and "c1 nested" in body
 
     # C0 controls remain illegal and are not treated as display-encoded rooted names.
-    for rooted in (r"\\u0000.txt", r"\\u001f.txt"):
+    for rooted in (r"\u0000.txt", r"\u001f.txt"):
         body, err = provider.call("fs_read", {"path": rooted})
         assert err
         assert "absolute" in body.lower()
 
 
-def test_windows_nested_leading_unicode_root_round_trips_doubled_backslash(
+def test_windows_nested_leading_unicode_root_round_trips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """VR-1dd574cf: nested labels under a leading-unicode root round-trip on Windows."""
+    """VR-1dd574cf/VR-ee4487ba: nested labels are emitted with forward slashes and round-trip."""
     root = tmp_path / "\u200bnotes"
     (root / "sub").mkdir(parents=True)
     (root / "sub" / "plan.md").write_text("nested plan")
@@ -716,25 +716,89 @@ def test_windows_nested_leading_unicode_root_round_trips_doubled_backslash(
     assert not err
     assert "\\u200bnotes/" in top
 
-    # Grep/list output uses forward slashes; copied label round-trips.
+    # Grep output carries the emitted label itself: forward-slash separators,
+    # no doubled backslashes (VR-ee4487ba). Reverting _label_for to str(rel)
+    # on Windows would render doubled separators and fail these asserts.
     body, err = provider.call("fs_grep", {"query": "nested plan"})
     assert not err and "nested plan" in body
+    assert "\\u200bnotes/sub/plan.md:" in body
+    assert "\\\\" not in body
     displayed = _display_name("\u200bnotes") + "/sub/plan.md"
     body, err = provider.call("fs_read", {"path": displayed})
     assert not err and "nested plan" in body
+    assert body.splitlines()[0] == "\\u200bnotes/sub/plan.md:"
     body, err = provider.call("fs_list", {"path": _display_name("\u200bnotes") + "/sub"})
     assert not err and "plan.md" in body
+    assert body.splitlines()[0].endswith("/sub:")
 
-    # A doubled-backslash form (from Windows-style rel display) is also accepted.
+    # A doubled-backslash separator form is a rooted Windows path, refused
+    # (VR-0d890353): emitted labels use forward slashes, never doubled seps.
     doubled = _display_name("\u200bnotes") + "/sub\\\\plan.md"
     body, err = provider.call("fs_read", {"path": doubled})
-    assert not err and "nested plan" in body
+    assert err and "absolute" in body.lower()
+    assert "nested plan" not in body
 
     # Nested path containing an escaped char also round-trips.
     body, err = provider.call(
         "fs_read", {"path": _display_name("\u200bnotes") + "/sub/" + _display_name("\u202enote.md")}
     )
     assert not err and "bidi nested" in body
+
+
+def test_windows_rooted_display_path_never_falls_back_to_literal_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-fa313207: a rooted display path must not expose literal uXXXX segments."""
+    root = tmp_path / "notes"
+    (root / "u202e").mkdir(parents=True)
+    (root / "u202e" / "secret.txt").write_text("literal secret")
+    (root / "u202eplan.md").write_text("literal plan")
+    provider = FilesystemProvider([root])
+    monkeypatch.setattr(os, "name", "nt")
+
+    # Only the literal-segment files exist; the decoded display reading does
+    # not, so these must fail instead of stripping the leading backslash.
+    for rooted in (r"\u202e/secret.txt", r"\u202eplan.md"):
+        body, err = provider.call("fs_read", {"path": rooted})
+        assert err
+        assert "literal secret" not in body
+        assert "literal plan" not in body
+
+    # The same literal files remain reachable as plain relative paths.
+    body, err = provider.call("fs_read", {"path": "u202e/secret.txt"})
+    assert not err and "literal secret" in body
+    body, err = provider.call("fs_read", {"path": "u202eplan.md"})
+    assert not err and "literal plan" in body
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="a drive-root label cannot be a fixture dir on Windows"
+)
+def test_windows_drive_root_label_shown_without_doubled_backslashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VR-6ad1dc72: a drive-style root label is shown with single forward slashes."""
+    drive_root = tmp_path / "C:\\"
+    drive_root.mkdir()
+    (drive_root / "plan.md").write_text("drive plan")
+    work = tmp_path / "work"
+    work.mkdir()
+    provider = FilesystemProvider([drive_root, work])
+    monkeypatch.setattr(os, "name", "nt")
+
+    manifest_text = " ".join(str(m) for m in provider.manifest())
+    assert "C:\\\\" not in manifest_text
+    assert "C:" in manifest_text
+
+    top, err = provider.call("fs_list", {})
+    assert not err
+    assert "C:\\\\" not in top
+    assert "C:/" in top
+
+    body, err = provider.call("fs_read", {"path": "plan.md"})
+    assert not err and "drive plan" in body
+    assert body.splitlines()[0] == "C:/plan.md:"
+    assert "\\\\" not in body.splitlines()[0]
 
 
 def test_windows_backslash_paths_with_escaped_filenames_resolve(

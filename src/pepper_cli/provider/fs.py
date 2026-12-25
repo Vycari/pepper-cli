@@ -580,11 +580,12 @@ def _is_display_encoded_path(relative: str) -> bool:
 
     For a rooted-no-drive path, this returns True only when the path
     starts with a canonical ``\u`` escape for a Windows-legal filename
-    character and every other backslash is a valid display escape
-    (``\\`` for a literal backslash, or a canonical ``\u`` escape for a
-    Windows-legal filename character). That means no backslash acts as a
-    Windows root/separator; forward slashes remain ordinary path
-    separators in the displayed form.
+    character and every other backslash is a canonical ``\u`` escape for
+    a Windows-legal filename character. That means no backslash acts as
+    a Windows root/separator; forward slashes remain ordinary path
+    separators in the displayed form. A doubled backslash is a bare
+    separator form on Windows (literal backslashes cannot occur in
+    Windows filenames), so it is not a display escape here.
     """
     if not relative.startswith("\\"):
         return False
@@ -593,15 +594,6 @@ def _is_display_encoded_path(relative: str) -> bool:
     while index < len(relative):
         if relative[index] != "\\":
             index += 1
-            continue
-        # Escaped literal backslash (display_name emits this for '\').
-        if index + 1 < len(relative) and relative[index + 1] == "\\":
-            # A literal backslash is never a Windows filename char and never a
-            # leading display-escape form for a rooted display path.
-            if index == 0:
-                return False
-            saw_escape = True
-            index += 2
             continue
         escape = _unicode_escape_at(relative, index)
         if escape is None or not _is_windows_filename_char(escape[0]):
@@ -687,6 +679,22 @@ def _windows_parts(relative: str) -> list[str]:
     containment check to judge.
     """
     return [part for part in re.split(r"[\\/]+", relative) if part not in ("", ".")]
+
+
+def _label_text(label: str) -> str:
+    r"""Root label with Windows separators shown as forward slashes.
+
+    A Windows drive or UNC root has backslashes in its label (``C:\\`` or
+    ``\\\\server\\share\\``). Showing it through :func:`_display_name`
+    verbatim would double every backslash, so labels are shown with
+    forward slashes (and no trailing slash). The stored label is
+    unchanged; :meth:`FilesystemProvider._candidates` also matches this
+    shown form.
+    """
+    shown = label.replace("\\", "/")
+    if len(shown) > 1:
+        shown = shown.rstrip("/") or shown
+    return shown
 
 
 def _unique_labels(roots: list[_ResolvedRoot]) -> list[_ResolvedRoot]:
@@ -789,7 +797,7 @@ class FilesystemProvider:
         "your notes folder" — a label, never a path, and never something the
         server may treat as a guarantee.
         """
-        where = ", ".join(_display_name(r.label) for r in self._roots)
+        where = ", ".join(_display_name(_label_text(r.label)) for r in self._roots)
         return [
             {
                 "name": "fs_list",
@@ -924,7 +932,14 @@ class FilesystemProvider:
         if not saw_nul:
             candidates.append(Path(decoded))
         if os.name == "nt":
-            for parts in (_windows_display_parts(relative), _windows_parts(relative)):
+            part_readings = [_windows_display_parts(relative)]
+            # The raw split strips a leading root separator, so it is only a
+            # valid reading for a path that had no Windows root to begin with.
+            # A rooted display path admitted above must not fall through to
+            # the literal segments it would expose.
+            if not PureWindowsPath(relative).root:
+                part_readings.append(_windows_parts(relative))
+            for parts in part_readings:
                 if not parts or any("\x00" in part for part in parts):
                     continue
                 native = Path(*parts)
@@ -964,7 +979,7 @@ class FilesystemProvider:
         parts = relative.parts
         if len(self._roots) > 1 and parts:
             for root in self._roots:
-                if parts[0] == root.label:
+                if parts[0] == root.label or parts[0] == _label_text(root.label):
                     yield root, Path(*parts[1:]) if len(parts) > 1 else Path()
         for root in self._roots:
             yield root, relative
@@ -1006,7 +1021,8 @@ class FilesystemProvider:
             if _is_within(path, root.path):
                 rel = path.relative_to(root.path)
                 rel_text = rel.as_posix()
-                rendered = f"{root.label}/{rel_text}" if rel_text != "." else root.label
+                shown_label = _label_text(root.label)
+                rendered = f"{shown_label}/{rel_text}" if rel_text != "." else shown_label
                 return _display_name(rendered)
         return _display_name(path.name)
 
@@ -1018,7 +1034,7 @@ class FilesystemProvider:
             # folders, not the first one. Falling through to ``_roots[0]``
             # would make the second folder reachable only by a name the
             # model was never shown.
-            names = "\n".join(f"{_display_name(r.label)}/" for r in self._roots)
+            names = "\n".join(f"{_display_name(_label_text(r.label))}/" for r in self._roots)
             return f"Shared folders:\n{names}"
         target = self._resolve(relative) if relative else self._roots[0].path
         if not target.is_dir():
