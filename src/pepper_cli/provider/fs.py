@@ -682,19 +682,51 @@ def _windows_parts(relative: str) -> list[str]:
 
 
 def _label_text(label: str) -> str:
-    r"""Root label with Windows separators shown as forward slashes.
+    r"""Root label as shown to callers.
 
-    A Windows drive or UNC root has backslashes in its label (``C:\\`` or
-    ``\\\\server\\share\\``). Showing it through :func:`_display_name`
-    verbatim would double every backslash, so labels are shown with
-    forward slashes (and no trailing slash). The stored label is
-    unchanged; :meth:`FilesystemProvider._candidates` also matches this
-    shown form.
+    On Windows, a drive or UNC root has backslashes in its label
+    (``C:\\`` or ``\\\\server\\share\\``). Showing it through
+    :func:`_display_name` verbatim would double every backslash, so on
+    Windows labels are shown with forward slashes (and no trailing
+    slash). The stored label is unchanged.
+
+    On POSIX this is the identity: a backslash is a legal filename
+    character there, so rewriting it would collide distinct roots (for
+    example ``a\b`` and ``a``) and redirect reads between them.
     """
+    if os.name != "nt":
+        return label
     shown = label.replace("\\", "/")
     if len(shown) > 1:
         shown = shown.rstrip("/") or shown
     return shown
+
+
+def _shown_root_match(
+    relative: str, roots: tuple[_ResolvedRoot, ...]
+) -> tuple[_ResolvedRoot, str] | None:
+    r"""``(root, rest)`` when ``relative`` starts with a shown drive/UNC label.
+
+    Only roots whose shown label differs from the stored label qualify:
+    on Windows that is a drive or UNC root, whose label is the fallback
+    ``str(real)`` form. The match is on the exact shown prefix plus a
+    forward-slash boundary, i.e. the form listings and headers emit.
+    Anything else returns ``None`` and is judged by the ordinary
+    absolute-path refusal.
+    """
+    for root in roots:
+        shown = _label_text(root.label)
+        if shown == root.label:
+            continue
+        if relative == shown:
+            return root, ""
+        prefix = shown + "/"
+        if relative.startswith(prefix):
+            rest = relative[len(prefix) :]
+            if rest.startswith(("/", "\\")):
+                continue
+            return root, rest
+    return None
 
 
 def _unique_labels(roots: list[_ResolvedRoot]) -> list[_ResolvedRoot]:
@@ -922,6 +954,41 @@ class FilesystemProvider:
         whose decoded segment contains a NUL is skipped rather than
         tried, so the literal reading can still resolve.
         """
+        if os.name == "nt":
+            # A shown drive/UNC root label (for example "C:/plan.md" copied
+            # from a header) is not an absolute path to refuse: it names the
+            # shared drive root itself. Strip that exact shown prefix and
+            # resolve the rest inside that root only, with the same
+            # containment check as every other candidate. Any other
+            # drive/UNC/rooted form falls through to the refusal below.
+            shown_match = _shown_root_match(relative, self._roots)
+            if shown_match is not None:
+                shown_root, rest = shown_match
+                if rest in ("", "."):
+                    return shown_root.path.resolve(strict=True)
+                rest_candidates: list[Path] = []
+                decoded_rest = _unescape_name(rest)
+                if "\x00" not in decoded_rest:
+                    rest_candidates.append(Path(decoded_rest))
+                rest_parts = _windows_display_parts(rest)
+                if rest_parts and not any("\x00" in part for part in rest_parts):
+                    native_rest = Path(*rest_parts)
+                    if native_rest not in rest_candidates:
+                        rest_candidates.append(native_rest)
+                for rest_candidate in rest_candidates:
+                    if (
+                        rest_candidate.is_absolute()
+                        or getattr(rest_candidate, "drive", "")
+                        or getattr(rest_candidate, "root", "")
+                    ):
+                        continue
+                    try:
+                        real = (shown_root.path / rest_candidate).resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if _is_within(real, shown_root.path):
+                        return real
+                raise PathRefused("That path isn't inside the folder you shared, or doesn't exist.")
         if os.name == "nt" and _windows_absolute(relative):
             raise PathRefused(
                 "Paths must be relative to the shared folder — absolute paths aren't allowed."
@@ -979,7 +1046,7 @@ class FilesystemProvider:
         parts = relative.parts
         if len(self._roots) > 1 and parts:
             for root in self._roots:
-                if parts[0] == root.label or parts[0] == _label_text(root.label):
+                if parts[0] == root.label:
                     yield root, Path(*parts[1:]) if len(parts) > 1 else Path()
         for root in self._roots:
             yield root, relative

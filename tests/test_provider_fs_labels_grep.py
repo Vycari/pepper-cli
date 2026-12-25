@@ -800,6 +800,57 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     assert body.splitlines()[0] == "C:/plan.md:"
     assert "\\\\" not in body.splitlines()[0]
 
+    # VR-cce93592: the shown drive prefix itself round-trips (exact shown
+    # label plus "/" boundary), resolving only inside that root.
+    body, err = provider.call("fs_read", {"path": "C:/plan.md"})
+    assert not err and "drive plan" in body
+    body, err = provider.call("fs_list", {"path": "C:"})
+    assert not err and "plan.md" in body
+
+    # Other drives, and traversal out of the shown root, stay refused.
+    body, err = provider.call("fs_read", {"path": "D:/plan.md"})
+    assert err and "absolute" in body.lower() and "drive plan" not in body
+    body, err = provider.call("fs_read", {"path": "C:/../plan.md"})
+    assert err and "drive plan" not in body
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX directory names can contain literal backslashes"
+)
+def test_posix_backslash_root_labels_stay_distinct_and_resolve(tmp_path: Path) -> None:
+    """VR-bbab1421: POSIX backslash root labels are shown and matched intact."""
+    ab = tmp_path / "a\\b"
+    a = tmp_path / "a"
+    ab.mkdir()
+    a.mkdir()
+    (ab / "plan.md").write_text("from-ab")
+    (a / "plan.md").write_text("from-a")
+    provider = FilesystemProvider([ab, a])
+
+    top, err = provider.call("fs_list", {})
+    assert not err
+    assert "a\\\\b/" in top
+    assert "a/" in top
+
+    body, err = provider.call("fs_grep", {"query": "from-ab"})
+    assert not err and "a\\\\b/plan.md:" in body
+    body, err = provider.call("fs_read", {"path": "a\\\\b/plan.md"})
+    assert not err and "from-ab" in body
+    body, err = provider.call("fs_read", {"path": "a/plan.md"})
+    assert not err and "from-a" in body
+
+    trailing = tmp_path / "one" / "foo\\"
+    plain = tmp_path / "two" / "foo"
+    trailing.mkdir(parents=True)
+    plain.mkdir(parents=True)
+    (trailing / "same.md").write_text("trailing")
+    (plain / "same.md").write_text("plain")
+    provider2 = FilesystemProvider([trailing, plain])
+    body, err = provider2.call("fs_read", {"path": "foo\\\\/same.md"})
+    assert not err and "trailing" in body
+    body, err = provider2.call("fs_read", {"path": "foo/same.md"})
+    assert not err and "plain" in body
+
 
 def test_windows_backslash_paths_with_escaped_filenames_resolve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
