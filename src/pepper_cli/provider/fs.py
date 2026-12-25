@@ -42,8 +42,12 @@ MAX_READ_BYTES = 200_000
 MAX_LIST_ENTRIES = 500
 
 #: Matches one ``fs_grep`` returns, and the characters of context around
-#: each. Both bound the snippets ``fs_grep`` returns.
+#: each. Both bound the snippets ``fs_grep`` returns. Context lines do not
+#: count against the match cap: the cap counts matching lines, so context
+#: can never displace a match, and the output cap below bounds the lines
+#: shown (one non-matching neighbour on each side of a match at most).
 MAX_GREP_MATCHES = 40
+MAX_GREP_OUTPUT_LINES = MAX_GREP_MATCHES * 3
 GREP_SNIPPET_CHARS = 240
 
 #: Files ``fs_grep`` will open to read, per search, across every root. The cap
@@ -450,17 +454,23 @@ def _unique_labels(roots: list[_ResolvedRoot]) -> list[_ResolvedRoot]:
     Two shared folders with the same basename ("notes" under two parents)
     would otherwise present identical labels in the manifest, listings and
     grep results, and ``<label>/path`` could not tell them apart (#549).
-    The first keeps the plain name; later collisions get ``-2``, ``-3``.
+    A suffixed label must also avoid the natural labels of the other roots,
+    so the sequence "notes", "notes", "notes-2" yields "notes",
+    "notes-3", "notes-2", not a repeated "notes-2".
     """
-    counts: dict[str, int] = {}
+    taken = {root.label for root in roots}
+    used: set[str] = set()
     labels: list[_ResolvedRoot] = []
     for root in roots:
-        seen_count = counts.get(root.label, 0) + 1
-        counts[root.label] = seen_count
-        if seen_count == 1:
-            labels.append(root)
+        if root.label not in used:
+            label = root.label
         else:
-            labels.append(_ResolvedRoot(label=f"{root.label}-{seen_count}", path=root.path))
+            n = 2
+            while f"{root.label}-{n}" in used or f"{root.label}-{n}" in taken:
+                n += 1
+            label = f"{root.label}-{n}"
+        used.add(label)
+        labels.append(_ResolvedRoot(label=label, path=root.path))
     return labels
 
 
@@ -895,19 +905,6 @@ class FilesystemProvider:
             window = window[:-1] + "…"
         return window
 
-    @staticmethod
-    def _grep_context(
-        lines: list[str], index: int
-    ) -> tuple[tuple[int, str] | None, tuple[int, str] | None]:
-        """The line before and after ``index`` (each ``(lineno, text)``), in order (#550)."""
-        before = (index, lines[index - 1].strip()[:GREP_SNIPPET_CHARS]) if index > 0 else None
-        after = (
-            (index + 2, lines[index + 1].strip()[:GREP_SNIPPET_CHARS])
-            if index + 1 < len(lines)
-            else None
-        )
-        return before, after
-
     def _grep(self, query: str, relative: str) -> str:
         needle = query.strip()
         if not needle:
@@ -924,10 +921,11 @@ class FilesystemProvider:
             starts = self.roots
         lowered = needle.lower()
         hits: list[str] = []
+        match_count = 0
         budget = _GrepBudget()
         cut_files: list[str] = []
         for candidate in self._walk_all(starts, budget):
-            if len(hits) >= MAX_GREP_MATCHES:
+            if match_count >= MAX_GREP_MATCHES:
                 break
             # Containment, before anything is opened. A walked candidate is a
             # path this provider chose, not one the caller named, so it has
@@ -968,28 +966,47 @@ class FilesystemProvider:
             if truncated:
                 cut_files.append(label)
             file_lines = content.splitlines()
-            for index, line in enumerate(file_lines):
-                lowered_at = line.lower().find(lowered)
-                if lowered_at < 0:
+            lowered_lines = [line.lower() for line in file_lines]
+            is_match = [lowered in lowered_line for lowered_line in lowered_lines]
+            # Matches are counted separately from context (#550): the cap
+            # bounds matching lines, every selected match is shown, and
+            # context is only a non-matching neighbour, deduplicated per
+            # file. A matching neighbour is shown as a match in its own
+            # turn (if the cap allows), never as context, so no matching
+            # line past the cap is displayed.
+            shown: set[int] = set()
+            for index, matched in enumerate(is_match):
+                if not matched:
                     continue
-                lineno = index + 1
-                before, after = self._grep_context(file_lines, index)
-                if before is not None:
-                    hits.append(f"{label}:{before[0]}: {before[1]}")
-                if len(hits) < MAX_GREP_MATCHES:
-                    snippet = self._grep_snippet(line, lowered_at, len(needle))
-                    hits.append(f"{label}:{lineno}: {snippet}")
-                if after is not None and len(hits) < MAX_GREP_MATCHES:
-                    hits.append(f"{label}:{after[0]}: {after[1]}")
-                if len(hits) >= MAX_GREP_MATCHES:
+                if match_count >= MAX_GREP_MATCHES:
                     break
+                match_count += 1
+                neighbours: list[int] = []
+                if index > 0 and not is_match[index - 1]:
+                    neighbours.append(index - 1)
+                neighbours.append(index)
+                if index + 1 < len(file_lines) and not is_match[index + 1]:
+                    neighbours.append(index + 1)
+                for shown_index in neighbours:
+                    if shown_index in shown:
+                        continue
+                    if shown_index != index and len(hits) >= MAX_GREP_OUTPUT_LINES:
+                        continue
+                    shown.add(shown_index)
+                    if shown_index == index:
+                        snippet = self._grep_snippet(
+                            file_lines[index], lowered_lines[index].find(lowered), len(needle)
+                        )
+                    else:
+                        snippet = file_lines[shown_index].strip()[:GREP_SNIPPET_CHARS]
+                    hits.append(f"{label}:{shown_index + 1}: {snippet}")
         notes = self._grep_notes(budget, cut_files)
         if not hits:
             if notes:
                 return f"No matches for {needle!r} in the part that was searched.\n{notes}"
             return f"No matches for {needle!r}."
         body = "\n".join(hits)
-        if len(hits) >= MAX_GREP_MATCHES:
+        if match_count >= MAX_GREP_MATCHES:
             body += f"\n…[stopped at {MAX_GREP_MATCHES} matches; narrow the search]"
         return f"{body}\n{notes}" if notes else body
 

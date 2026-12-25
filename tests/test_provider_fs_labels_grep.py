@@ -36,6 +36,32 @@ def test_duplicate_root_basenames_get_unique_labels(tmp_path: Path) -> None:
     assert not err and "from two" in second
 
 
+def test_root_labels_avoid_other_roots_natural_names(tmp_path: Path) -> None:
+    """#549: a suffixed label never collides with a natural root name.
+
+    Roots named "notes", "notes" and "notes-2" must not yield two
+    "notes-2" labels: the suffix is chosen against every root's label.
+    """
+    a = tmp_path / "one" / "notes"
+    b = tmp_path / "two" / "notes"
+    c = tmp_path / "three" / "notes-2"
+    for root, marker in ((a, "from one"), (b, "from two"), (c, "from three")):
+        root.mkdir(parents=True)
+        (root / "same.md").write_text(marker)
+    provider = FilesystemProvider([a, b, c])
+
+    labels = [r.label for r in provider._roots]
+    assert len(set(labels)) == len(labels)
+    assert labels[0] == "notes"
+    assert labels[2] == "notes-2"
+    assert labels[1] not in {"notes", "notes-2"}
+
+    for label, marker in zip(labels, ("from one", "from two", "from three"), strict=True):
+        text, err = provider.call("fs_read", {"path": f"{label}/same.md"})
+        assert not err
+        assert marker in text
+
+
 def test_grep_returns_context_around_the_match(tmp_path: Path) -> None:
     """#550: the line before and after a match travel with it."""
     root = tmp_path / "notes"
@@ -51,8 +77,33 @@ def test_grep_returns_context_around_the_match(tmp_path: Path) -> None:
     assert "plan.md:1:" in text and "plan.md:2:" in text and "plan.md:3:" in text
 
 
-def test_grep_context_stays_within_the_match_budget(tmp_path: Path, monkeypatch) -> None:
-    """#550: context does not multiply past MAX_GREP_MATCHES hit lines."""
+def test_grep_context_does_not_consume_the_match_budget(tmp_path: Path, monkeypatch) -> None:
+    """#550: context is counted separately, so it never displaces a match."""
+    from pepper_cli.provider import fs as provider_fs
+
+    monkeypatch.setattr(provider_fs, "MAX_GREP_MATCHES", 2)
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "plan.md").write_text(
+        "before one\nneedle one\nmiddle line\nneedle two\nafter two\nneedle three\n"
+    )
+    text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not err
+    # Both actual matches within the cap are reported, with their context.
+    assert "needle one" in text
+    assert "needle two" in text
+    assert "before one" in text
+    assert "after two" in text
+    # The shared neighbour appears once, and the match past the cap not at all.
+    assert text.count("middle line") == 1
+    assert "needle three" not in text
+    matching_lines = [ln for ln in text.splitlines() if "needle" in ln and "plan.md:" in ln]
+    assert len(matching_lines) == 2
+    assert "stopped at 2 matches" in text
+
+
+def test_grep_match_cap_limits_displayed_matching_lines(tmp_path: Path, monkeypatch) -> None:
+    """#550: the match cap bounds matching lines shown, context included."""
     from pepper_cli.provider import fs as provider_fs
 
     monkeypatch.setattr(provider_fs, "MAX_GREP_MATCHES", 3)
@@ -62,7 +113,11 @@ def test_grep_context_stays_within_the_match_budget(tmp_path: Path, monkeypatch)
     text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
     assert not err
     hit_lines = [ln for ln in text.splitlines() if "many.md:" in ln]
-    assert len(hit_lines) <= 3
+    assert hit_lines == [
+        "notes/many.md:1: needle",
+        "notes/many.md:2: needle",
+        "notes/many.md:3: needle",
+    ]
 
 
 def test_grep_snippet_shows_a_match_beyond_the_old_prefix(tmp_path: Path) -> None:
@@ -80,6 +135,37 @@ def test_grep_snippet_shows_a_match_beyond_the_old_prefix(tmp_path: Path) -> Non
     assert max(len(ln) for ln in snippet_lines) <= GREP_SNIPPET_CHARS + 40
 
 
+def test_grep_snippet_handles_leading_whitespace_and_case(tmp_path: Path) -> None:
+    """#551: leading whitespace does not shift the match out of its snippet."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    line = "    " + "x" * 600 + " NEEDLE " + "y" * 600
+    (root / "wide.md").write_text(line + "\n")
+    text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not err
+    # Case-insensitive hit, original case preserved, match visible.
+    assert "NEEDLE" in text
+    snippet_lines = [ln for ln in text.splitlines() if "wide.md:" in ln]
+    assert snippet_lines
+    assert all(len(ln) <= GREP_SNIPPET_CHARS + 40 for ln in snippet_lines)
+    assert "…" in snippet_lines[0]
+
+
+def test_grep_snippet_units() -> None:
+    """#551: the window is centred on the match for awkward line shapes."""
+    cases = [
+        ("needle" + "z" * 500, "needle"),
+        ("z" * 500 + "needle", "needle"),
+        ("    " + "z" * 600 + " NeEdLe " + "z" * 600, "needle"),
+        ("\t\t" + "z" * 600 + "needle" + "z" * 600, "needle"),
+    ]
+    for line, query in cases:
+        at = line.lower().find(query)
+        snippet = FilesystemProvider._grep_snippet(line, at, len(query))
+        assert query in snippet.lower()
+        assert len(snippet) <= GREP_SNIPPET_CHARS
+
+
 def test_display_name_escapes_controls_visibly() -> None:
     assert _display_name("plain.md") == "plain.md"
     assert _display_name("a\nb") == "a\\nb"
@@ -90,6 +176,9 @@ def test_display_name_escapes_controls_visibly() -> None:
     assert _display_name("a\x7fb") == "a\\u007fb"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows filenames cannot contain newline or tab controls"
+)
 def test_control_character_names_are_escaped_in_listings(tmp_path: Path) -> None:
     """#552: a newline in a filename cannot inject extra listing lines."""
     root = tmp_path / "notes"
@@ -115,7 +204,6 @@ def test_a_root_label_with_a_control_is_escaped_everywhere(tmp_path: Path) -> No
     root.mkdir()
     (root / "plan.md").write_text("needle plan")
     provider = FilesystemProvider([root])
-    assert "\x1b" not in provider._roots[0].label or True  # label may keep it raw internally
     text, err = provider.call("fs_list", {})
     assert not err
     assert "\x1b" not in text
