@@ -9762,7 +9762,7 @@ def _emit_saved_note(
         render.warning(warning.message)
 
 
-def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] | None:
+def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytearray, str]] | None:
     """Read every ``--image`` file before any network call: ``(filename, bytes, mime)``.
 
     Refuses (``None``, exit 2) a file that can't be read, is empty, is far over the upload
@@ -9782,7 +9782,7 @@ def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] 
             f"too many --image files ({len(image_args)}) for one note; at most {_MAX_NOTE_IMAGES}",
         )
         return None
-    out: list[tuple[str, bytes, str]] = []
+    out: list[tuple[str, bytearray, str]] = []
     seen: set[str] = set()
     total = 0
     for raw in image_args:
@@ -9838,7 +9838,7 @@ def _read_note_images(args: argparse.Namespace) -> list[tuple[str, bytes, str]] 
 
 def _upload_note_images(
     api: api_client.ApiClient,
-    images: list[tuple[str, bytes, str]],
+    images: list[tuple[str, bytearray, str]],
     *,
     principal: str | None,
     args: argparse.Namespace,
@@ -11604,26 +11604,31 @@ class _UploadTooLarge(Exception):
         self.size = size
 
 
-def _read_bounded(handle: IO[bytes], limit: int) -> bytes:
+def _read_bounded(handle: IO[bytes], limit: int) -> bytearray:
     """Read from an already-open ``handle`` at most ``limit`` bytes (#555).
 
-    Reads at most ``limit + 1`` bytes in chunks and raises
-    :class:`_UploadTooLarge` past ``limit``, so the bytes actually read, not a
-    stat taken earlier on the pathname, are what the limit judges: a file that
-    grows after its size check is refused on what arrived. The caller owns the
-    handle and its size check; this is the read that makes that check honest.
+    Reads at most ``limit + 1`` bytes and raises :class:`_UploadTooLarge`
+    past ``limit``, so the bytes actually read, not a stat taken earlier on
+    the pathname, are what the limit judges: a file that grows after its size
+    check is refused on what arrived. The caller owns the handle and its size
+    check; this is the read that makes that check honest.
+
+    Chunks are accumulated into one ``bytearray``, which is returned as-is:
+    collecting them in a list and joining would hold a second full-size copy
+    of the file alongside the chunks during the join. Short reads are handled
+    by the loop, which keeps reading until the limit-plus-one probe or EOF.
     """
-    chunks: list[bytes] = []
+    buffer = bytearray()
     total = 0
     while total <= limit:
         chunk = handle.read(min(1024 * 1024, limit + 1 - total))
         if not chunk:
             break
-        chunks.append(chunk)
+        buffer.extend(chunk)
         total += len(chunk)
     if total > limit:
         raise _UploadTooLarge(total)
-    return b"".join(chunks)
+    return buffer
 
 
 def _report_artifacts_error(

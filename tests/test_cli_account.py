@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tracemalloc
 from pathlib import Path
 
 import httpx
@@ -562,6 +563,40 @@ def test_read_bounded_stops_at_limit_plus_one() -> None:
     with pytest.raises(cli._UploadTooLarge) as excinfo:
         cli._read_bounded(ShortReadHandle(b"x" * 100), 16)
     assert excinfo.value.size == 17
+
+
+def test_read_bounded_accumulates_without_a_second_copy() -> None:
+    """#555: short reads accumulate in one buffer, never a retained copy.
+
+    A chunk list joined at the end peaks at roughly twice the data (the
+    chunks plus the joined bytes); the single bytearray buffer returned
+    as-is peaks well under one and a half times it.
+    """
+
+    class StepHandle:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._pos = 0
+
+        def read(self, size: int = -1) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            want = 65536 if size < 0 else min(65536, size)
+            end = min(len(self._data), self._pos + want)
+            chunk = self._data[self._pos : end]
+            self._pos = end
+            return chunk
+
+    data = b"x" * (1024 * 1024)
+    tracemalloc.start()
+    try:
+        result = cli._read_bounded(StepHandle(data), len(data) + 10)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert isinstance(result, bytearray)
+    assert result == data
+    assert peak < len(data) * 3 // 2
 
 
 def test_artifacts_create_explains_a_refused_type(server, capsys, tmp_path) -> None:
