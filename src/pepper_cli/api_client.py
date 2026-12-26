@@ -3158,6 +3158,45 @@ class ArtifactCreateResult:
     etag: str
 
 
+class _ByteArrayUploadStream:
+    """A seekable read-only view over a ``bytearray`` for multipart uploads.
+
+    httpx treats only ``str``/``bytes`` as inline multipart content; any other
+    object is read as a file-like stream. This adapter exposes the small
+    ``read``/``seek``/``tell`` surface httpx uses, while keeping the original
+    ``bytearray`` as the single backing buffer (no second full-size copy).
+    """
+
+    def __init__(self, buffer: bytearray) -> None:
+        self._buffer = buffer
+        self._pos = 0
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            pos = offset
+        elif whence == os.SEEK_CUR:
+            pos = self._pos + offset
+        elif whence == os.SEEK_END:
+            pos = len(self._buffer) + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        if pos < 0:
+            raise ValueError("negative seek position")
+        self._pos = pos
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= len(self._buffer):
+            return b""
+        end = len(self._buffer) if size < 0 else min(len(self._buffer), self._pos + size)
+        chunk = bytes(self._buffer[self._pos : end])
+        self._pos = end
+        return chunk
+
+
 class ApiClient:
     """Bearer-token client for one (server_url, token) pair.
 
@@ -6091,7 +6130,7 @@ class ApiClient:
         self,
         *,
         filename: str,
-        content: bytes,
+        content: bytes | bytearray,
         content_type: str,
         name: str = "",
         summary: str = "",
@@ -6106,11 +6145,17 @@ class ApiClient:
         answer's ``id`` is also what :meth:`chat_send_stream` takes in ``attachment_ids``.
         """
         params = {"principal": principal} if principal is not None else None
+        # httpx treats only str/bytes as inline multipart content; a bytearray
+        # would be read as a file-like object and fail because it has no read().
+        # Stream from a seekable view over the same buffer instead of copying.
+        file_content: bytes | _ByteArrayUploadStream = (
+            _ByteArrayUploadStream(content) if isinstance(content, bytearray) else content
+        )
         resp = self._request(
             "POST",
             "/api/v1/artifacts/upload",
             files={
-                "file": (filename, content, content_type),
+                "file": (filename, file_content, content_type),
                 "name": (None, name),
                 "summary": (None, summary),
                 "labels": (None, labels),
