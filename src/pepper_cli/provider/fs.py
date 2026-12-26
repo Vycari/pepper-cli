@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
 import sys
+import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import IO, Any
 
 #: Bytes of one file ``fs_read`` will return. Past it the content is cut and
@@ -42,8 +44,14 @@ MAX_READ_BYTES = 200_000
 MAX_LIST_ENTRIES = 500
 
 #: Matches one ``fs_grep`` returns, and the characters of context around
-#: each. Both bound the snippets ``fs_grep`` returns.
+#: each. Both bound the snippets ``fs_grep`` returns. Context lines do not
+#: count against the match cap: the cap counts matching lines, so context
+#: can never displace a match. The output cap is a separate hard bound on
+#: lines shown (one non-matching neighbour on each side of a match at
+#: most): a context line never takes the slot reserved for its own match,
+#: and once the output cap is full further matches stop with a note.
 MAX_GREP_MATCHES = 40
+MAX_GREP_OUTPUT_LINES = MAX_GREP_MATCHES * 3
 GREP_SNIPPET_CHARS = 240
 
 #: Files ``fs_grep`` will open to read, per search, across every root. The cap
@@ -418,6 +426,370 @@ def _showable(text: str) -> bool:
     return True
 
 
+#: Unicode categories shown as escapes by :func:`_display_name`: controls
+#: and format characters, plus the line and paragraph separators (Zl/Zp),
+#: which are split on by ``str.splitlines()`` and Unicode-aware viewers
+#: even though they are not ASCII newlines.
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def _display_name(text: str) -> str:
+    r"""``text`` made safe to print: control characters shown as escapes.
+
+    A name can carry a newline, an escape sequence or a bidi control into a
+    tool result, where it would read as extra lines or misleading terminal
+    text. Escaping them visibly (``\\n``, ``\\x1b``, ``\\u202e``) keeps
+    the answer unambiguous and still reveals the name; the real path used
+    for filesystem operations is never this string (#552).
+
+    Literal backslashes are escaped too (``\\``), so the encoding is
+    injective and reversible: a filename containing an actual newline and
+    one containing the two characters ``\n`` display differently, and
+    :func:`_unescape_name` turns a displayed name back into the real one.
+    """
+    out: list[str] = []
+    for char in text:
+        if char == "\\":
+            out.append("\\\\")
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif unicodedata.category(char) in _ESCAPED_CATEGORIES:
+            out.append(f"\\u{ord(char):04x}")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _unicode_escape_at(text: str, index: int) -> tuple[str, int] | None:
+    r"""The decoded character and width of a ``\u`` escape at ``index``.
+
+    Only canonical escapes count: the widths and spelling
+    :func:`_display_name` can produce for a code point, with no leading
+    zero padding beyond the minimum width and with lowercase hex digits.
+    So a five-digit escape must encode at least U+10000 and a six-digit
+    one at least U+100000, and the decoded character must be in the
+    escaped categories. A zero-padded sequence such as ``\u02028`` or
+    ``\u0e0067`` is not a display escape and returns ``None``, leaving a
+    raw name containing it to resolve as itself. Widths are tried
+    shortest first, so a BMP escape followed by a hex character is not
+    swallowed into a longer read.
+
+    Tab, line feed and carriage return are also rejected: display
+    encoding emits them as ``\t``, ``\n`` and ``\r``, never as
+    ``\u0009``/``\u000a``/``\u000d``, so accepting those non-canonical
+    forms would decode a literal filename that happened to contain that
+    text.
+    """
+    if index + 1 >= len(text) or text[index] != "\\" or text[index + 1] != "u":
+        return None
+    for width in (4, 5, 6):
+        digits = text[index + 2 : index + 2 + width]
+        if len(digits) < width or not all(c in "0123456789abcdef" for c in digits):
+            continue
+        value = int(digits, 16)
+        if value > 0x10FFFF:
+            return None
+        if width > 4 and value < 16 ** (width - 1):
+            continue
+        char = chr(value)
+        if char in "\t\n\r":
+            return None
+        if unicodedata.category(char) in _ESCAPED_CATEGORIES:
+            return char, width
+    return None
+
+
+def _unescape_name(text: str) -> str:
+    r"""The inverse of :func:`_display_name`, for a copied-back path argument.
+
+    Tool output shows names escaped, so a path read off a listing or a
+    result label arrives in that form; decoding it here is what lets the
+    displayed name select the file it was shown for, instead of a literal
+    backslash lookalike (#552). Only sequences the display encoding can
+    produce are decoded (``\\``, ``\n``, ``\r``, ``\t`` and ``\uXXXX`` for
+    the escaped categories above, extended to the canonical five or six
+    digits for code points above the BMP, since the ``04x`` format is a
+    minimum width and never zero-pads a longer escape); anything else,
+    including a trailing or unknown escape, passes through unchanged so
+    a raw name containing a backslash still resolves as itself.
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char != "\\" or index + 1 >= len(text):
+            out.append(char)
+            index += 1
+            continue
+        nxt = text[index + 1]
+        if nxt == "\\":
+            out.append("\\")
+            index += 2
+        elif nxt == "n":
+            out.append("\n")
+            index += 2
+        elif nxt == "r":
+            out.append("\r")
+            index += 2
+        elif nxt == "t":
+            out.append("\t")
+            index += 2
+        elif nxt == "u":
+            escape = _unicode_escape_at(text, index)
+            if escape is not None:
+                decoded, width = escape
+                out.append(decoded)
+                index += 2 + width
+            else:
+                out.append(char)
+                index += 1
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
+def _is_windows_filename_char(char: str) -> bool:
+    """True when ``char`` can legally appear in a Windows/NTFS filename.
+
+    C0 controls (U+0000-U+001F) are illegal on Windows; DEL (U+007F) and
+    C1 controls (U+0080-U+009F) are legal NTFS filename characters even
+    though they are Unicode category Cc. Format and line/paragraph
+    separator characters (Cf/Zl/Zp) are also legal.
+    """
+    cat = unicodedata.category(char)
+    if cat in {"Cf", "Zl", "Zp"}:
+        return True
+    if cat == "Cc":
+        code = ord(char)
+        return code == 0x7F or 0x80 <= code <= 0x9F
+    return False
+
+
+def _has_canonical_u_escape(value: str) -> bool:
+    r"""True when ``value`` contains a canonical ``\u`` display escape.
+
+    A ``\uXXXX``/``\UXXXXXXXX`` escape is unambiguous in copied tool
+    output (it names a control/format character). In a hand-typed native
+    Windows path the same text can also mean a backslash separator
+    followed by a literal ``uXXXX`` name, so callers must not treat a
+    path containing one as a literal-segment fallback candidate.
+    """
+    index = 0
+    while index < len(value):
+        if value[index] == "\\":
+            escape = _unicode_escape_at(value, index)
+            if escape is not None and value[index + 1] == "u":
+                return True
+            index += 2 + escape[1] if escape is not None else 1
+            continue
+        index += 1
+    return False
+
+
+def _is_display_encoded_path(relative: str) -> bool:
+    r"""True when ``relative`` is a display-encoded path, not a rooted Windows path.
+
+    A displayed path copied from ``fs_list``/``fs_grep`` uses ``/`` as a
+    separator and uses ``\`` only for display escapes. A real Windows
+    root-relative path uses ``\`` as a root marker or separator (for
+    example ``\Windows\win.ini`` or ``\u202e\secret.txt``).
+
+    For a rooted-no-drive path, this returns True only when the path
+    starts with a canonical ``\u`` escape for a Windows-legal filename
+    character and every other backslash is a canonical ``\u`` escape for
+    a Windows-legal filename character. That means no backslash acts as
+    a Windows root/separator; forward slashes remain ordinary path
+    separators in the displayed form. A doubled backslash is a bare
+    separator form on Windows (literal backslashes cannot occur in
+    Windows filenames), so it is not a display escape here.
+    """
+    if not relative.startswith("\\"):
+        return False
+    index = 0
+    saw_escape = False
+    while index < len(relative):
+        if relative[index] != "\\":
+            index += 1
+            continue
+        escape = _unicode_escape_at(relative, index)
+        if escape is None or not _is_windows_filename_char(escape[0]):
+            return False
+        saw_escape = True
+        index += 2 + escape[1]
+    return saw_escape
+
+
+def _windows_absolute(relative: str) -> bool:
+    r"""True when ``relative`` is absolute in Windows path terms, judged raw.
+
+    The check runs on the argument as passed, before display decoding:
+    unescaping first would collapse a UNC prefix (``\\server\share``)
+    into a single backslash and lose the drive, letting an absolute path
+    slip past the refusal in :meth:`FilesystemProvider._resolve`.
+
+    Drive/UNC paths are unambiguous and always refused. Root-relative paths
+    (``\plan.md``, ``/plan.md``) are also refused. The only rooted-no-drive
+    form accepted as a relative display path is one whose backslashes are
+    only display escapes and whose leading escape is a Windows-legal
+    filename character (Cf/Zl/Zp/DEL/C1); normal decode and containment
+    checks then resolve it. A bare backslash separator/root marker or a C0
+    control escape (illegal Windows filename char, e.g. ``\u0000.txt``)
+    keeps the path refused.
+    """
+    win = PureWindowsPath(relative)
+    if win.drive:
+        return True
+    if not win.root:
+        return False
+    return not _is_display_encoded_path(relative)
+
+
+def _windows_display_parts(relative: str) -> list[str]:
+    r"""``relative`` split for a Windows caller, escapes in segments decoded.
+
+    A native backslash-separated path copied together with a displayed
+    filename mixes two uses of backslash: separators between segments,
+    and the introducer of a ``\uXXXX`` escape inside a segment. Splitting
+    blindly on every backslash breaks the filename at its escapes, and
+    decoding the whole string first turns a separator before an ``n``,
+    ``r`` or ``t`` segment into a control character. So a backslash only
+    starts an escape here when it opens a canonical ``\u`` escape for a
+    character that is legal in a Windows filename (Cf/Zl/Zp, DEL, C1);
+    every other backslash (and every forward slash) is a separator. C0
+    control escapes (U+0000-U+001F) are not Windows filename characters,
+    so treating them as escapes would misread a literal directory named
+    like ``u001b`` as a control char and corrupt the separator. Ambiguous
+    strings are settled by the caller trying candidates in order and
+    keeping the one that resolves inside a root.
+    """
+    segments: list[str] = []
+    current: list[str] = []
+    index = 0
+    while index < len(relative):
+        char = relative[index]
+        if char == "\\":
+            escape = _unicode_escape_at(relative, index)
+            if escape is not None and _is_windows_filename_char(escape[0]):
+                current.append(escape[0])
+                index += 2 + escape[1]
+                continue
+        if char in "\\/":
+            segments.append("".join(current))
+            current = []
+            index += 1
+            continue
+        current.append(char)
+        index += 1
+    segments.append("".join(current))
+    return [part for part in segments if part not in ("", ".")]
+
+
+def _windows_parts(relative: str) -> list[str]:
+    r"""``relative`` split into segments on either Windows separator.
+
+    The last fallback reading for :meth:`FilesystemProvider._resolve` on
+    Windows: a caller there passes ordinary backslash-separated paths
+    (``projects\notes.md``), and decoding display escapes first would
+    turn the separator before an ``n``, ``r`` or ``t`` segment into a
+    control character. Segments are kept raw here; ``..`` stays for the
+    containment check to judge.
+    """
+    return [part for part in re.split(r"[\\/]+", relative) if part not in ("", ".")]
+
+
+def _label_text(label: str) -> str:
+    r"""Root label as shown to callers.
+
+    On Windows, a drive or UNC root has backslashes in its label
+    (``C:\\`` or ``\\\\server\\share\\``). Showing it through
+    :func:`_display_name` verbatim would double every backslash, so on
+    Windows labels are shown with forward slashes (and no trailing
+    slash). The stored label is unchanged.
+
+    On POSIX this is the identity: a backslash is a legal filename
+    character there, so rewriting it would collide distinct roots (for
+    example ``a\b`` and ``a``) and redirect reads between them.
+    """
+    if os.name != "nt":
+        return label
+    shown = label.replace("\\", "/")
+    if len(shown) > 1:
+        shown = shown.rstrip("/") or shown
+    return shown
+
+
+def _shown_root_match(
+    relative: str, roots: tuple[_ResolvedRoot, ...]
+) -> tuple[_ResolvedRoot, str] | None:
+    r"""``(root, rest)`` when ``relative`` starts with a shown drive/UNC label.
+
+    Only roots whose shown label differs from the stored label qualify:
+    on Windows that is a drive or UNC root, whose label is the fallback
+    ``str(real)`` form. Listings and headers emit that label through
+    :func:`_display_name`, so the copied form to match is the displayed
+    shown label (``_display_name(_label_text(label))``); the raw shown
+    label is accepted too for a hand-typed prefix with no escaped
+    characters. The match is on the exact shown prefix plus a
+    forward-slash boundary. A rest beginning with a backslash is only
+    accepted when it is itself a display-encoded path (its first
+    segment starts with a Windows-legal ``\u`` escape), which is the
+    form emitted for a top-level name starting with an escaped
+    character. Anything else returns ``None`` and is judged by the
+    ordinary absolute-path refusal.
+    """
+    for root in roots:
+        shown_label = _label_text(root.label)
+        if shown_label == root.label:
+            continue
+        shown_forms = []
+        for shown in (_display_name(shown_label), shown_label):
+            if shown not in shown_forms:
+                shown_forms.append(shown)
+        for shown in shown_forms:
+            if relative == shown:
+                return root, ""
+            prefix = shown + "/"
+            if relative.startswith(prefix):
+                rest = relative[len(prefix) :]
+                if rest.startswith("/"):
+                    continue
+                if rest.startswith("\\") and not _is_display_encoded_path(rest):
+                    continue
+                return root, rest
+    return None
+
+
+def _unique_labels(roots: list[_ResolvedRoot]) -> list[_ResolvedRoot]:
+    """Roots with duplicate labels made unique, stably, by a numeric suffix.
+
+    Two shared folders with the same basename ("notes" under two parents)
+    would otherwise present identical labels in the manifest, listings and
+    grep results, and ``<label>/path`` could not tell them apart (#549).
+    A suffixed label must also avoid the natural labels of the other roots,
+    so the sequence "notes", "notes", "notes-2" yields "notes",
+    "notes-3", "notes-2", not a repeated "notes-2".
+    """
+    taken = {root.label for root in roots}
+    used: set[str] = set()
+    labels: list[_ResolvedRoot] = []
+    for root in roots:
+        if root.label not in used:
+            label = root.label
+        else:
+            n = 2
+            while f"{root.label}-{n}" in used or f"{root.label}-{n}" in taken:
+                n += 1
+            label = f"{root.label}-{n}"
+        used.add(label)
+        labels.append(_ResolvedRoot(label=label, path=root.path))
+    return labels
+
+
 def _text_arg(arguments: dict[str, Any], key: str, limit: int) -> str:
     """``arguments[key]`` as a string, or a refusal; absent means empty.
 
@@ -472,7 +844,7 @@ class FilesystemProvider:
             resolved.append(_ResolvedRoot(label=real.name or str(real), path=real))
         if not resolved:
             raise PathRefused("no readable roots")
-        self._roots = tuple(resolved)
+        self._roots = tuple(_unique_labels(resolved))
 
     @property
     def roots(self) -> tuple[Path, ...]:
@@ -492,7 +864,7 @@ class FilesystemProvider:
         "your notes folder" — a label, never a path, and never something the
         server may treat as a guarantee.
         """
-        where = ", ".join(r.label for r in self._roots)
+        where = ", ".join(_display_name(_label_text(r.label)) for r in self._roots)
         return [
             {
                 "name": "fs_list",
@@ -589,30 +961,162 @@ class FilesystemProvider:
     # -- resolution ----------------------------------------------------
 
     def _resolve(self, relative: str) -> Path:
-        """Resolve ``relative`` inside exactly one root, or refuse.
+        r"""Resolve ``relative`` inside exactly one root, or refuse.
 
         The order is the point. An absolute path is refused *before*
         resolution rather than joined (``Path("/a") / "/etc/passwd"`` is
         ``/etc/passwd`` — the join silently discards the root), and the
         containment check runs on the ``realpath`` so a symlink is followed
         first and judged second.
+
+        The argument is decoded from its displayed form first (#552):
+        results show names escaped, so the path a caller copies back
+        carries those escapes, and decoding before ``Path`` also keeps an
+        escape's backslash from being read as a separator on Windows.
+        A decoded NUL is refused here because the raw-argument check in
+        ``_text_arg`` cannot see one spelled ``\\u0000``.
+
+        On Windows the raw argument is also judged as a Windows path
+        before any decoding, so a UNC, drive or root-relative path is
+        refused as absolute instead of being collapsed into a relative
+        one by unescaping or by stripping its leading separator. Two
+        further readings are then tried in order, because neither global
+        decoding nor a raw split can read every copied-back form: the
+        escape-aware segment split (native separators, ``\\u`` escapes
+        inside segments decoded) for a path joined with Windows
+        separators around a displayed filename, and the raw split for a
+        native path whose segments are meant literally. A candidate
+        whose decoded segment contains a NUL is skipped rather than
+        tried, so the literal reading can still resolve.
         """
-        candidate = Path(relative)
-        if candidate.is_absolute() or (os.name == "nt" and candidate.drive):
+        if os.name == "nt":
+            # A shown drive/UNC root label (for example "C:/plan.md" copied
+            # from a header) is not an absolute path to refuse: it names the
+            # shared drive root itself. Strip that exact shown prefix and
+            # resolve the rest inside that root only, with the same
+            # containment check as every other candidate. Any other
+            # drive/UNC/rooted form falls through to the refusal below.
+            shown_match = _shown_root_match(relative, self._roots)
+            if shown_match is not None:
+                shown_root, rest = shown_match
+                if rest in ("", "."):
+                    return shown_root.path.resolve(strict=True)
+                rest_candidates: list[Path] = []
+                decoded_rest = _unescape_name(rest)
+                saw_nul_rest = "\x00" in decoded_rest
+                has_u = _has_canonical_u_escape(rest)
+                rest_readings = [_windows_display_parts(rest)]
+                if not PureWindowsPath(rest).root and not has_u:
+                    # Literal-segment fallback for native backslash-separated
+                    # paths that contain no canonical \u display escape. A path
+                    # with a \u escape is ambiguous (display-escaped control
+                    # char vs. separator plus literal uXXXX name), so do not
+                    # fall back to literal segments that could expose an
+                    # unrelated file.
+                    rest_readings.append(_windows_parts(rest))
+                # When a \u escape is present, prefer escape-aware segment
+                # reading over the whole-string decode. The whole-string decode
+                # can collapse a native separator plus an escaped name into a
+                # literal uXXXX segment and select the wrong file.
+                if has_u:
+                    for rest_reading in rest_readings:
+                        if not rest_reading or any("\x00" in part for part in rest_reading):
+                            continue
+                        native_rest = Path(*rest_reading)
+                        if native_rest not in rest_candidates:
+                            rest_candidates.append(native_rest)
+                    if not saw_nul_rest:
+                        decoded_candidate = Path(decoded_rest)
+                        if decoded_candidate not in rest_candidates:
+                            rest_candidates.append(decoded_candidate)
+                else:
+                    if not saw_nul_rest:
+                        rest_candidates.append(Path(decoded_rest))
+                    for rest_reading in rest_readings:
+                        if not rest_reading or any("\x00" in part for part in rest_reading):
+                            continue
+                        native_rest = Path(*rest_reading)
+                        if native_rest not in rest_candidates:
+                            rest_candidates.append(native_rest)
+                for rest_candidate in rest_candidates:
+                    if (
+                        rest_candidate.is_absolute()
+                        or getattr(rest_candidate, "drive", "")
+                        or getattr(rest_candidate, "root", "")
+                    ):
+                        continue
+                    try:
+                        real = (shown_root.path / rest_candidate).resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if _is_within(real, shown_root.path):
+                        return real
+                if saw_nul_rest:
+                    raise PathRefused("`path` must not contain a NUL character.")
+                raise PathRefused("That path isn't inside the folder you shared, or doesn't exist.")
+        if os.name == "nt" and _windows_absolute(relative):
             raise PathRefused(
                 "Paths must be relative to the shared folder — absolute paths aren't allowed."
             )
-        for root, rest in self._candidates(candidate):
-            try:
-                real = (root.path / rest).resolve(strict=True)
-            except (OSError, RuntimeError):
-                # Missing, or a symlink loop. Try the next root; if none
-                # matches, the refusal below is deliberately the same one an
-                # out-of-root path gets, so "does this file exist" cannot be
-                # answered for anything outside the grant.
-                continue
-            if _is_within(real, root.path):
-                return real
+        decoded = _unescape_name(relative)
+        saw_nul = "\x00" in decoded
+        candidates: list[Path] = []
+        has_u = os.name == "nt" and _has_canonical_u_escape(relative)
+        if os.name == "nt":
+            part_readings = [_windows_display_parts(relative)]
+            # The raw split strips a leading root separator, so it is only a
+            # valid reading for a path that had no Windows root to begin with.
+            # A rooted display path admitted above must not fall through to
+            # the literal segments it would expose. A path with a canonical
+            # \u display escape is ambiguous (display-escaped control char
+            # vs. separator plus literal uXXXX name), so do not fall back to
+            # literal segments that could expose an unrelated file.
+            if not PureWindowsPath(relative).root and not has_u:
+                part_readings.append(_windows_parts(relative))
+            # When a \u escape is present, prefer escape-aware segment
+            # reading over the whole-string decode. The whole-string decode
+            # can collapse a native separator plus an escaped name into a
+            # literal uXXXX segment and select the wrong file.
+            if has_u:
+                for parts in part_readings:
+                    if not parts or any("\x00" in part for part in parts):
+                        continue
+                    native = Path(*parts)
+                    if native not in candidates:
+                        candidates.append(native)
+                if not saw_nul:
+                    decoded_candidate = Path(decoded)
+                    if decoded_candidate not in candidates:
+                        candidates.append(decoded_candidate)
+            else:
+                if not saw_nul:
+                    candidates.append(Path(decoded))
+                for parts in part_readings:
+                    if not parts or any("\x00" in part for part in parts):
+                        continue
+                    native = Path(*parts)
+                    if native not in candidates:
+                        candidates.append(native)
+        elif not saw_nul:
+            candidates.append(Path(decoded))
+        for candidate in candidates:
+            if candidate.is_absolute() or (os.name == "nt" and (candidate.drive or candidate.root)):
+                raise PathRefused(
+                    "Paths must be relative to the shared folder — absolute paths aren't allowed."
+                )
+            for root, rest in self._candidates(candidate):
+                try:
+                    real = (root.path / rest).resolve(strict=True)
+                except (OSError, RuntimeError):
+                    # Missing, or a symlink loop. Try the next root; if none
+                    # matches, the refusal below is deliberately the same one an
+                    # out-of-root path gets, so "does this file exist" cannot be
+                    # answered for anything outside the grant.
+                    continue
+                if _is_within(real, root.path):
+                    return real
+        if saw_nul:
+            raise PathRefused("`path` must not contain a NUL character.")
         raise PathRefused("That path isn't inside the folder you shared, or doesn't exist.")
 
     def _candidates(self, relative: Path) -> Iterator[tuple[_ResolvedRoot, Path]]:
@@ -670,8 +1174,11 @@ class FilesystemProvider:
         for root in self._roots:
             if _is_within(path, root.path):
                 rel = path.relative_to(root.path)
-                return f"{root.label}/{rel}" if str(rel) != "." else root.label
-        return path.name
+                rel_text = rel.as_posix()
+                shown_label = _label_text(root.label)
+                rendered = f"{shown_label}/{rel_text}" if rel_text != "." else shown_label
+                return _display_name(rendered)
+        return _display_name(path.name)
 
     # -- tools ---------------------------------------------------------
 
@@ -681,7 +1188,7 @@ class FilesystemProvider:
             # folders, not the first one. Falling through to ``_roots[0]``
             # would make the second folder reachable only by a name the
             # model was never shown.
-            names = "\n".join(f"{r.label}/" for r in self._roots)
+            names = "\n".join(f"{_display_name(_label_text(r.label))}/" for r in self._roots)
             return f"Shared folders:\n{names}"
         target = self._resolve(relative) if relative else self._roots[0].path
         if not target.is_dir():
@@ -715,10 +1222,11 @@ class FilesystemProvider:
                 # Replaced by a link between the check and the stat: not
                 # listed, like any other entry outside the grant.
                 continue
+            shown = _display_name(name)
             if stat.S_ISDIR(info.st_mode):
-                rows.append(f"{name}/")
+                rows.append(f"{shown}/")
             elif stat.S_ISREG(info.st_mode):
-                rows.append(f"{name} ({info.st_size} bytes)")
+                rows.append(f"{shown} ({info.st_size} bytes)")
             # Anything else (fifo, socket, device) is simply not listed:
             # naming it invites the model to read it, and it cannot.
         hidden = (
@@ -824,6 +1332,74 @@ class FilesystemProvider:
             if budget.exhausted:
                 return
 
+    @staticmethod
+    def _match_span(line: str, lowered_needle: str) -> tuple[int, int] | None:
+        """``(start, end)`` of the first match in ``line``, in original indexes.
+
+        The search runs on ``line.lower()``, whose indexes are not the
+        line's: lowercasing can expand a character (U+0130 becomes two
+        code points), shifting every later offset. So the lowered string
+        is built character by character with a map back to the index of
+        the character each lowered code point came from, and the match is
+        translated through it. The lowered text itself is the ordinary
+        whole-string ``lower()``, so context-sensitive mappings (final
+        sigma) still match exactly as the caller's own search does; only
+        the per-character lengths are borrowed for the map.
+        """
+        offsets: list[int] = []
+        for original_index, char in enumerate(line):
+            offsets.extend([original_index] * len(char.lower()))
+        lowered_line = line.lower()
+        if len(offsets) != len(lowered_line):
+            # Lowercase expansion is per character in Python (the one
+            # context-sensitive mapping, final sigma, is one-to-one), so
+            # the lengths agree; if a future mapping broke that, clamp the
+            # translated span into the line instead of indexing past it.
+            at = lowered_line.find(lowered_needle)
+            if at < 0:
+                return None
+            last = min(at + len(lowered_needle) - 1, len(offsets) - 1)
+            return offsets[min(at, last)], offsets[last] + 1
+        at = lowered_line.find(lowered_needle)
+        if at < 0:
+            return None
+        return offsets[at], offsets[at + len(lowered_needle) - 1] + 1
+
+    @staticmethod
+    def _grep_snippet(line: str, lowered_needle: str) -> str:
+        """A bounded window of ``line`` around the match, match always included (#551).
+
+        The window is centred on the match and widened to
+        ``GREP_SNIPPET_CHARS`` where the line allows, but never narrower
+        than the match itself: a query near ``MAX_QUERY_CHARS`` is shown
+        whole, markers and all, rather than clipped to the window. The
+        match span is mapped back to original indexes first (#551), and
+        an ellipsis only ever replaces a context character or is added
+        outside the window, so it cannot eat the first or last character
+        of the matched text. A short line is returned whole (stripped),
+        as before.
+        """
+        stripped = line.strip()
+        budget = GREP_SNIPPET_CHARS
+        span = FilesystemProvider._match_span(line, lowered_needle)
+        if span is None:
+            return stripped[:budget]
+        # Map the span from the unstripped line onto the stripped one.
+        offset = len(line) - len(line.lstrip())
+        at = max(span[0] - offset, 0)
+        span_len = span[1] - span[0]
+        window_len = max(budget, span_len)
+        if len(stripped) <= window_len:
+            return stripped
+        start = max(0, min(at - (window_len - span_len) // 2, len(stripped) - window_len))
+        end = start + window_len
+        window = stripped[start:end]
+        if start > 0:
+            window = "…" + window[1:] if start < at else "…" + window
+        if end < len(stripped):
+            window = window[:-1] + "…" if end > at + span_len else window + "…"
+        return window
+
     def _grep(self, query: str, relative: str) -> str:
         needle = query.strip()
         if not needle:
@@ -840,10 +1416,12 @@ class FilesystemProvider:
             starts = self.roots
         lowered = needle.lower()
         hits: list[str] = []
+        match_count = 0
+        output_stopped = False
         budget = _GrepBudget()
         cut_files: list[str] = []
         for candidate in self._walk_all(starts, budget):
-            if len(hits) >= MAX_GREP_MATCHES:
+            if match_count >= MAX_GREP_MATCHES or output_stopped:
                 break
             # Containment, before anything is opened. A walked candidate is a
             # path this provider chose, not one the caller named, so it has
@@ -883,21 +1461,64 @@ class FilesystemProvider:
                 continue
             if truncated:
                 cut_files.append(label)
-            for lineno, line in enumerate(content.splitlines(), start=1):
-                if lowered not in line.lower():
+            file_lines = content.splitlines()
+            lowered_lines = [line.lower() for line in file_lines]
+            is_match = [lowered in lowered_line for lowered_line in lowered_lines]
+            # Matches are counted separately from context (#550): the match
+            # cap bounds matching lines, context is only a non-matching
+            # neighbour deduplicated per file, and the output cap is a
+            # hard bound on lines shown. A matching neighbour is shown as
+            # a match in its own turn (if the caps allow), never as
+            # context, so no matching line past either cap is displayed.
+            shown: set[int] = set()
+            for index, matched in enumerate(is_match):
+                if not matched:
                     continue
-                snippet = line.strip()[:GREP_SNIPPET_CHARS]
-                hits.append(f"{label}:{lineno}: {snippet}")
-                if len(hits) >= MAX_GREP_MATCHES:
+                if match_count >= MAX_GREP_MATCHES:
                     break
+                if len(hits) >= MAX_GREP_OUTPUT_LINES:
+                    output_stopped = True
+                    break
+                match_count += 1
+                neighbours: list[int] = []
+                if index > 0 and not is_match[index - 1]:
+                    neighbours.append(index - 1)
+                neighbours.append(index)
+                if index + 1 < len(file_lines) and not is_match[index + 1]:
+                    neighbours.append(index + 1)
+                for position, shown_index in enumerate(neighbours):
+                    if shown_index in shown:
+                        continue
+                    # Reserve the last output slot for this match itself:
+                    # a before-context line (position 0, when present) is
+                    # only shown if a slot remains after it for the match.
+                    # An after-context line comes after the match, so it
+                    # may take that last slot itself.
+                    if (
+                        shown_index != index
+                        and position == 0
+                        and len(hits) + 1 >= MAX_GREP_OUTPUT_LINES
+                    ):
+                        continue
+                    if shown_index != index and len(hits) >= MAX_GREP_OUTPUT_LINES:
+                        continue
+                    shown.add(shown_index)
+                    if shown_index == index:
+                        snippet = self._grep_snippet(file_lines[index], lowered)
+                    else:
+                        snippet = file_lines[shown_index].strip()[:GREP_SNIPPET_CHARS]
+                    hits.append(f"{label}:{shown_index + 1}: {snippet}")
         notes = self._grep_notes(budget, cut_files)
         if not hits:
             if notes:
                 return f"No matches for {needle!r} in the part that was searched.\n{notes}"
             return f"No matches for {needle!r}."
         body = "\n".join(hits)
-        if len(hits) >= MAX_GREP_MATCHES:
+        if match_count >= MAX_GREP_MATCHES:
             body += f"\n…[stopped at {MAX_GREP_MATCHES} matches; narrow the search]"
+        elif output_stopped:
+            noun = "line" if MAX_GREP_OUTPUT_LINES == 1 else "lines"
+            body += f"\n…[stopped at {MAX_GREP_OUTPUT_LINES} output {noun}; narrow the search]"
         return f"{body}\n{notes}" if notes else body
 
     @staticmethod
@@ -935,6 +1556,7 @@ __all__ = [
     "MAX_GREP_ENTRIES",
     "MAX_GREP_FILES",
     "MAX_GREP_MATCHES",
+    "MAX_GREP_OUTPUT_LINES",
     "MAX_LIST_ENTRIES",
     "MAX_PATH_CHARS",
     "MAX_QUERY_CHARS",
