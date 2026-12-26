@@ -3600,6 +3600,83 @@ class ApiClient:
         people wear it. 404 when the ``people-page`` rollout does not reach the caller."""
         return self._get_object("/api/v1/graph/labels")
 
+    def graph_label_create(self, *, name: str, colour: str | None) -> dict[str, Any]:
+        """``POST /api/v1/graph/labels``: make one of the caller's people labels.
+
+        ``colour`` is sent only when given; the contract allows null or absent.
+        201 with the created label; 404 when the ``people-page`` rollout does
+        not reach the caller, 422 for a name the server rejects."""
+        payload: dict[str, Any] = {"name": name}
+        if colour is not None:
+            payload["colour"] = colour
+        resp = self._request("POST", "/api/v1/graph/labels", json=payload)
+        return _wire_row(resp.json(), "label create response")
+
+    def graph_label_update(
+        self, label_id: str, *, name: str | None, colour: str | None
+    ) -> dict[str, Any]:
+        """``PATCH /api/v1/graph/labels/{id}``: rename or recolour one label.
+
+        Only the fields given are sent, and ``colour: null`` clears it. 404 for
+        an id that is not one of the caller's labels or the rollout being off,
+        422 for a name the server rejects."""
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        if colour is not None:
+            # "" is the CLI's clear form; the contract spells it null.
+            payload["colour"] = colour or None
+        resp = self._request(
+            "PATCH", f"/api/v1/graph/labels/{quote(label_id, safe='')}", json=payload
+        )
+        return _wire_row(resp.json(), "label update response")
+
+    def graph_label_delete(self, label_id: str) -> None:
+        """``DELETE /api/v1/graph/labels/{id}``: delete one of the caller's labels (204).
+
+        404 for an id that is not one of the caller's labels or the rollout
+        being off."""
+        self._request("DELETE", f"/api/v1/graph/labels/{quote(label_id, safe='')}")
+
+    def graph_person_labels_set(self, entity_id: str, label_ids: list[str]) -> dict[str, Any]:
+        """``PUT /api/v1/graph/people/{id}/labels``: set the labels a person wears.
+
+        The list replaces the person's labels wholesale (``[]`` clears them).
+        404 for an id that is not one of the caller's people or the rollout
+        being off, 422 for a label id the server rejects."""
+        resp = self._request(
+            "PUT",
+            f"/api/v1/graph/people/{quote(entity_id, safe='')}/labels",
+            json={"label_ids": label_ids},
+        )
+        return _wire_row(resp.json(), "person labels response")
+
+    def graph_person_birthday_set(
+        self, entity_id: str, *, month: int, day: int, year: int | None
+    ) -> dict[str, Any]:
+        """``PUT /api/v1/graph/people/{id}/birthday``: set a person's birthday.
+
+        ``year`` is optional (null or omitted both mean no year). 404 for an
+        id that is not one of the caller's people or the rollout being off,
+        422 for a month, day or year the server rejects."""
+        payload: dict[str, Any] = {"month": month, "day": day}
+        if year is not None:
+            payload["year"] = year
+        resp = self._request(
+            "PUT",
+            f"/api/v1/graph/people/{quote(entity_id, safe='')}/birthday",
+            json=payload,
+        )
+        return _wire_row(resp.json(), "birthday response")
+
+    def graph_person_birthday_clear(self, entity_id: str) -> dict[str, Any]:
+        """``DELETE /api/v1/graph/people/{id}/birthday``: clear a person's birthday.
+
+        200 with ``birthday: null``; 404 for an id that is not one of the
+        caller's people or the rollout being off."""
+        resp = self._request("DELETE", f"/api/v1/graph/people/{quote(entity_id, safe='')}/birthday")
+        return _wire_row(resp.json(), "birthday response")
+
     def graph_meeting_people(self, event_id: str) -> dict[str, Any]:
         """``GET /api/v1/graph/meetings/people``: the People section of one meeting: each attendee
         with what is open with them, when this group last met, and the notes that name them.

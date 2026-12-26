@@ -169,7 +169,13 @@ ever want to look back at a specific conversation in detail.
   who have nothing on the calendar soon. `pepper graph list` also shows each
   person's labels and what is outstanding with them. `pepper graph labels`
   lists your labels with their ids, and `pepper graph list --label <id>` shows
-  only the people with that label.
+  only the people with that label. `pepper graph label-create <name> [--colour
+  <colour>]` makes a label, `graph label-update <id> [--name <name>] [--colour
+  <colour>]` renames or recolours one (a blank colour clears it), and `graph
+  label-delete <id> --yes` deletes one for good. `pepper graph person-labels
+  <id> [--label <label id>]` sets the labels a person wears (pass each id, or
+  none to clear them), and `pepper graph birthday <id> --month <n> --day <n>
+  [--year <yyyy>]` sets their birthday, with `--clear` to remove it.
 - **Before a meeting:** `pepper graph meeting <event id>` shows who is coming,
   what is open with each of them, when you all last met, and your notes
   that name them. `pepper graph upcoming` lists the event ids.
