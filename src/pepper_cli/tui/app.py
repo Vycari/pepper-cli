@@ -54,7 +54,7 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Static
 
-from pepper_cli import note_edit
+from pepper_cli import note_edit, room_create
 from pepper_cli import turn as turns
 from pepper_cli.api_client import ApiError, ArtifactConflictError, UpgradeRequiredError
 from pepper_cli.terminal_text import sanitize_line
@@ -65,6 +65,7 @@ from pepper_cli.tui.screens import (
     ConfirmScreen,
     InfoScreen,
     JumpScreen,
+    NewRoomScreen,
     PickerScreen,
     PromptScreen,
     SplashScreen,
@@ -144,6 +145,7 @@ _ON_DEMAND = (
     "react",
     "mutate",
     "newtopic",
+    "newroom",
     "info",
     "topics",
     "refresh",
@@ -163,7 +165,7 @@ _ON_DEMAND = (
 )
 #: Transport failures that mean a turn's request never reached the server, so it is safe to
 #: give the text back for the user to send again.
-_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout)
+_NOT_SENT = room_create.PRE_SEND_ERRORS
 #: Client errors a read-mark PUT will keep getting however often it is retried (no access to
 #: the topic any more, the topic is gone, the request is refused). The mark is dropped.
 _PUBLISH_PERMANENT = frozenset({400, 403, 404, 409, 410, 422})
@@ -222,6 +224,7 @@ class PepperApp(App[None]):
         Binding("ctrl+k", "jump", "Jump", priority=True),
         Binding("i", "room_info", "Room info"),
         Binding("a", "room_apps", "Apps"),
+        Binding("N", "new_room", "New room"),
         Binding("f10", "upgrade", "Update"),
         Binding("ctrl+q", "quit_app", "Quit", priority=True),
     ]
@@ -285,8 +288,20 @@ class PepperApp(App[None]):
         #: again as soon as that one lands, so the event is not lost behind it.
         self._dirty: set[str] = set()
         self.rooms: list[GroupSummary] = []
+        self._groups_loaded = False
         self.groups_enabled = True
         self.groups_degraded = False
+        #: Pending unconfirmed ``POST /api/v1/groups`` check:
+        #: ``(snapshot_group_ids, name, target_full, deadline_monotonic)``.
+        self._pending_create_check: tuple[set[str], str, int, float] | None = None
+        #: ``created: false`` responses waiting for a full rail poll to confirm active presence.
+        self._pending_created_existing: dict[str, int] = {}
+        #: Display names for newly created rooms until the rail lists them (or confirms absence).
+        self._provisional_room_names: dict[str, str] = {}
+        #: Sidebar key to select once ``refresh_chrome()`` renders it (cleared on user movement).
+        self._pending_select_key: str | None = None
+        #: Persistent notice left on screen after an unconfirmed room creation.
+        self._unconfirmed_notice = ""
         #: The cache of the server's read state: its unread rows and read cursors.
         self.marks = state.ReadMarks()
         self.current = state.PEPPER
@@ -600,6 +615,8 @@ class PepperApp(App[None]):
         self.fatal = message
         for loop in self._loops.values():
             loop.stop_timer()
+        if isinstance(self.screen, NewRoomScreen):
+            self.pop_screen()
         self.refresh_chrome()
 
     def _upgrade_required(self, exc: UpgradeRequiredError) -> None:
@@ -673,6 +690,8 @@ class PepperApp(App[None]):
     # ------------------------------------------------------------------ scheduling
 
     def _interval(self, kind: str) -> float | None:
+        if kind == "newroom":
+            return None
         if kind == "apps" and self.pane is None:
             return None  # nothing is polled while no pane is open
         failures = self._loops[kind].failures
@@ -909,11 +928,24 @@ class PepperApp(App[None]):
                 self._learn_person_id(m.author_person_id)
                 return
 
+    def _force_rail_refresh(self) -> int:
+        """Request an immediate full 200 rail poll, overriding backoff and any in-flight poll."""
+        target = self._rail.refetch_all()
+        loop = self._loops["rail"]
+        loop.failures = 0
+        loop.stop_timer()
+        if loop.busy:
+            self._dirty.add("rail")
+        else:
+            self._run("rail")
+        return target
+
     def _on_rail(self, update: poller.RailUpdate) -> None:
         self._rail.commit(update)
         groups = update.groups
         if groups is None:
             return
+        self._groups_loaded = True
         self.groups_enabled = groups.enabled
         self.groups_degraded = groups.degraded
         if groups.enabled and not groups.degraded:
@@ -939,6 +971,91 @@ class PepperApp(App[None]):
             self._resume_opening()
         if self._bell and (self.marks.mentioned_topics(self.rooms) - had - {self.current.topic_id}):
             self.bell()
+        present_ids = {r.group_id for r in self.rooms}
+        for gid in list(self._provisional_room_names):
+            if gid in present_ids:
+                del self._provisional_room_names[gid]
+        if update.full and getattr(groups, "skipped", 0) == 0:
+            for gid, target_full in list(self._pending_created_existing.items()):
+                if update.full >= target_full:
+                    del self._pending_created_existing[gid]
+                    if gid not in present_ids:
+                        self._provisional_room_names.pop(gid, None)
+                        self.notify(
+                            "That conversation already existed, but isn't in your active room list "
+                            "(it may be archived).",
+                            markup=False,
+                        )
+        self._reconcile_pending_create(groups, update)
+
+    def _reconcile_pending_create(self, groups: GroupList, update: poller.RailUpdate) -> None:
+        if self._pending_create_check is None:
+            return
+        snapshot_ids, name, target_full, deadline = self._pending_create_check
+        if time.monotonic() > deadline:
+            self._pending_create_check = None
+            return
+        if groups.degraded or update.full < target_full or getattr(groups, "skipped", 0) > 0:
+            return
+        self._pending_create_check = None
+        folded_name = name.strip().casefold()
+        matches = [
+            r
+            for r in self.rooms
+            if r.group_id not in snapshot_ids and r.display_name.strip().casefold() == folded_name
+        ]
+        if not matches:
+            return
+        self._unconfirmed_notice = ""
+        if isinstance(self.screen, NewRoomScreen):
+            self.pop_screen()
+        safe_name = sanitize_line(name)
+        in_input_or_modal = isinstance(self.screen, ModalScreen) or self.focused is self.composer
+        if len(matches) == 1:
+            match = matches[0]
+            if in_input_or_modal:
+                self.notify(
+                    f"A new room named {safe_name!r} appeared in the sidebar.",
+                    markup=False,
+                )
+            else:
+                self.push_screen(
+                    ConfirmScreen(
+                        f"Open the new room {safe_name!r}?",
+                        detail=(
+                            "A matching room appeared in the sidebar after the unconfirmed create."
+                        ),
+                    ),
+                    lambda ok: self._open_matched_room(match) if ok else None,
+                )
+            return
+        if in_input_or_modal:
+            self.notify(
+                f"{len(matches)} new rooms named {safe_name!r} appeared in the sidebar.",
+                markup=False,
+            )
+            return
+        choices = [(r.group_id, f"{r.display_name} ({r.group_id})") for r in matches]
+        by_id = {r.group_id: r for r in matches}
+        self.push_screen(
+            PickerScreen(f"Multiple rooms named {safe_name!r}", choices),
+            lambda gid: self._open_matched_room(by_id[gid]) if gid and gid in by_id else None,
+        )
+
+    def _open_matched_room(self, room: GroupSummary) -> None:
+        self.manual[room.group_id] = True
+        recent = state.topics_by_recency(room)
+        topic_id = (
+            recent[0].topic_id if recent else (room.topics[0].topic_id if room.topics else None)
+        )
+        self.open_conversation(state.Conversation(room.group_id, topic_id))
+        if topic_id is not None:
+            self.call_after_refresh(self.composer.focus)
+        else:
+            self.notify(
+                f"Opened {sanitize_line(room.display_name)!r}, which has no topics yet.",
+                markup=False,
+            )
 
     def _refresh_next(self) -> None:
         """Read the next changed row again: the window around it (``at``), from which only
@@ -1778,6 +1895,12 @@ class PepperApp(App[None]):
         current_key = state.sidebar_key(self.current)
         if self.pane is not None:
             current_key = self.pane.key
+        new_room = state.new_room_state(
+            groups_loaded=self._groups_loaded,
+            groups_enabled=self.groups_enabled,
+            groups_degraded=self.groups_degraded,
+            fatal=bool(self.fatal),
+        )
         self.sidebar.set_rows(
             state.build_sidebar(
                 shown,
@@ -1789,13 +1912,19 @@ class PepperApp(App[None]):
                 folds=self.folds,
                 now=self._now(),
                 pane=self.pane,
+                new_room=new_room,
             ),
             current_key=current_key,
         )
+        if self._pending_select_key is not None and self.sidebar.has_key(self._pending_select_key):
+            self.sidebar.select_key(self._pending_select_key)
+            self._pending_select_key = None
         header = sanitize_line(
             state.pane_header(self.pane, shown)
             if self.pane is not None
-            else state.header_text(self.current, shown)
+            else state.header_text(
+                self.current, shown, provisional_names=self._provisional_room_names
+            )
         )
         if self.open_card is not None and self.pane is None:
             header += " › " + sanitize_line(self._open_card_title())
@@ -1823,6 +1952,8 @@ class PepperApp(App[None]):
             return "Rooms aren't enabled on this server; only your Pepper chat is available."
         if self.groups_degraded:
             return "Rooms are temporarily unavailable; showing the last known list."
+        if self._unconfirmed_notice:
+            return self._unconfirmed_notice
         if self._topic_error and not self.current.is_pepper:
             return self._topic_error
         return ""
@@ -1870,12 +2001,17 @@ class PepperApp(App[None]):
             self.refresh_chrome()
         elif row.kind == "newtopic" and row.room_id:
             self._prompt_topic(row.room_id)
+        elif row.kind == "newroom" or row.key in ("spacer:newroom:top", "spacer:newroom:bottom"):
+            self._open_new_room()
         elif row.kind == "app":
             self._pane_home()
         elif row.kind == "own_app" and row.slug:
             self._open_own_pane(row.slug)
         elif (conv := row.conversation) is not None:
             self.open_conversation(conv)
+
+    def on_sidebar_user_cursor_moved(self, _event: Sidebar.UserCursorMoved) -> None:
+        self._pending_select_key = None
 
     def on_sidebar_room_toggled(self, event: Sidebar.RoomToggled) -> None:
         self.manual[event.room_id] = event.expanded
@@ -1911,6 +2047,8 @@ class PepperApp(App[None]):
         self._run("publish")
         self._end_edit()
         self._draft().text = self.composer.text
+        if self.current.room_id and self.current.room_id != conv.room_id:
+            self._provisional_room_names.pop(self.current.room_id, None)
         self.current = conv
         self.selected = None
         self.expanded_cards, self.card_holds = set(), {}
@@ -1992,7 +2130,9 @@ class PepperApp(App[None]):
         row = self.sidebar.highlighted_row
         return (
             bool(self.update_version),
+            self._groups_loaded,
             self.groups_enabled,
+            self.groups_degraded,
             bool(self.fatal),
             self.current.room_id,
             self.pane is not None and self.pane.owner is None,
@@ -2028,6 +2168,16 @@ class PepperApp(App[None]):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "upgrade":
             return bool(self.update_version)
+        if action == "new_room":
+            return (
+                state.new_room_state(
+                    groups_loaded=self._groups_loaded,
+                    groups_enabled=self.groups_enabled,
+                    groups_degraded=self.groups_degraded,
+                    fatal=bool(self.fatal),
+                )
+                != "hidden"
+            )
         if action in ("room_info", "room_apps"):
             return self._room_action_target() is not None
         return super().check_action(action, parameters)
@@ -2862,6 +3012,103 @@ class PepperApp(App[None]):
         self._fetch_roots()
 
     # new topic and the topic rail
+
+    def action_new_room(self) -> None:
+        """``N``: open the room-creation modal (or explain why rooms are unavailable)."""
+        if isinstance(self.screen, ModalScreen):
+            return
+        self._open_new_room()
+
+    def _open_new_room(self) -> None:
+        mode = state.new_room_state(
+            groups_loaded=self._groups_loaded,
+            groups_enabled=self.groups_enabled,
+            groups_degraded=self.groups_degraded,
+            fatal=bool(self.fatal),
+        )
+        if mode == "hidden":
+            return
+        if mode == "disabled":
+            self.notify("Rooms are temporarily unavailable.", markup=False)
+            return
+        if self._loops["newroom"].busy:
+            self.notify("Already creating a room.", markup=False)
+            return
+        self.push_screen(NewRoomScreen(on_submit=self._submit_new_room, on_cancel=lambda: None))
+
+    def _submit_new_room(self, raw_name: str, raw_contacts: str, screen: NewRoomScreen) -> None:
+        if self._loops["newroom"].busy:
+            return
+        tokens, contacts_err = state.parse_contacts_csv(raw_contacts)
+        if contacts_err is not None:
+            screen.set_error(contacts_err)
+            return
+        name, name_err = room_create.validate_room_name(raw_name)
+        if name_err is not None or name is None:
+            screen.set_error(name_err or room_create.ROOM_CREATE_NAME_REQUIRED)
+            return
+        snapshot = {r.group_id for r in self.rooms}
+        self._unconfirmed_notice = ""
+        screen.set_busy("Checking contacts…" if tokens else "Creating room…")
+        self._start(
+            "newroom",
+            lambda: poller.create_room(self._api, name=name, tokens=tokens),
+            lambda result: self._on_new_room_result(result, screen, snapshot, name),
+        )
+
+    def _on_new_room_result(
+        self,
+        result: poller.CreateRoomResult,
+        screen: NewRoomScreen,
+        snapshot: set[str],
+        name: str,
+    ) -> None:
+        if result.kind == "cancelled":
+            return
+        if result.kind in ("contact_error", "pre_send"):
+            if screen.is_current:
+                screen.unlock()
+                screen.set_error(result.message)
+            else:
+                self.notify(result.message, severity="error", markup=False)
+            return
+        if result.kind == "unconfirmed":
+            if screen.is_current:
+                screen.dismiss(None)
+            target = self._force_rail_refresh()
+            self._pending_create_check = (snapshot, name, target, time.monotonic() + 60.0)
+            safe_name = sanitize_line(name)
+            self._unconfirmed_notice = f"Couldn't confirm creating {safe_name!r}: {result.message}"
+            self.notify(self._unconfirmed_notice, severity="warning", markup=False)
+            return
+        if result.kind == "created_no_topic":
+            if screen.is_current:
+                screen.dismiss(None)
+            resp = result.response
+            if resp is not None and not resp.created:
+                self.notify("That conversation already existed.", markup=False)
+            gid = sanitize_line(resp.group_id) if resp is not None else "unknown"
+            self.notify(
+                f"Created {sanitize_line(name)!r} ({gid}), but no topic id was returned; "
+                "select it in the sidebar after refresh.",
+                severity="warning",
+                markup=False,
+            )
+            self._force_rail_refresh()
+            return
+        if result.kind == "created" and result.response is not None:
+            resp = result.response
+            if screen.is_current:
+                screen.dismiss(None)
+            target = self._force_rail_refresh()
+            if not resp.created:
+                self.notify("That conversation already existed.", markup=False)
+                self._pending_created_existing[resp.group_id] = target
+            self._provisional_room_names[resp.group_id] = resp.display_name
+            self._pending_select_key = f"topic:{resp.topic_id}"
+            self.manual[resp.group_id] = True
+            self.open_conversation(state.Conversation(resp.group_id, resp.topic_id))
+            self.call_after_refresh(self.composer.focus)
 
     def _prompt_topic(self, room_id: str) -> None:
         self.push_screen(

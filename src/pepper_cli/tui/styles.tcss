@@ -133,6 +133,26 @@ ModalScreen {
     color: $text-muted;
 }
 
+.dialog-error {
+    color: $error;
+    margin-top: 1;
+    height: auto;
+}
+
+.dialog-status {
+    color: $text-muted;
+    height: auto;
+}
+
+.dialog-label {
+    margin-bottom: 1;
+}
+
+#room-contacts-input,
+#room-name-input {
+    margin-bottom: 1;
+}
+
 .dialog-buttons {
     height: auto;
     width: 100%;

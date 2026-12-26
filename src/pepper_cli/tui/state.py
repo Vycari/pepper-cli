@@ -20,6 +20,7 @@ from urllib.parse import urljoin, urlsplit
 
 from pepper_cli.api_client import TodoEntry
 from pepper_cli.due import parse_due
+from pepper_cli.room_create import MAX_ROOM_CONTACTS, ROOM_CREATE_BLANK_PERSON
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -298,13 +299,43 @@ def topics_by_recency(room: GroupSummary) -> list[GroupTopicSummary]:
 # Sidebar model
 
 
+def new_room_state(
+    *, groups_loaded: bool, groups_enabled: bool, groups_degraded: bool, fatal: bool
+) -> Literal["enabled", "disabled", "hidden"]:
+    """Visibility and enabled state of the ``+ New room`` row and ``N`` binding."""
+    if not groups_loaded or not groups_enabled or fatal:
+        return "hidden"
+    if groups_degraded:
+        return "disabled"
+    return "enabled"
+
+
+def parse_contacts_csv(raw: str) -> tuple[list[str], str | None]:
+    """Parse comma-separated contact entries for the new-room modal.
+
+    An empty or whitespace-only field yields ``([], None)``. Any blank segment between
+    commas (including trailing ``"Ada, "`` or interior ``"Ada, , Bob"``) is refused to
+    match ``pepper rooms create``. More than :data:`MAX_ROOM_CONTACTS` entries are refused.
+    Exact trimmed tokens are deduplicated preserving order.
+    """
+    if not raw.strip():
+        return [], None
+    parts = [part.strip() for part in raw.split(",")]
+    if any(not part for part in parts):
+        return [], ROOM_CREATE_BLANK_PERSON
+    if len(parts) > MAX_ROOM_CONTACTS:
+        return [], f"Too many contacts (max {MAX_ROOM_CONTACTS})."
+    return list(dict.fromkeys(parts)), None
+
+
 @dataclass(frozen=True)
 class SidebarRow:
     """One line of the Messages tree. ``key`` is stable across rebuilds."""
 
     key: str
     #: "pepper" | "room" | "topic" | "more" | "archived" | "newtopic" | "inactive" | "other" |
-    #: "app" (a room's open app) | "own_app" (your own Todos or Notes) | "rule" (under them)
+    #: "app" (a room's open app) | "own_app" (your own Todos or Notes) | "rule" (under them) |
+    #: "spacer" (blank gap around the new-room button) | "newroom" (create a room)
     kind: str
     label: str
     depth: int
@@ -319,6 +350,7 @@ class SidebarRow:
     expandable: bool = False
     expanded: bool = False
     hidden_count: int = 0
+    disabled: bool = False
 
     @property
     def conversation(self) -> Conversation | None:
@@ -385,6 +417,7 @@ def build_sidebar(
     folds: SidebarFolds | None = None,
     now: datetime | None = None,
     pane: AppPaneState | None = None,
+    new_room: Literal["enabled", "disabled", "hidden"] = "hidden",
 ) -> list[SidebarRow]:
     """The Messages tree as flat rows: your own Todos and Notes, a rule, Pepper, then regular
     rooms in server (recency) order, then sealed threads under Other conversations.
@@ -403,7 +436,24 @@ def build_sidebar(
     """
     folds = folds or SidebarFolds()
     rows = [own_app_row(slug) for slug in APP_TITLES]
-    rows.append(SidebarRow(key="rule", kind="rule", label=RULE, depth=0))
+    if new_room != "hidden":
+        rows.append(SidebarRow(key="gap:newroom:top", kind="spacer", label="", depth=0))
+        rows.append(SidebarRow(key="spacer:newroom:top", kind="spacer", label="", depth=0))
+        rows.append(
+            SidebarRow(
+                key="newroom",
+                kind="newroom",
+                label="+ New room",
+                depth=0,
+                disabled=new_room == "disabled",
+                unread=False,
+                mention=False,
+            )
+        )
+        rows.append(SidebarRow(key="spacer:newroom:bottom", kind="spacer", label="", depth=0))
+        rows.append(SidebarRow(key="gap:newroom:bottom", kind="spacer", label="", depth=0))
+    else:
+        rows.append(SidebarRow(key="rule", kind="rule", label=RULE, depth=0))
     rows.append(SidebarRow(key="pepper", kind="pepper", label="Pepper", depth=0, unread=pepper_dot))
     ordered = _sidebar_room_order(rooms)
     regular = [r for r in ordered if r.kind != "sealed"]
@@ -611,7 +661,12 @@ def next_unread(
     return None
 
 
-def header_text(current: Conversation, rooms: list[GroupSummary]) -> str:
+def header_text(
+    current: Conversation,
+    rooms: list[GroupSummary],
+    *,
+    provisional_names: Mapping[str, str] | None = None,
+) -> str:
     """``Room › Topic`` (``[archived]`` where it applies), or ``Pepper · Today`` for the DM."""
     if current.is_pepper:
         return "Pepper · Today"
@@ -623,6 +678,8 @@ def header_text(current: Conversation, rooms: list[GroupSummary]) -> str:
                 tail = " [archived]" if topic.archived_at else ""
                 return f"{room.display_name} › {topic.name}{tail}"
         return room.display_name
+    if provisional_names and current.room_id:
+        return provisional_names.get(current.room_id, "")
     return ""
 
 

@@ -163,6 +163,7 @@ from pepper_cli import (
     prompt_file,
     render,
     research_view,
+    room_create,
     skill_doc,
     stickers_view,
     todos_view,
@@ -268,21 +269,9 @@ _ROOM_SKILL_SEALED = (
 )
 
 #: ``rooms create`` without a name, refused before any request is sent.
-_ROOM_CREATE_NAME_REQUIRED = (
-    "a room needs a name: pass --name NAME, as in 'pepper rooms create --name \"Trip\"'. "
-    "Anything after it is a person to invite, not the name. "
-    "Email and text threads are created by the system, not by you."
-)
+_ROOM_CREATE_NAME_REQUIRED = room_create.ROOM_CREATE_NAME_REQUIRED
 #: ``rooms create`` with an empty person (an unset shell variable), refused before any request.
-_ROOM_CREATE_BLANK_PERSON = (
-    "a person to invite can't be blank: leave it out to create a room with just you and "
-    "Pepper, or give an email, phone or contact's name."
-)
-#: ``rooms create`` sent but unanswered: the room may exist, and a re-run makes a second one.
-_ROOM_CREATE_UNCONFIRMED = (
-    "the room may or may not have been created. Check 'pepper rooms list' before running "
-    "this again, or you may end up with two rooms named {name!r}."
-)
+_ROOM_CREATE_BLANK_PERSON = room_create.ROOM_CREATE_BLANK_PERSON
 #: ``skills create|edit|delete --room``: there is no such thing to do.
 _ROOM_OWNS_NO_SKILL = (
     "a room never owns a skill, so there is nothing to {verb} there — {verb} your own "
@@ -6607,28 +6596,7 @@ def _add_renamed_stub(
     return stub
 
 
-def _match_by_name[T](
-    value: str, items: Sequence[T], *, name_of: Callable[[T], str]
-) -> tuple[T | None, list[T]]:
-    """Case-insensitive name resolution shared by group/topic lookups.
-
-    An exact (case-insensitive) name match wins outright even if it is also
-    a prefix of other names. Failing that, a *unique* case-insensitive
-    prefix match wins. Returns ``(None, candidates)`` on no match (empty
-    ``candidates``) or an ambiguous one (``len(candidates) > 1``) so the
-    caller can print a "which one?" error without a second pass over
-    ``items``.
-    """
-    lowered = value.lower()
-    exact = [it for it in items if name_of(it).lower() == lowered]
-    if len(exact) == 1:
-        return exact[0], exact
-    if len(exact) > 1:
-        return None, exact
-    prefix = [it for it in items if name_of(it).lower().startswith(lowered)]
-    if len(prefix) == 1:
-        return prefix[0], prefix
-    return None, prefix
+_match_by_name = room_create.match_by_name
 
 
 class _GroupsDisabledError(Exception):
@@ -6989,8 +6957,9 @@ def cmd_rooms_create(args: argparse.Namespace) -> int:
     the room may exist, so the error says to check ``rooms list`` before running it again.
     A connection that never opened sent nothing and keeps the usual "Couldn't reach" line.
     """
-    if not (args.name or "").strip():
-        _emit_error(args, "usage", _ROOM_CREATE_NAME_REQUIRED)
+    _trimmed, name_error = room_create.validate_room_name(args.name)
+    if name_error is not None:
+        _emit_error(args, "usage", name_error)
         return 2
     if any(not p.strip() for p in args.people):
         _emit_error(args, "usage", _ROOM_CREATE_BLANK_PERSON)
@@ -7000,17 +6969,21 @@ def cmd_rooms_create(args: argparse.Namespace) -> int:
         people = [_handle_of(api, p, args=args) for p in args.people]
         try:
             made = api.create_group(people=people, name=args.name)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
+        except room_create.PRE_SEND_ERRORS:
             raise  # nothing reached the service: the shared "Couldn't reach" line is right
         except httpx.RequestError as exc:
-            unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
+            unconfirmed = room_create.room_create_unconfirmed_message(
+                args.name, check_hint="'pepper rooms list'"
+            )
             _emit_error(args, "network", f"No answer from the server ({exc}): {unconfirmed}")
             return 1
         except api_client.ApiError as exc:
             # A 2xx here is an unreadable success body: the room was made, the reply was not.
             if exc.status < 500 and not 200 <= exc.status < 300:
                 raise
-            unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
+            unconfirmed = room_create.room_create_unconfirmed_message(
+                args.name, check_hint="'pepper rooms list'"
+            )
             _emit_error(
                 args,
                 "server",
@@ -7020,7 +6993,9 @@ def cmd_rooms_create(args: argparse.Namespace) -> int:
             return 1
         room_id = made.get("group_id") if isinstance(made, dict) else None
         if not isinstance(room_id, str) or not sanitize_line(room_id).strip():
-            unconfirmed = _ROOM_CREATE_UNCONFIRMED.format(name=args.name)
+            unconfirmed = room_create.room_create_unconfirmed_message(
+                args.name, check_hint="'pepper rooms list'"
+            )
             _emit_error(args, "server", f"The server's reply had no room id: {unconfirmed}")
             return 1
 
@@ -9229,7 +9204,7 @@ def _handle_of(
     api: api_client.ApiClient, person: str, *, args: argparse.Namespace | None = None
 ) -> str:
     """An email or phone as given, else the single Contacts match's handle."""
-    if "@" in person or re.fullmatch(r"\+?(?=.*\d)[\d\s().-]{7,}", person):
+    if room_create.is_direct_handle(person):
         return person
     matches = [c for c in api.search_contacts(person) if c.get("handle")]
     match, found = _match_by_name(person, matches, name_of=lambda c: c.get("name") or "")

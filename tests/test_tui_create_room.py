@@ -1,0 +1,449 @@
+"""Pilot and worker tests for creating a room inside ``pepper tui``."""
+
+from __future__ import annotations
+
+import threading
+
+import httpx
+import pytest
+from textual.widgets import Button, Input, Static
+
+from pepper_cli.tui import app as tui_app
+from pepper_cli.tui import poller, state
+from pepper_cli.tui.screens import ConfirmScreen, NewRoomScreen, PickerScreen
+from tests import tui_support as ts
+from tests.tui_support import notices, plain, until
+
+
+@pytest.fixture(autouse=True)
+def _fast_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(state, "ACTIVE_INTERVAL", 0.05)
+    monkeypatch.setattr(state, "COOLING_INTERVAL", 0.05)
+    monkeypatch.setattr(state, "IDLE_INTERVAL", 0.05)
+    monkeypatch.setattr(state, "RAIL_INTERVAL", 0.05)
+    monkeypatch.setattr(state, "DM_INTERVAL", 0.05)
+    monkeypatch.setattr(state, "BACKOFF_STEPS", (0.05, 0.05, 0.05, 0.05))
+    monkeypatch.setattr(tui_app, "utcnow", lambda: ts.NOW)
+
+
+async def test_zero_room_account_shows_new_room_enabled() -> None:
+    server = ts.standard_server()
+    server.rooms = []
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: app._groups_loaded)
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        row = app.sidebar._by_key["newroom"].data
+        assert row is not None and not row.disabled
+        assert app.check_action("new_room", ()) is True
+
+
+async def test_n_binding_yields_to_composer_and_modals_and_sidebar_row_opens_modal() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        # Focus composer: capital N types into composer, does not open modal.
+        app.composer.focus()
+        await pilot.pause()
+        await pilot.press("N")
+        await pilot.pause()
+        assert app.composer.text == "N"
+        assert not isinstance(app.screen, NewRoomScreen)
+
+        # From sidebar, capital N opens NewRoomScreen with contacts focused first.
+        app.sidebar.focus()
+        await pilot.pause()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        assert app.screen.focused is app.screen.query_one("#room-contacts-input", Input)
+        await pilot.press("N")
+        await pilot.pause()
+        assert app.screen.query_one("#room-contacts-input", Input).value == "N"
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+
+        # Selecting the "+ New room" sidebar row also opens the modal.
+        app.sidebar.focus()
+        app.sidebar.select_key("newroom")
+        await pilot.pause()
+        await pilot.press("enter")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+
+
+async def test_degraded_keeps_new_room_visible_disabled_and_notifies() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    seen = notices(app)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        sig_before = app._binding_signature()
+        server.degraded = True
+        server.bump()
+        await until(pilot, lambda: app.groups_degraded)
+        assert app._binding_signature() != sig_before
+        row = app.sidebar._by_key["newroom"].data
+        assert row is not None and row.disabled
+        assert "(unavailable)" in str(app.sidebar._by_key["newroom"].label)
+        assert app.check_action("new_room", ()) is True
+
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: any("temporarily unavailable" in m for m in seen))
+        assert not isinstance(app.screen, NewRoomScreen)
+
+
+async def test_solo_room_creation_reversed_order_focuses_composer_and_updates_header() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        # Ensure provisional header renders while the room is absent from self.rooms on first open.
+        gate = threading.Event()
+        server.create_group_handler = lambda body: {
+            "group_id": "solo-gid",
+            "topic_id": "solo-tid",
+            "display_name": body["name"],
+            "created": True,
+        }
+        server.gates["GET /api/v1/groups"] = gate
+        try:
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            # Enter on empty contacts input advances focus to room name input.
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.screen.focused is app.screen.query_one("#room-name-input", Input)
+            await pilot.press(*"Trip planning")
+            await pilot.press("enter")
+            await until(pilot, lambda: app.current == state.Conversation("solo-gid", "solo-tid"))
+            assert server.created_rooms == [{"people": [], "name": "Trip planning"}]
+            # No fallback GET /topics before POST /api/v1/groups (open_conversation's
+            # _ensure_topics may fetch the topic rail afterward).
+            post_idx = next(
+                i
+                for i, (m, p, _q) in enumerate(server.requests)
+                if m == "POST" and p == "/api/v1/groups"
+            )
+            assert not any(
+                m == "GET" and p == "/api/v1/groups/solo-gid/topics"
+                for m, p, _q in server.requests[:post_idx]
+            )
+            assert "Trip planning" in plain(app, "#header")
+            await until(pilot, lambda: app.focused is app.composer)
+        finally:
+            gate.set()
+            server.gates.pop("GET /api/v1/groups", None)
+
+        # Now add the created room on the server and let the dirty rail poll refresh.
+        server.rooms.insert(
+            0,
+            ts.room(
+                "solo-gid",
+                "Trip planning",
+                [ts.topic("solo-tid", "general", "2026-09-16T19:00:00Z")],
+            ),
+        )
+        server.bump()
+        await until(pilot, lambda: any(r.group_id == "solo-gid" for r in app.rooms))
+        await until(pilot, lambda: "topic:solo-tid" in app.sidebar._by_key)
+        await until(
+            pilot,
+            lambda: getattr(app.sidebar.highlighted_row, "key", None) == "topic:solo-tid",
+        )
+        assert "solo-gid" not in app._provisional_room_names
+
+
+async def test_contacts_ambiguous_keeps_inputs_and_deduplicates_handles() -> None:
+    server = ts.standard_server()
+    server.contacts = [
+        {"name": "Sam One", "handle": "sam1@example.com"},
+        {"name": "Sam Two", "handle": "sam2@example.com"},
+        {"name": "Ada", "handle": "ada@example.com"},
+    ]
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        contacts_in = app.screen.query_one("#room-contacts-input", Input)
+        name_in = app.screen.query_one("#room-name-input", Input)
+
+        contacts_in.value = "ada@example.com, sam"
+        name_in.value = "Launch"
+        await pilot.click("#room-create")
+        await until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, NewRoomScreen)
+                and "multiple contacts" in plain(app.screen, "#room-error")
+            ),
+        )
+        assert server.created_rooms == []
+        # Both inputs stay intact.
+        assert contacts_in.value == "ada@example.com, sam"
+        assert name_in.value == "Launch"
+        err = plain(app.screen, "#room-error")
+        assert "Sam One <sam1@example.com>" in err
+        assert "Sam Two <sam2@example.com>" in err
+
+        # Resolve ambiguity and duplicate Ada by token and resolved handle.
+        contacts_in.value = "Ada, ada@example.com, sam one, Ada"
+        await pilot.click("#room-create")
+        await until(pilot, lambda: len(server.created_rooms) == 1)
+        assert server.created_rooms[0] == {
+            "people": ["ada@example.com", "sam1@example.com"],
+            "name": "Launch",
+        }
+
+
+async def test_contacts_validation_and_esc_blocked_while_busy() -> None:
+    server = ts.standard_server()
+    gate = threading.Event()
+    server.gates["POST /api/v1/groups"] = gate
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        contacts_in = app.screen.query_one("#room-contacts-input", Input)
+        name_in = app.screen.query_one("#room-name-input", Input)
+
+        # Trailing blank segment rejected inline.
+        contacts_in.value = "Ada, "
+        name_in.value = "Test"
+        await pilot.click("#room-create")
+        await pilot.pause()
+        assert "blank" in plain(app.screen, "#room-error")
+        assert server.created_rooms == []
+
+        # >20 contacts rejected inline.
+        contacts_in.value = ", ".join(f"u{i}@ex.com" for i in range(21))
+        await pilot.click("#room-create")
+        await pilot.pause()
+        assert "max 20" in plain(app.screen, "#room-error")
+        assert server.created_rooms == []
+
+        # Valid submit blocks Esc while POST is in flight.
+        contacts_in.value = ""
+        name_in.value = "Slow room"
+        await pilot.click("#room-create")
+        await until(pilot, lambda: app._loops["newroom"].busy)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, NewRoomScreen)
+        assert "Creating room" in plain(app.screen, "#room-status")
+        assert app.screen.query_one("#room-create", Button).disabled
+        gate.set()
+        await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+        assert len(server.created_rooms) == 1
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        httpx.ConnectError("refused"),
+        httpx.ConnectTimeout("timeout"),
+        httpx.ProxyError("proxy http://secret:pw@host"),
+    ],
+)
+async def test_pre_send_errors_stay_open_retry_safe_without_leaking_proxy_url(
+    exc: Exception,
+) -> None:
+    server = ts.standard_server()
+    server.raise_on["POST /api/v1/groups"] = exc
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "RetryMe"
+        await pilot.click("#room-create")
+        await until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, NewRoomScreen)
+                and not app.screen.query_one("#room-create", Button).disabled
+                and app.screen.query_one("#room-error", Static).display
+            ),
+        )
+        assert "secret:pw" not in plain(app.screen, "#room-error")
+        assert app.screen.query_one("#room-name-input", Input).value == "RetryMe"
+        post_count = sum(1 for m, p, _q in server.requests if m == "POST" and p == "/api/v1/groups")
+        assert post_count == 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["pool_timeout", "read_timeout", "http_500", "bad_json", "missing_group_id"],
+)
+async def test_unconfirmed_errors_close_immediately_warn_and_never_retry(mode: str) -> None:
+    server = ts.standard_server()
+    if mode == "pool_timeout":
+        server.raise_on["POST /api/v1/groups"] = httpx.PoolTimeout("pool")
+    elif mode == "read_timeout":
+        server.raise_on["POST /api/v1/groups"] = httpx.ReadTimeout("read")
+    elif mode == "http_500":
+        server.fail["POST /api/v1/groups"] = 500
+    elif mode == "bad_json":
+        server.create_group_handler = lambda _b: httpx.Response(200, content=b"{not-json")
+    elif mode == "missing_group_id":
+        server.create_group_handler = lambda _b: {"display_name": "Taxes"}
+
+    app = tui_app.PepperApp(server.client())
+    seen = notices(app)
+    gate = threading.Event()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        server.gates["GET /api/v1/groups"] = gate
+        try:
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            app.screen.query_one("#room-name-input", Input).value = "Taxes"
+            await pilot.click("#room-create")
+            await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+            await until(pilot, lambda: any("Couldn't confirm creating 'Taxes'" in m for m in seen))
+            assert "Taxes" in plain(app, "#notice")
+            assert app._pending_create_check is not None
+            post_count = sum(
+                1 for m, p, _q in server.requests if m == "POST" and p == "/api/v1/groups"
+            )
+            assert post_count == 1
+        finally:
+            gate.set()
+            server.gates.pop("GET /api/v1/groups", None)
+
+
+async def test_unconfirmed_reconciliation_single_match_overrides_rail_backoff() -> None:
+    server = ts.standard_server()
+
+    def commit_then_timeout(_body: dict[str, object]) -> None:
+        server.rooms.insert(
+            0,
+            ts.room(
+                "taxes-gid",
+                "Taxes [bold]",
+                [ts.topic("taxes-tid", "general", "2026-09-16T20:00:00Z")],
+            ),
+        )
+        server.bump()
+        raise httpx.ReadTimeout("lost")
+
+    server.create_group_handler = commit_then_timeout
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        # Put rail loop in backoff.
+        app._loops["rail"].failures = 4
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "Taxes [bold]"
+        await pilot.click("#room-create")
+        await until(pilot, lambda: isinstance(app.screen, ConfirmScreen))
+        # Confirm opens matched room and focuses composer.
+        await pilot.press("y")
+        await until(pilot, lambda: app.current == state.Conversation("taxes-gid", "taxes-tid"))
+        await until(pilot, lambda: app.focused is app.composer)
+
+
+async def test_unconfirmed_reconciliation_multi_match_and_empty_topics() -> None:
+    server = ts.standard_server()
+
+    def commit_dupes_then_timeout(_body: dict[str, object]) -> None:
+        server.rooms.insert(0, ts.room("d1", "Dupes", []))
+        server.rooms.insert(0, ts.room("d2", "Dupes", []))
+        server.bump()
+        raise httpx.ReadTimeout("lost")
+
+    server.create_group_handler = commit_dupes_then_timeout
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "Dupes"
+        await pilot.click("#room-create")
+        await until(pilot, lambda: isinstance(app.screen, PickerScreen))
+        await pilot.press("1")
+        await until(pilot, lambda: app.current.room_id in ("d1", "d2"))
+        assert app.current.topic_id is None
+
+
+async def test_created_no_topic_and_created_false_absent_room() -> None:
+    server = ts.standard_server()
+    server.create_group_handler = lambda body: {
+        "group_id": "no-topic-gid",
+        "display_name": body["name"],
+        "created": False,
+    }
+    app = tui_app.PepperApp(server.client())
+    seen = notices(app)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "NoTopic"
+        await pilot.click("#room-create")
+        await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+        await until(pilot, lambda: any("That conversation already existed." in m for m in seen))
+        await until(pilot, lambda: any("no topic id was returned" in m for m in seen))
+
+    # created: false with valid topic_id where group_id is absent after full refresh.
+    server2 = ts.standard_server()
+    server2.create_group_handler = lambda body: {
+        "group_id": "archived-gid",
+        "topic_id": "archived-tid",
+        "display_name": body["name"],
+        "created": False,
+    }
+    app2 = tui_app.PepperApp(server2.client())
+    seen2 = notices(app2)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app2.sidebar._by_key)
+        app2.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app2.screen, NewRoomScreen))
+        app2.screen.query_one("#room-name-input", Input).value = "OldRoom"
+        await pilot.click("#room-create")
+        await until(pilot, lambda: any("That conversation already existed." in m for m in seen2))
+        await until(pilot, lambda: any("may be archived" in m for m in seen2))
+        assert "archived-gid" not in app2._provisional_room_names
+
+
+@pytest.mark.parametrize(("status", "check"), [(401, "401"), (426, "update")])
+async def test_401_and_426_pop_new_room_screen(status: int, check: str) -> None:
+    server = ts.standard_server()
+    server.fail["POST /api/v1/groups"] = status
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "AuthFail"
+        await pilot.click("#room-create")
+        await until(pilot, lambda: app.fatal is not None)
+        assert not isinstance(app.screen, NewRoomScreen)
+        assert check in plain(app, "#notice").lower() or app.fatal is not None
+
+
+async def test_create_room_worker_sanitizes_api_error_detail_and_429_is_pre_send() -> None:
+    server = ts.standard_server()
+    server.create_group_handler = lambda _b: httpx.Response(
+        429, json={"detail": "slow down\x1b[31m [bold]now[/bold]"}
+    )
+    res = poller.create_room(server.client(), name="Rate", tokens=[])
+    assert res.kind == "pre_send"
+    assert res.status == 429
+    assert "\x1b" not in res.message
+    assert "slow down" in res.message

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
+from rich.style import Style
 from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.message import Message
@@ -11,7 +12,7 @@ from textual.widgets import Tree
 
 from pepper_cli.terminal_text import sanitize_line
 from pepper_cli.tui.rows import safe_color
-from pepper_cli.tui.state import SidebarRow
+from pepper_cli.tui.state import RULE, SidebarRow
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -31,8 +32,14 @@ def row_label(row: SidebarRow, *, current: bool) -> Text:
     name = sanitize_line(row.label)
     if row.kind == "app" or (row.kind == "own_app" and current):
         label.append("▌ ", style="bold")  # an open app: a room's row exists only while open
+    if row.kind == "spacer":
+        return Text("")
     if row.kind == "rule":
         label.append(name, style="dim")
+    elif row.kind == "newroom":
+        button_text = f"{name} (unavailable)" if row.disabled else name
+        pill = button_text.center(len(RULE))
+        label.append(pill, style="dim" if row.disabled else "bold")
     elif row.kind in ("more", "archived", "newtopic", "inactive", "other"):
         label.append(name, style="dim italic")
     else:
@@ -59,6 +66,9 @@ class Sidebar(Tree[SidebarRow]):
             super().__init__()
             self.room_id = room_id
             self.expanded = expanded
+
+    class UserCursorMoved(Message):
+        """The user moved the sidebar cursor explicitly (arrow keys or click)."""
 
     def __init__(self) -> None:
         super().__init__("Messages", id="sidebar")
@@ -98,7 +108,15 @@ class Sidebar(Tree[SidebarRow]):
             if row.kind == "room":
                 node = self.root.add(label, data=row, expand=row.expanded)
                 parent = node
-            elif row.kind in ("pepper", "inactive", "other", "own_app", "rule"):
+            elif row.kind in (
+                "pepper",
+                "newroom",
+                "spacer",
+                "inactive",
+                "other",
+                "own_app",
+                "rule",
+            ):
                 node = self.root.add_leaf(label, data=row)
             else:
                 node = parent.add_leaf(label, data=row)
@@ -120,6 +138,9 @@ class Sidebar(Tree[SidebarRow]):
             self.move_cursor(node)
             self._placed = True
 
+    def has_key(self, key: str) -> bool:
+        return key in self._by_key
+
     def select_key(self, key: str) -> None:
         """Move the cursor to a row by key (used by next-unread)."""
         self._wanted = key
@@ -133,16 +154,74 @@ class Sidebar(Tree[SidebarRow]):
     def action_cursor_up(self) -> None:
         super().action_cursor_up()
         self._step_over_rule(super().action_cursor_up)
+        self.post_message(self.UserCursorMoved())
 
     def action_cursor_down(self) -> None:
         super().action_cursor_down()
         self._step_over_rule(super().action_cursor_down)
+        self.post_message(self.UserCursorMoved())
+
+    def on_click(self) -> None:
+        self.post_message(self.UserCursorMoved())
+
+    def _newroom_box_width(self) -> int:
+        region_w = self.scrollable_content_region.width
+        available = region_w if region_w > 0 else (self.size.width or 31)
+        return max(len(RULE) + 2, available - 1)
+
+    def _newroom_disabled(self) -> bool:
+        node = self._by_key.get("newroom")
+        return bool(node is not None and node.data is not None and node.data.disabled)
+
+    def _newroom_focused(self) -> bool:
+        node = self._by_key.get("newroom")
+        return bool(self.has_focus and node is not None and node is self.cursor_node)
+
+    def render_label(self, node: TreeNode[SidebarRow], base_style: Style, style: Style) -> Text:
+        row = node.data
+        if row is not None and row.kind in ("newroom", "spacer"):
+            theme = self.app.theme_variables
+            bg = theme.get("background", "#121212")
+            fg = theme.get("foreground", "#e0e0e0")
+            primary = theme.get("primary", "#0178d4")
+            disabled = row.disabled if row.kind == "newroom" else self._newroom_disabled()
+            focused = self._newroom_focused()
+            border_style = (
+                Style(color=fg, bgcolor=bg, dim=True)
+                if disabled
+                else Style(color=primary, bgcolor=bg, bold=focused)
+            )
+            meta = Style(meta=style.meta)
+            inner = self._newroom_box_width() - 2
+            if row.key == "spacer:newroom:top":
+                return Text(f"╭{'─' * inner}╮", style=border_style + meta)
+            if row.key == "spacer:newroom:bottom":
+                return Text(f"╰{'─' * inner}╯", style=border_style + meta)
+            if row.kind == "newroom":
+                name = sanitize_line(row.label)
+                button_text = f"{name} (unavailable)" if disabled else name
+                centered = button_text.center(inner)
+                text_style = (
+                    Style(color=fg, bgcolor=bg, dim=True)
+                    if disabled
+                    else Style(color=fg, bgcolor=primary, bold=True)
+                    if focused
+                    else Style(color=fg, bgcolor=bg, bold=True)
+                )
+                return Text.assemble(
+                    ("│", border_style + meta),
+                    (centered, text_style + meta),
+                    ("│", border_style + meta),
+                )
+        return super().render_label(node, base_style, style)
 
     def _step_over_rule(self, step: Callable[[], None]) -> None:
-        """The line under Todos and Notes is a divider, not a place to rest the cursor."""
-        row = self.highlighted_row
-        if row is not None and row.kind == "rule":
+        """The divider rule and spacer lines are not places to rest the cursor."""
+        while (row := self.highlighted_row) is not None and row.kind in ("rule", "spacer"):
+            before = self.cursor_line
             step()
+            if self.cursor_line == before:
+                break
 
     def action_expand_room(self) -> None:
         row = self.highlighted_row

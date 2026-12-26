@@ -5327,8 +5327,10 @@ class ApiClient:
         shapes of older servers parse, but the CLI refuses an unnamed create
         before calling this.
 
-        Answers ``{group_id, display_name, created}``. ``created`` is ``False``
-        when the service handed back a room that already existed.
+        Answers ``{group_id, display_name, created}`` and may also include an
+        optional ``topic_id`` (not yet typed in ``contracts/api-v1.openapi.json``;
+        see https://github.com/Vycari/pepper-cli/issues/562). ``created`` is
+        ``False`` when the service handed back a room that already existed.
         """
         payload: dict[str, Any] = {"people": people}
         if name:
