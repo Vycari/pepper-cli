@@ -8,6 +8,8 @@ the ``--for`` tests drive ``watch_agent_events`` / ``watch_scoped_events`` the w
 from __future__ import annotations
 
 import json
+import os
+import sys
 from typing import Any
 
 import httpx
@@ -332,17 +334,106 @@ def test_a_scoped_watchs_cursor_file_is_refused(monkeypatch, capsys, tmp_path):
     assert cursor_file.read_text(encoding="utf-8").strip() == scoped.to_line()
 
 
-def test_a_garbage_cursor_file_is_refused_unless_since_is_given(monkeypatch, capsys, tmp_path):
+def test_a_garbage_cursor_file_is_refused_and_preserved_even_with_since(
+    monkeypatch, capsys, tmp_path
+):
     cursor_file = tmp_path / "cursor"
     cursor_file.write_text("not a cursor\n", encoding="utf-8")
-    poll = _poll(monkeypatch, {"events": [], "next_after_id": 4})
+    poll = _poll(monkeypatch, {"events": [_event(5)], "next_after_id": 5})
 
     assert cli.main(["rooms", "poll", "--cursor-file", str(cursor_file)]) == 2
     assert "does not hold an integer cursor" in capsys.readouterr().err
     assert poll.calls == []
 
-    assert cli.main(["rooms", "poll", "--cursor-file", str(cursor_file), "--since", "4"]) == 0
-    assert cursor_file.read_text(encoding="utf-8").strip() == "4"
+    # VR-8cdf084b: with --since the refusal is at startup too (usage, exit 2,
+    # no request and no output), not a late server error after the events.
+    rc = cli.main(["rooms", "poll", "--json", "--cursor-file", str(cursor_file), "--since", "4"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert json.loads(captured.err)["error"]["code"] == "usage"
+    assert poll.calls == []
+    assert cursor_file.read_text(encoding="utf-8") == "not a cursor\n"
+
+
+@pytest.mark.parametrize(
+    ("kind", "needle"), [("malformed", "does not hold"), ("symlink", "symbolic link")]
+)
+def test_a_bad_cursor_file_refuses_a_poll_with_since_before_any_output(
+    monkeypatch, capsys, tmp_path, kind, needle
+):
+    """VR-8cdf084b: --since does not bypass a cursor file the read refuses."""
+    cursor_file = tmp_path / "cursor"
+    target = tmp_path / "target"
+    if kind == "malformed":
+        cursor_file.write_text("not a cursor\n", encoding="utf-8")
+        before = "not a cursor\n"
+    else:
+        target.write_text("99\n", encoding="utf-8")
+        cursor_file.symlink_to(target)
+        before = "99\n"
+    poll = _poll(monkeypatch, {"events": [_event(5)], "next_after_id": 5})
+
+    rc = cli.main(["rooms", "poll", "--json", "--cursor-file", str(cursor_file), "--since", "4"])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert poll.calls == []
+    error = json.loads(captured.err)["error"]
+    assert error["code"] == "usage"
+    assert needle in error["message"]
+    if kind == "malformed":
+        assert cursor_file.read_text(encoding="utf-8") == before
+    else:
+        assert cursor_file.is_symlink()
+        assert target.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize(
+    ("kind", "needle"), [("malformed", "does not hold"), ("symlink", "symbolic link")]
+)
+def test_a_bad_cursor_file_refuses_a_quiet_watch_with_since_before_streaming(
+    monkeypatch, capsys, tmp_path, kind, needle
+):
+    """VR-8cdf084b: a quiet --for window must not exit 0 past a bad cursor file."""
+    clock = _Clock(monkeypatch)
+    cursor_file = tmp_path / "cursor"
+    if kind == "malformed":
+        cursor_file.write_text("not a cursor\n", encoding="utf-8")
+    else:
+        target = tmp_path / "target"
+        target.write_text("99\n", encoding="utf-8")
+        cursor_file.symlink_to(target)
+
+    def script(_index, _kwargs):
+        yield _comment("connected")
+        clock.now += 30.0
+        raise httpx.ReadTimeout("quiet")
+
+    _install_feed(monkeypatch, script)
+
+    rc = cli.main(
+        [
+            "rooms",
+            "watch",
+            "--json",
+            "--cursor-file",
+            str(cursor_file),
+            "--since",
+            "4",
+            "--for",
+            "10s",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert _FeedApi.calls == []
+    error = json.loads(captured.err)["error"]
+    assert error["code"] == "usage"
+    assert needle in error["message"]
 
 
 def test_kinds_and_ignore_kinds_filter_the_output_but_the_cursor_moves(monkeypatch, capsys):
@@ -974,6 +1065,418 @@ def test_a_writer_landing_inside_another_writers_read_cannot_rewind_the_file(mon
 
     assert b_was_blocked == [True]
     assert real_read(path) == 20
+
+
+def test_a_missing_cursor_file_is_created_by_an_advance(tmp_path):
+    """The genuinely absent case is the only one an advance may create."""
+    path = str(tmp_path / "cursor")
+
+    assert cli._read_cursor_state(path) is None
+    assert cli._advance_cursor_file(path, 12) == 12
+    assert cli._read_cursor_state(path) == 12
+
+
+def test_a_malformed_cursor_file_is_preserved_by_an_advance(tmp_path):
+    path = tmp_path / "cursor"
+    path.write_text("garbage\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="does not hold an integer cursor"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="could not be read"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.read_text(encoding="utf-8") == "garbage\n"
+
+
+def test_a_read_error_during_an_advance_preserves_the_file(monkeypatch, tmp_path):
+    """An injected transient failure while the lock is held must not be read as absent."""
+    path = tmp_path / "cursor"
+    path.write_text("30\n", encoding="utf-8")
+
+    def unreadable(_target):
+        raise OSError("input/output error")
+
+    monkeypatch.setattr(cli, "_read_cursor_state", unreadable)
+
+    with pytest.raises(cli._CursorFileUnreadableError, match="could not be read") as exc:
+        cli._advance_cursor_file(str(path), 12)
+
+    assert isinstance(exc.value.__cause__, OSError)
+    assert path.read_text(encoding="utf-8") == "30\n"
+
+
+@pytest.mark.skipif(
+    sys.platform.startswith("win") or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="chmod 000 does not make a file unreadable to its owner on Windows, nor to root",
+)
+def test_an_unreadable_cursor_file_is_preserved_by_an_advance(tmp_path):
+    path = tmp_path / "cursor"
+    path.write_text("30\n", encoding="utf-8")
+    path.chmod(0o000)
+    try:
+        with pytest.raises(cli._CursorFileUnreadableError, match="could not be read"):
+            cli._advance_cursor_file(str(path), 12)
+    finally:
+        path.chmod(0o600)
+
+    assert path.read_text(encoding="utf-8") == "30\n"
+
+
+def test_a_symlink_to_a_regular_cursor_file_is_refused_and_unmodified(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("99\n", encoding="utf-8")
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.is_symlink()
+    assert target.read_text(encoding="utf-8") == "99\n"
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_dangling_cursor_symlink_is_refused_and_unmodified(tmp_path):
+    target = tmp_path / "missing"
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.is_symlink()
+    assert not target.exists()
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_directory_cursor_path_is_refused_and_unmodified(tmp_path):
+    path = tmp_path / "cursor"
+    path.mkdir()
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="not a regular file"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert path.is_dir()
+    assert list(path.iterdir()) == []
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="POSIX-only O_NOFOLLOW")
+def test_a_cursor_swapped_to_a_dangling_symlink_after_lstat_is_not_overwritten(
+    monkeypatch, tmp_path
+):
+    """VR-b08157e8: the swap lands after the first lstat, as in the VR proof."""
+    path = tmp_path / "cursor"
+    path.write_text("50\n", encoding="utf-8")
+    missing = tmp_path / "missing"
+    real_lstat = os.lstat
+    swapped: list[bool] = []
+
+    def swapping_lstat(p, *args, **kwargs):
+        result = real_lstat(p, *args, **kwargs)
+        if not swapped and str(p) == str(path):
+            swapped.append(True)
+            path.unlink()
+            path.symlink_to(missing)
+        return result
+
+    monkeypatch.setattr(os, "lstat", swapping_lstat)
+
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert swapped
+    assert path.is_symlink()
+    assert not missing.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="POSIX-only O_NOFOLLOW")
+def test_a_cursor_swapped_to_a_symlink_at_open_is_refused_on_read(monkeypatch, tmp_path):
+    """VR-b08157e8: swapping at the open itself is refused by O_NOFOLLOW."""
+    path = tmp_path / "cursor"
+    path.write_text("50\n", encoding="utf-8")
+    target = tmp_path / "target"
+    target.write_text("5\n", encoding="utf-8")
+    real_open = os.open
+    swapped: list[bool] = []
+
+    def swapping_open(p, flags, *args, **kwargs):
+        if (
+            not swapped
+            and str(p) == str(path)
+            and flags & os.O_ACCMODE == os.O_RDONLY
+            and not flags & getattr(os, "O_CREAT", 0)
+        ):
+            swapped.append(True)
+            path.unlink()
+            path.symlink_to(target)
+        return real_open(p, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(str(path))
+
+    assert swapped
+    assert path.is_symlink()
+    assert target.read_text(encoding="utf-8") == "5\n"
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only FIFO")
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only FIFO")
+def test_a_fifo_cursor_file_is_refused_promptly(tmp_path):
+    """VR-b08157e8: a FIFO refuses at once instead of blocking on a writer."""
+    import stat
+
+    path = tmp_path / "cursor"
+    os.mkfifo(path)
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        cli._read_cursor_state(str(path))
+    with pytest.raises(cli._CursorFileUnreadableError, match="not a regular file"):
+        cli._advance_cursor_file(str(path), 12)
+
+    assert stat.S_ISFIFO(os.lstat(path).st_mode)
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX-only FIFO")
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only FIFO")
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="POSIX-only O_NOFOLLOW")
+def test_a_cursor_swapped_to_a_fifo_at_open_is_refused_promptly(monkeypatch, tmp_path):
+    """VR-b08157e8: a FIFO swapped in after classification is refused by fstat."""
+    import stat
+
+    path = tmp_path / "cursor"
+    path.write_text("50\n", encoding="utf-8")
+    real_open = os.open
+    swapped: list[bool] = []
+
+    def swapping_open(p, flags, *args, **kwargs):
+        if (
+            not swapped
+            and str(p) == str(path)
+            and flags & os.O_ACCMODE == os.O_RDONLY
+            and not flags & getattr(os, "O_CREAT", 0)
+        ):
+            swapped.append(True)
+            path.unlink()
+            os.mkfifo(path)
+        return real_open(p, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        cli._read_cursor_state(str(path))
+
+    assert swapped
+    assert stat.S_ISFIFO(os.lstat(path).st_mode)
+
+
+def test_a_plain_directory_with_a_trailing_slash_is_refused_before_any_lock(tmp_path):
+    """VR-084294b6: no .lock inside the directory, and none beside it."""
+    path = tmp_path / "cursor"
+    path.mkdir()
+    keep = path / "keep"
+    keep.write_text("keep\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        cli._read_cursor_state(f"{path}/")
+    with pytest.raises(cli._CursorFileUnreadableError, match="not a regular file"):
+        cli._advance_cursor_file(f"{path}/", 12)
+    with (
+        pytest.raises(ValueError, match="not a regular file"),
+        cli._cursor_file_lock(f"{path}/"),
+    ):
+        pass
+
+    assert list(path.iterdir()) == [keep]
+    assert not (path / ".lock").exists()
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_symlink_to_a_directory_with_a_trailing_slash_is_refused_before_any_lock(tmp_path):
+    """VR-084294b6: the lock must not be created inside the symlink target."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    keep = victim / "keep"
+    keep.write_text("keep\n", encoding="utf-8")
+    path = tmp_path / "cursor"
+    path.symlink_to(victim, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(f"{path}/")
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(f"{path}/", 12)
+    with pytest.raises(ValueError, match="symbolic link"), cli._cursor_file_lock(f"{path}/"):
+        pass
+
+    assert path.is_symlink()
+    assert list(victim.iterdir()) == [keep]
+    assert not (victim / ".lock").exists()
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_dangling_symlink_with_a_trailing_slash_is_refused_not_missing(tmp_path):
+    """VR-084294b6: a dangling link with a slash is refused, never None."""
+    target = tmp_path / "missing"
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(f"{path}/")
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(f"{path}/", 12)
+
+    assert path.is_symlink()
+    assert not target.exists()
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_symlink_to_a_file_with_a_trailing_slash_is_refused(tmp_path):
+    """VR-084294b6: a link to a regular file with a slash is still a link."""
+    target = tmp_path / "target"
+    target.write_text("99\n", encoding="utf-8")
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(f"{path}/")
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(f"{path}/", 12)
+
+    assert path.is_symlink()
+    assert target.read_text(encoding="utf-8") == "99\n"
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_regular_file_and_a_missing_name_with_a_trailing_slash_are_refused(tmp_path):
+    """VR-084294b6: POSIX would answer ENOTDIR for the slash form of a file."""
+    path = tmp_path / "cursor"
+    path.write_text("30\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="trailing slash"):
+        cli._read_cursor_state(f"{path}/")
+    with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+        cli._advance_cursor_file(f"{path}/", 12)
+    with pytest.raises(ValueError, match="trailing slash"):
+        cli._write_cursor_file(f"{path}/", 12)
+
+    assert path.read_text(encoding="utf-8") == "30\n"
+    assert not (tmp_path / "cursor.lock").exists()
+
+    missing = tmp_path / "missing"
+    with pytest.raises(ValueError, match="trailing slash"):
+        cli._read_cursor_state(f"{missing}/")
+    with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+        cli._advance_cursor_file(f"{missing}/", 12)
+
+    assert not missing.exists()
+    assert not (tmp_path / "missing.lock").exists()
+
+
+def test_cursor_paths_without_a_trailing_slash_still_round_trip(tmp_path):
+    """VR-084294b6 regression: a normal file and a missing name still work."""
+    path = tmp_path / "cursor"
+
+    assert cli._read_cursor_state(str(path)) is None
+    assert cli._advance_cursor_file(str(path), 12) == 12
+    assert cli._read_cursor_state(str(path)) == 12
+    cli._write_cursor_file(str(path), 13)
+    assert cli._read_cursor_state(str(path)) == 13
+
+
+@pytest.mark.parametrize("suffix", ["/.", "/./", "/./."])
+def test_a_dangling_symlink_with_a_dot_component_is_refused_and_unmodified(tmp_path, suffix):
+    """VR-084294b6, VR-57db1456: pathlib strips a final dot component, so
+    "<link>/." would lock and replace the link itself; it must be refused."""
+    target = tmp_path / "missing"
+    path = tmp_path / "cursor"
+    path.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        cli._read_cursor_state(f"{path}{suffix}")
+    with pytest.raises(cli._CursorFileUnreadableError, match="symbolic link"):
+        cli._advance_cursor_file(f"{path}{suffix}", 12)
+    with pytest.raises(ValueError, match="symbolic link"), cli._cursor_file_lock(f"{path}{suffix}"):
+        pass
+
+    assert path.is_symlink()
+    assert not target.exists()
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+def test_a_regular_file_and_a_missing_name_with_a_dot_component_are_refused(tmp_path):
+    """VR-57db1456: the dot form names a directory, never the file, so it is refused
+    instead of creating the name and failing on the next advance."""
+    path = tmp_path / "cursor"
+    path.write_text("30\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="trailing slash"):
+        cli._read_cursor_state(f"{path}/.")
+    with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+        cli._advance_cursor_file(f"{path}/.", 12)
+
+    assert path.read_text(encoding="utf-8") == "30\n"
+    assert not (tmp_path / "cursor.lock").exists()
+
+    missing = tmp_path / "newcursor"
+    with pytest.raises(ValueError, match="trailing slash"):
+        cli._read_cursor_state(f"{missing}/.")
+    with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+        cli._advance_cursor_file(f"{missing}/.", 12)
+
+    assert not missing.exists()
+    assert not (tmp_path / "newcursor.lock").exists()
+
+
+def test_a_directory_with_a_dot_component_is_refused_before_any_lock(tmp_path):
+    """VR-57db1456: no .lock inside the directory for the "/." form either."""
+    path = tmp_path / "cursor"
+    path.mkdir()
+    keep = path / "keep"
+    keep.write_text("keep\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        cli._read_cursor_state(f"{path}/.")
+    with pytest.raises(cli._CursorFileUnreadableError, match="not a regular file"):
+        cli._advance_cursor_file(f"{path}/.", 12)
+
+    assert list(path.iterdir()) == [keep]
+    assert not (tmp_path / "cursor.lock").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="drive-only and UNC roots are Windows forms")
+def test_a_drive_only_or_unc_root_cursor_path_is_refused(monkeypatch):
+    """VR-57db1456: an absent drive or share root has an empty Path name, so the
+    lock's with_name would fail mid-run; refuse it at startup instead."""
+
+    def absent(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(cli.os, "lstat", absent)
+    for form in ("Z:", "\\\\server\\share", "//server/share"):
+        with pytest.raises(ValueError, match="trailing slash"):
+            cli._read_cursor_state(form)
+        with pytest.raises(cli._CursorFileUnreadableError, match="trailing slash"):
+            cli._advance_cursor_file(form, 12)
+        with pytest.raises(ValueError, match="trailing slash"), cli._cursor_file_lock(form):
+            pass
+
+
+def test_an_empty_cursor_path_is_refused_instead_of_missing():
+    """VR-189d2790: Path("") is the working directory, so "" must fail closed
+    rather than read as an absent file and crash later on the first save."""
+    with pytest.raises(ValueError, match="empty"):
+        cli._read_cursor_state("")
+    with pytest.raises(cli._CursorFileUnreadableError, match="empty"):
+        cli._advance_cursor_file("", 12)
 
 
 def test_an_unscoped_write_never_overwrites_a_scoped_file_found_mid_run(tmp_path):

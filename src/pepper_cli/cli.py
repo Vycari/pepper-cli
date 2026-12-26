@@ -8151,20 +8151,156 @@ def _scoped_cursor_from_text(text: str) -> _ScopedCursor | None:
     )
 
 
+def _cursor_path(path: str) -> str:
+    r"""The cursor path to use, refusing forms that name something else.
+
+    An empty path is refused: ``Path("")`` is the current directory, so the
+    lock and the write would act on the working directory while the read
+    treated the name as absent (VR-189d2790). A trailing separator (``/`` on
+    POSIX, ``/`` or ``\\`` on Windows) or a final dot component (``/.``,
+    ``/..``) makes the name a directory form: joining a lock name onto it
+    would land inside a directory or a symlink target, ``lstat`` with the
+    component in the name follows a dangling link into a missing error, and
+    ``pathlib.Path`` silently strips a final ``/.``, so the lock and the
+    write would act on a different path than the one classified
+    (VR-084294b6, VR-57db1456). Stripping the trailing separators (keeping a
+    lone root), normalizing a final dot component, and classifying that
+    final component refuses every such form: a symlink (dangling or not), a
+    directory or other non-regular file, a regular file (POSIX would answer
+    ENOTDIR if the slash form were opened), and a missing name. With no
+    directory form a regular file and a genuinely absent name (even under a
+    missing parent) pass through unchanged, while an existing link or
+    non-regular file is refused here so no lock file or write is attempted
+    for it.
+    """
+    import stat
+
+    path = os.fspath(path)
+    if not path:
+        msg = "cursor file path is empty; refusing to use it"
+        raise ValueError(msg)
+    separators = [os.sep, *([os.altsep] if os.altsep else [])]
+    stripped = path.rstrip("".join(separators))
+    has_trailing = stripped != path or not stripped
+    candidate = stripped or path
+    final_name = os.path.basename(candidate)
+    if final_name in (".", "..") or not final_name:
+        # "<name>/." and "<name>/.." are directory forms that pathlib would
+        # later normalize away, and an empty final name (a Windows drive-only
+        # "Z:" or a UNC share root) can never name a cursor file: Path().name is
+        # empty there and with_name raises mid-run. Classify and refuse them.
+        has_trailing = True
+        if final_name in (".", ".."):
+            candidate = os.path.normpath(candidate)
+    try:
+        mode = os.lstat(candidate).st_mode
+    except FileNotFoundError:
+        if has_trailing:
+            msg = (
+                f"cursor file {path!r} has a trailing slash, dot component or root form "
+                "but is not an existing regular file; refusing to use it"
+            )
+            raise ValueError(msg) from None
+        return path
+    except NotADirectoryError:
+        if has_trailing:
+            msg = (
+                f"cursor file {path!r} has a trailing slash, dot component or root form "
+                "but is not an existing regular file; refusing to use it"
+            )
+            raise ValueError(msg) from None
+        raise
+    if stat.S_ISLNK(mode):
+        msg = f"cursor file {path!r} is a symbolic link, not a regular file; refusing to use it"
+        raise ValueError(msg)
+    if not stat.S_ISREG(mode):
+        msg = f"cursor file {path!r} is not a regular file; refusing to use it"
+        raise ValueError(msg)
+    if has_trailing:
+        msg = (
+            f"cursor file {path!r} has a trailing slash, dot component or root form "
+            f"but {candidate!r} is a regular file; refusing to use it"
+        )
+        raise ValueError(msg)
+    return path
+
+
 def _read_cursor_state(path: str) -> int | _ScopedCursor | None:
     """What ``path`` holds: a bare cursor (an unscoped watch's), a
     :class:`_ScopedCursor` (a scoped watch's), or ``None`` when the file does
     not exist.
 
     Raises ``ValueError`` for a file that exists but is neither: silently
-    restarting from 0 would replay the whole feed.
+    restarting from 0 would replay the whole feed. A symlink or a
+    non-regular file is refused before anything is read and is never
+    followed, mirroring ``credentials.load``. The file is opened once by
+    descriptor with ``O_NOFOLLOW`` and ``O_NONBLOCK`` where the platform
+    has them, and ``fstat`` on that descriptor proves a regular file before
+    the descriptor is read, so a path swapped between classification and
+    the open cannot redirect the read to a link target and a FIFO cannot
+    block the open. ``O_NOFOLLOW`` maps to the symlink refusal (``ELOOP``)
+    and ``ENOENT`` from the open reads as missing only when a fresh
+    ``lstat`` agrees the name is absent, so a dangling link swapped in on a
+    platform without ``O_NOFOLLOW`` is refused rather than read as missing.
+    Platforms without ``O_NOFOLLOW`` keep the ``lstat`` precheck, and there
+    (Windows has no equivalent) a swap between that precheck and the open
+    can still redirect the read to a regular file at the swapped name; the
+    ``fstat`` check still refuses a non-regular file actually opened.
     """
-    from pathlib import Path
+    import errno
+    import stat
 
+    normalized = _cursor_path(path)
     try:
-        text = Path(path).read_text(encoding="utf-8").strip()
+        mode = os.lstat(normalized).st_mode
     except FileNotFoundError:
         return None
+    if stat.S_ISLNK(mode):
+        msg = f"cursor file {path!r} is a symbolic link, not a regular file; refusing to read it"
+        raise ValueError(msg)
+    if not stat.S_ISREG(mode):
+        msg = f"cursor file {path!r} is not a regular file; refusing to read it"
+        raise ValueError(msg)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        # Without it, opening a FIFO blocks until a writer appears; ignored
+        # for regular files.
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(normalized, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            msg = (
+                f"cursor file {path!r} is a symbolic link, not a regular file; refusing to read it"
+            )
+            raise ValueError(msg) from exc
+        if exc.errno == errno.ENOENT:
+            try:
+                mode_after = os.lstat(normalized).st_mode
+            except FileNotFoundError:
+                return None
+            if stat.S_ISLNK(mode_after):
+                msg = (
+                    f"cursor file {path!r} is a symbolic link, not a regular file; "
+                    "refusing to read it"
+                )
+                raise ValueError(msg) from exc
+            msg = f"cursor file {path!r} is not a regular file; refusing to read it"
+            raise ValueError(msg) from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            msg = f"cursor file {path!r} is not a regular file; refusing to read it"
+            raise ValueError(msg)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, encoding="utf-8", closefd=True) as fh:
+        text = fh.read().strip()
     if text.isdecimal():
         return int(text)
     scoped = _scoped_cursor_from_text(text)
@@ -8181,7 +8317,7 @@ def _write_cursor_file(path: str, cursor: int | _ScopedCursor) -> None:
     from pathlib import Path
 
     line = cursor.to_line() if isinstance(cursor, _ScopedCursor) else str(cursor)
-    target = Path(path)
+    target = Path(_cursor_path(path))
     # mkstemp creates the sibling exclusively with an unpredictable name, so a
     # planted symlink at the temp path cannot redirect the write.
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
@@ -8203,6 +8339,13 @@ class _CursorFileTakenError(OSError):
     it is; the run stops, through the same ``OSError`` path as an unwritable file."""
 
 
+class _CursorFileUnreadableError(OSError):
+    """The cursor file exists but could not be read or parsed (garbage contents, a refused
+    symlink or non-regular file, or a transient permission or I/O failure). It is left as it
+    is, never overwritten with this run's position; the run stops, through the same
+    ``OSError`` path as an unwritable file."""
+
+
 @contextlib.contextmanager
 def _cursor_file_lock(path: str) -> Generator[None]:
     """Hold an exclusive lock on ``<path>.lock`` for the read-check-replace of a cursor file.
@@ -8212,9 +8355,19 @@ def _cursor_file_lock(path: str) -> Generator[None]:
     sidecar is never deleted (deleting a lock file lets two writers lock two different files).
     ``fcntl.flock`` on POSIX; on Windows ``msvcrt.locking`` on its first byte, which retries
     for about ten seconds and then raises ``OSError`` (a cursor write takes milliseconds).
+
+    The path goes through :func:`_cursor_path` first, and the lock name is
+    derived from that validated final component, so a trailing slash form or
+    an existing link or directory is refused with ``ValueError`` before any
+    lock file is opened and the lock can never be created inside a target
+    directory.
     """
+    from pathlib import Path
+
+    target = Path(_cursor_path(path))
+    lock_path = target.with_name(f"{target.name}.lock")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(f"{path}.lock", flags, 0o600)
+    fd = os.open(lock_path, flags, 0o600)
     try:
         if sys.platform == "win32":
             import msvcrt
@@ -8263,45 +8416,74 @@ def _advance_cursor_file(
     touched: a scoped watch's under an unscoped write, a bare number under a scoped write, or
     a scoped file for another scope. A scoped write may replace only its own scope's file or
     ``started_from``, the scoped file this run read at start (a merged room's watch moving
-    its file to the survivor). A file that cannot be read is written as before (the
-    start-of-run checks refuse garbage).
+    its file to the survivor). A file that exists but cannot be read or parsed raises
+    :class:`_CursorFileUnreadableError` and is not touched either: only a genuinely absent
+    file (``_read_cursor_state`` returning ``None``) may be created, so a transient read
+    failure never discards a newer position this run could not inspect.
+
+    The path is validated through :func:`_cursor_path` before the lock is
+    taken, so a trailing slash form, a symlink or a non-regular file stops
+    the advance with :class:`_CursorFileUnreadableError` before any lock
+    file is created, and the lock name is derived from the validated path.
     """
     position = cursor.cursor if isinstance(cursor, _ScopedCursor) else cursor
-    with _cursor_file_lock(path):
-        try:
-            on_disk = _read_cursor_state(path)
-        except (ValueError, OSError):
-            on_disk = None
-        if isinstance(cursor, _ScopedCursor):
-            if isinstance(on_disk, int):
+    try:
+        normalized = _cursor_path(path)
+    except (ValueError, OSError) as exc:
+        msg = (
+            f"cursor file {path} could not be read ({exc}); it was not overwritten. "
+            "Fix or remove the cursor file and retry."
+        )
+        raise _CursorFileUnreadableError(msg) from exc
+    try:
+        with _cursor_file_lock(normalized):
+            try:
+                on_disk = _read_cursor_state(normalized)
+            except (ValueError, OSError) as exc:
                 msg = (
-                    f"{path} now holds an unscoped watch's position, written while this "
-                    "scoped run was going; it was not overwritten. Use a separate "
-                    "--cursor-file for each scope."
+                    f"cursor file {path} could not be read ({exc}); it was not overwritten. "
+                    "Fix or remove the cursor file and retry."
                 )
-                raise _CursorFileTakenError(msg)
-            if isinstance(on_disk, _ScopedCursor):
-                if _same_binding(on_disk, cursor):
-                    if on_disk.cursor >= cursor.cursor:
-                        return on_disk.cursor
-                elif started_from is None or not _same_binding(on_disk, started_from):
+                raise _CursorFileUnreadableError(msg) from exc
+            if isinstance(cursor, _ScopedCursor):
+                if isinstance(on_disk, int):
                     msg = (
-                        f"{path} now holds another scope's position (room {on_disk.room_id}, "
-                        f"topic {on_disk.topic_id or 'any'}), written while this run was "
-                        "going; it was not overwritten. Use a separate --cursor-file for "
-                        "each scope."
+                        f"{path} now holds an unscoped watch's position, written while this "
+                        "scoped run was going; it was not overwritten. Use a separate "
+                        "--cursor-file for each scope."
                     )
                     raise _CursorFileTakenError(msg)
-        elif isinstance(on_disk, _ScopedCursor):
-            msg = (
-                f"{path} now holds a scoped watch's position (room {on_disk.room_id}, topic "
-                f"{on_disk.topic_id or 'any'}), written while this run was going; it was not "
-                "overwritten. Use a separate --cursor-file for each scope."
-            )
-            raise _CursorFileTakenError(msg)
-        elif isinstance(on_disk, int) and on_disk >= cursor:
-            return on_disk
-        _write_cursor_file(path, cursor)
+                if isinstance(on_disk, _ScopedCursor):
+                    if _same_binding(on_disk, cursor):
+                        if on_disk.cursor >= cursor.cursor:
+                            return on_disk.cursor
+                    elif started_from is None or not _same_binding(on_disk, started_from):
+                        msg = (
+                            f"{path} now holds another scope's position "
+                            f"(room {on_disk.room_id}, "
+                            f"topic {on_disk.topic_id or 'any'}), written while this run was "
+                            "going; it was not overwritten. Use a separate --cursor-file for "
+                            "each scope."
+                        )
+                        raise _CursorFileTakenError(msg)
+            elif isinstance(on_disk, _ScopedCursor):
+                msg = (
+                    f"{path} now holds a scoped watch's position (room {on_disk.room_id}, topic "
+                    f"{on_disk.topic_id or 'any'}), written while this run was going; it was not "
+                    "overwritten. Use a separate --cursor-file for each scope."
+                )
+                raise _CursorFileTakenError(msg)
+            elif isinstance(on_disk, int) and on_disk >= cursor:
+                return on_disk
+            _write_cursor_file(normalized, cursor)
+    except ValueError as exc:
+        # A path swapped to a link or non-regular file between the checks
+        # above and the lock or write surfaces here from _cursor_path.
+        msg = (
+            f"cursor file {path} could not be read ({exc}); it was not overwritten. "
+            "Fix or remove the cursor file and retry."
+        )
+        raise _CursorFileUnreadableError(msg) from exc
     return position
 
 
@@ -8396,7 +8578,12 @@ def _unscoped_start_cursor(
     (``at_head``, with ``cursor`` 0 and nothing to send as a position) unless ``--start
     beginning`` asked for a replay from 0. A
     scoped watch's file is refused even with ``--since`` (the run would overwrite another
-    watch's position); an unreadable one only when ``--since`` does not make it moot.
+    watch's position), and so is any existing cursor file the read refuses
+    (malformed, unreadable, a symlink or a non-regular file), even with
+    ``--since``, matching the scoped watch: letting the run start would
+    only fail late at the first advance, or pass a quiet window silently.
+    ``--since`` still wins over a readable stored position, and a genuinely
+    missing file still starts at the live edge.
     ``action`` is the verb the refusal ends on ("Nothing was <action>.").
     """
     if _start_conflict(args):
@@ -8410,11 +8597,10 @@ def _unscoped_start_cursor(
         try:
             stored = _read_cursor_state(args.cursor_file)
         except (ValueError, OSError) as exc:
-            # With --since the file is only being checked, as before.
-            stored = None
-            if cursor is None:
-                _emit_error(args, "usage", str(exc))
-                return 0, False, 2
+            # Refused even with --since, matching the scoped watch: no later
+            # advance can succeed against a file the read refuses.
+            _emit_error(args, "usage", str(exc))
+            return 0, False, 2
         if isinstance(stored, _ScopedCursor):
             # Even with --since: the run would overwrite another watch's position.
             _emit_error(
