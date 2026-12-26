@@ -454,7 +454,8 @@ you get from `pepper chat`, from bare `pepper` when either end is piped or redir
 or `no`). `pepper <message>` and every other command are unchanged: exit codes and stdout of a
 non-interactive run do not depend on any of this.
 
-A full-screen view of your messages: your own Todos and Notes, then Pepper, then your rooms by
+A full-screen view of your messages: your own Todos and Notes, a `+ New room` row (between the
+divider rule and Pepper once rooms load), then Pepper, then your rooms by
 recency with their topics nested under the open room. Unread dots come from the server's own
 `unread` answer (the same one the web shows, with your own messages and anything from before you
 joined already left out), so a fresh install matches the web. A topic you open is marked read once its newest message has
@@ -524,6 +525,7 @@ machine, and only for this session. A path that is not a directory exits 2.
 | Up / Down, `r` | In the thread: select a message; quote it (or retry a failed post). |
 | `+`, `e`, `d`, `o` | In the thread, on a selected message: react, edit, delete, open link. |
 | `i` | Room info (members, topics, apps) for the open room. |
+| `N` | New room (non-priority binding; opens a modal with optional comma-separated contacts first and required room name second when rooms are enabled; shows a notice if rooms are temporarily unavailable). |
 | `a`, or `/todo` / `/notes` in a room's composer | The room's installed apps. Todos and Notes open in place of the thread (re-read every 30 seconds; notes can be written, see below); any other app opens in the browser. A room that lacks the app says so. |
 | Up / Down, Enter, Esc | In a Todos or Notes pane: move; open a todo's details, fold Closed, or open a note; back from a note to the list, then out of the pane. |
 | `space` or `x`, `d`, `u`, `n` | In a Todos pane: mark the selected todo done; dismiss it; reopen a closed one; add a todo (title, then an optional due date: `YYYY-MM-DD`, or `YYYY-MM-DD HH:MM` in your local zone on your own list, a bare day in a room). In a room's Todos, `n` then offers a member to ask (Esc cancels the add). On your own Todos a row in a room's section writes to that room, and `n` always adds to your own list. The row shows `…` until the server answers, a failure puts it back and says why, and the list is read again after each write. |

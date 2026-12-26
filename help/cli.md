@@ -587,10 +587,17 @@ reply, `s` sends it after you confirm.
 
 Open **Todos** or **Notes** (or type `/todo` or `/notes`) to work on your
 lists without leaving the terminal: tick a to-do done with Space, add one with
-`n`, or write and edit notes in your own editor with `c` and `e`. In a room,
-`a` opens its installed apps and `i` shows who's in it. Ctrl+K jumps to any
-room, topic or list by name, Ctrl+N goes to the next unread conversation, and
-Ctrl+Q quits.
+`n`, or write and edit notes in your own editor with `c` and `e`. Select
+**+ New room** (below **Notes**, above **Pepper**) or press capital `N` to
+start a room with optional comma-separated contacts (resolved before creating)
+and a required room name; leave contacts blank for a room with just you and
+Pepper. If rooms are temporarily unavailable, **+ New room** stays visible but
+disabled and pressing it explains why. If a create request times out or fails
+after being sent, it is never retried automatically: the TUI warns you,
+refreshes the sidebar, and offers to open a matching room if one appears. In a
+room, `a` opens its installed apps and `i` shows who's in it. Ctrl+K jumps to
+any room, topic or list by name, Ctrl+N goes to the next unread conversation,
+and Ctrl+Q quits.
 
 It keeps up with new messages as they arrive, and if the connection drops it
 says so and keeps retrying. Set `PEPPER_TUI_BELL=1` to have it ring the

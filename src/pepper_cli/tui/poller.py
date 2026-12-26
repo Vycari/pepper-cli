@@ -10,11 +10,18 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
-from pepper_cli.api_client import ApiError, GroupMessagePage, group_message_from_dict
+from pepper_cli import room_create
+from pepper_cli.api_client import (
+    ApiError,
+    GroupMessagePage,
+    UpgradeRequiredError,
+    group_message_from_dict,
+)
+from pepper_cli.terminal_text import sanitize_line
 
 if TYPE_CHECKING:
     from pepper_cli.api_client import (
@@ -95,7 +102,7 @@ class RailPoller:
         #: Monotonic time to ask for unread rows again after a 404 (``None``: the route exists).
         self._unread_retry_at: float | None = None
 
-    def refetch_all(self) -> None:
+    def refetch_all(self) -> int:
         """Make the next step a 200 that reads every room's marks (UI thread).
 
         A mark can move with no change to the room list (a read on another device), and the
@@ -106,6 +113,7 @@ class RailPoller:
         state) cannot cancel a request made after it.
         """
         self._full_asked += 1
+        return self._full_asked
 
     def step(self) -> RailUpdate:
         asked = self._full_asked
@@ -280,6 +288,105 @@ def delete_message(api: ApiClient, room_id: str, message_id: str) -> dict[str, A
 def create_topic(api: ApiClient, room_id: str, *, name: str) -> dict[str, Any]:
     """``POST .../topics``; the new topic as the server sends it."""
     return api.create_group_topic(room_id, name=name)
+
+
+@dataclass(frozen=True)
+class CreateRoomResult:
+    """Outcome of :func:`create_room` on a worker thread."""
+
+    kind: Literal[
+        "created", "created_no_topic", "contact_error", "pre_send", "unconfirmed", "cancelled"
+    ]
+    response: room_create.CreateResponse | None = None
+    message: str = ""
+    status: int | None = None
+
+
+def _safe_error_message(exc: Exception) -> str:
+    """Sanitized single-line error reason without leaking raw bodies or proxy URLs."""
+    if isinstance(exc, ApiError):
+        detail = exc.detail if isinstance(exc.detail, str) else ""
+        clean = sanitize_line(detail).strip()
+        return clean or f"HTTP {exc.status}"
+    if isinstance(exc, httpx.ProxyError):
+        return "Couldn't reach the server through the proxy."
+    if isinstance(exc, httpx.ConnectTimeout):
+        return "Connection timed out."
+    if isinstance(exc, httpx.ConnectError):
+        return "Couldn't reach the server."
+    if isinstance(exc, httpx.TimeoutException):
+        return "Request timed out."
+    if isinstance(exc, httpx.RequestError):
+        return "Network error."
+    return sanitize_line(str(exc)).strip() or type(exc).__name__
+
+
+def create_room(api: ApiClient, *, name: str, tokens: list[str]) -> CreateRoomResult:
+    """Resolve contacts and call ``POST /api/v1/groups`` exactly once (no retries).
+
+    401 and ``UpgradeRequiredError`` propagate so ``PepperApp._failed`` enters its fatal
+    or upgrade flow. Stops at the first failing contact token.
+    """
+    handles: list[str] = []
+    for token in tokens:
+        try:
+            match = room_create.resolve_contact_token(token, api.search_contacts)
+        except UpgradeRequiredError:
+            raise
+        except ApiError as exc:
+            if exc.status == 401:
+                raise
+            safe_tok = sanitize_line(token)
+            return CreateRoomResult(
+                kind="contact_error",
+                message=f"Couldn't check contact {safe_tok!r}: {_safe_error_message(exc)}",
+                status=exc.status,
+            )
+        except (httpx.RequestError, ValueError) as exc:
+            safe_tok = sanitize_line(token)
+            return CreateRoomResult(
+                kind="contact_error",
+                message=f"Couldn't check contact {safe_tok!r}: {_safe_error_message(exc)}",
+            )
+        if match.handle is None:
+            return CreateRoomResult(
+                kind="contact_error",
+                message=room_create.format_contact_error(token, match),
+            )
+        handles.append(match.handle)
+
+    handles = list(dict.fromkeys(handles))
+    safe_name = sanitize_line(name)
+    try:
+        made = api.create_group(people=handles, name=name)
+    except Exception as exc:
+        kind = room_create.classify_create_exception(exc)
+        if kind == "fatal":
+            raise
+        status = exc.status if isinstance(exc, ApiError) else None
+        if kind == "pre_send":
+            return CreateRoomResult(
+                kind="pre_send", message=_safe_error_message(exc), status=status
+            )
+        return CreateRoomResult(
+            kind="unconfirmed",
+            message=room_create.room_create_unconfirmed_message(
+                safe_name, check_hint="the sidebar"
+            ),
+            status=status,
+        )
+
+    parsed = room_create.parse_create_response(made, fallback_name=safe_name)
+    if parsed is None:
+        return CreateRoomResult(
+            kind="unconfirmed",
+            message=room_create.room_create_unconfirmed_message(
+                safe_name, check_hint="the sidebar"
+            ),
+        )
+    if parsed.topic_id is None:
+        return CreateRoomResult(kind="created_no_topic", response=parsed)
+    return CreateRoomResult(kind="created", response=parsed)
 
 
 def fetch_room_info(api: ApiClient, room_id: str) -> dict[str, Any]:

@@ -20,7 +20,7 @@ from pepper_cli.terminal_text import sanitize_line
 from pepper_cli.tui import state
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from textual import events
     from textual.app import ComposeResult
@@ -85,7 +85,7 @@ class ConfirmScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            yield Static(Text(self._question, style="bold"), classes="dialog-title")
+            yield Static(Text(sanitize_line(self._question), style="bold"), classes="dialog-title")
             if self._detail:
                 yield Static(Text(sanitize_line(self._detail)), classes="dialog-detail")
             yield Static(Text("y confirms · n or Esc cancels", style="dim"))
@@ -202,6 +202,118 @@ class JumpScreen(ModalScreen[state.Conversation | state.OwnApp | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class NewRoomScreen(ModalScreen[None]):
+    """Two-field modal for creating a room: optional contacts first, required name second."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(
+        self,
+        *,
+        on_submit: Callable[[str, str, NewRoomScreen], None],
+        on_cancel: Callable[[], None],
+    ) -> None:
+        super().__init__()
+        self._on_submit = on_submit
+        self._on_cancel = on_cancel
+        self._busy = False
+        self._status_label = ""
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Static(Text("New room", style="bold"), classes="dialog-title")
+            yield Static(
+                Text("Contacts (optional, comma-separated)", style="dim"),
+                classes="dialog-label",
+            )
+            yield Input(
+                placeholder="Names, emails, or phones (optional)",
+                max_length=0,
+                id="room-contacts-input",
+            )
+            yield Static(Text("Room name", style="dim"), classes="dialog-label")
+            yield Input(
+                placeholder="Room name (required)",
+                max_length=0,
+                id="room-name-input",
+            )
+            yield Static(Text(""), id="room-error", classes="dialog-error")
+            yield Static(Text(""), id="room-status", classes="dialog-status")
+            yield Static(Text("Enter advances / creates · Esc cancels", style="dim"))
+            with Horizontal(classes="dialog-buttons"):
+                yield Button("Create room", variant="primary", id="room-create")
+                yield Button("Cancel", variant="default", id="room-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one("#room-error", Static).display = False
+        self.query_one("#room-status", Static).display = False
+        self.query_one("#room-contacts-input", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        if self._busy:
+            return
+        if event.input.id == "room-contacts-input":
+            self.query_one("#room-name-input", Input).focus()
+            return
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if event.button.id == "room-create":
+            if not self._busy:
+                self._submit()
+        elif event.button.id == "room-cancel":
+            self.action_cancel()
+
+    def _submit(self) -> None:
+        raw_contacts = self.query_one("#room-contacts-input", Input).value
+        raw_name = self.query_one("#room-name-input", Input).value
+        self._on_submit(raw_name, raw_contacts, self)
+
+    def action_cancel(self) -> None:
+        if self._busy:
+            status_box = self.query_one("#room-status", Static)
+            status_box.update(Text(sanitize_line(self._status_label or "Creating room…")))
+            status_box.display = True
+            return
+        self._on_cancel()
+        self.dismiss(None)
+
+    def set_busy(self, label: str) -> None:
+        self._busy = True
+        self._status_label = label
+        self.query_one("#room-contacts-input", Input).disabled = True
+        self.query_one("#room-name-input", Input).disabled = True
+        self.query_one("#room-create", Button).disabled = True
+        self.query_one("#room-cancel", Button).disabled = True
+        error_box = self.query_one("#room-error", Static)
+        error_box.update(Text(""))
+        error_box.display = False
+        status_box = self.query_one("#room-status", Static)
+        status_box.update(Text(sanitize_line(label)))
+        status_box.display = True
+
+    def set_error(self, message: str) -> None:
+        error_box = self.query_one("#room-error", Static)
+        error_box.update(Text(sanitize_line(message)))
+        error_box.display = bool(message)
+        status_box = self.query_one("#room-status", Static)
+        status_box.update(Text(""))
+        status_box.display = False
+
+    def unlock(self) -> None:
+        self._busy = False
+        self._status_label = ""
+        self.query_one("#room-contacts-input", Input).disabled = False
+        self.query_one("#room-name-input", Input).disabled = False
+        self.query_one("#room-create", Button).disabled = False
+        self.query_one("#room-cancel", Button).disabled = False
+        status_box = self.query_one("#room-status", Static)
+        status_box.update(Text(""))
+        status_box.display = False
 
 
 def room_info_text(info: dict[str, Any]) -> Text:
