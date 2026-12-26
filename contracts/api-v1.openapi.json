@@ -3956,6 +3956,36 @@
         },
         "type": "object"
       },
+      "CreateGroupResponse": {
+        "additionalProperties": true,
+        "properties": {
+          "created": {
+            "type": "boolean"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "group_id": {
+            "type": "string"
+          },
+          "topic_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "group_id",
+          "display_name",
+          "created"
+        ],
+        "type": "object"
+      },
       "CreateTopicRequest": {
         "properties": {
           "name": {
@@ -27435,7 +27465,9 @@
           "201": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/CreateGroupResponse"
+                }
               }
             },
             "description": ""
