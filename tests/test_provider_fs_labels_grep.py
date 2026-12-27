@@ -795,6 +795,8 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (drive_root / "u200enotes").mkdir()
     (drive_root / "u200enotes" / "secret.txt").write_text("literal alone dir")
     (drive_root / "sub" / "u200ealone.md").write_text("literal nested drive")
+    (drive_root / "sub" / "u200enotes").mkdir()
+    (drive_root / "sub" / "u200enotes" / "secret.txt").write_text("literal nested dir")
     (drive_root / "sub" / "\u200e-note.md").write_text("real escaped drive")
     (drive_root / "sub" / "u200e-note.md").write_text("literal - drive")
     unc_root = tmp_path / "\\\\server\\sh\u202eare\\"
@@ -959,12 +961,14 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     # separator (double backslash) must not fall through to the literal file.
     body, err = provider.call("fs_read", {"path": "C:/sub\\\\u200ealone.md"})
     assert err and "literal nested drive" not in body
-    body, err = provider.call("fs_list", {"path": "C:/sub\\\\u200ealone.md"})
-    assert err and "literal nested drive" not in body
+    # fs_list/fs_grep target a literal DIRECTORY here: against a file they
+    # refuse with "isn't a folder" either way and would pass vacuously.
+    body, err = provider.call("fs_list", {"path": "C:/sub\\\\u200enotes"})
+    assert err and "secret.txt" not in body and "isn't a folder" not in body
     body, err = provider.call(
-        "fs_grep", {"query": "literal nested drive", "path": "C:/sub\\\\u200ealone.md"}
+        "fs_grep", {"query": "literal nested dir", "path": "C:/sub\\\\u200enotes"}
     )
-    assert err and "literal nested drive" not in body
+    assert err and "literal nested dir" not in body and "isn't a folder" not in body
     body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/sub/\\\\u200ealone.md"})
     assert err and "literal nested unc" not in body
     body, err = provider.call("fs_read", {"path": "work/sub\\\\u200ealone.md"})
