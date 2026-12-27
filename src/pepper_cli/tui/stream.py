@@ -98,6 +98,10 @@ class PersonStream:
         #: True once the loop has ended for good.
         self.gave_up = False
         self._from_head = False
+        # The live SSE response for the current connection, so stop() can close it
+        # from another thread and unblock a read that is waiting for frames.
+        self._response_lock = threading.Lock()
+        self._active_response: httpx.Response | None = None
 
     def start(self) -> None:
         if self._thread is not None:
@@ -107,6 +111,32 @@ class PersonStream:
 
     def stop(self) -> None:
         self._stop.set()
+        self._close_active_response()
+
+    def _set_active_response(self, response: httpx.Response | None) -> None:
+        with self._response_lock:
+            self._active_response = response
+            should_close = response is not None and self._stop.is_set()
+        # If stop() was requested before this response was registered, close it now
+        # so the blocked read cannot outlive stop().
+        if should_close:
+            self._close_response(response)
+
+    def _close_active_response(self) -> None:
+        with self._response_lock:
+            response = self._active_response
+        self._close_response(response)
+
+    @staticmethod
+    def _close_response(response: httpx.Response | None) -> None:
+        if response is None:
+            return
+        try:
+            response.close()
+        except Exception:
+            # Closing from another thread is only a best-effort interrupt; the
+            # run loop still exits through the stop flag.
+            return
 
     def join(self, timeout: float | None = None) -> None:
         if self._thread is not None:
@@ -123,6 +153,7 @@ class PersonStream:
                 for frame in self._api.watch_person_events(
                     since=self._since if self.last_id is None else None,
                     last_event_id=self.last_id,
+                    on_response=self._set_active_response,
                 ):
                     if self._stop.is_set():
                         return
@@ -141,8 +172,10 @@ class PersonStream:
                     retry = False
             except UpgradeRequiredError:
                 retry = False
-            except (httpx.RequestError, ValueError):
+            except (httpx.RequestError, httpx.StreamClosed, ValueError):
                 pass
+            if self._stop.is_set():
+                return
             if live:
                 self._handler.on_live(False)
             if not retry:

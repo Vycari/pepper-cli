@@ -4556,7 +4556,11 @@ class ApiClient:
         )
 
     def watch_person_events(
-        self, *, since: int | None = None, last_event_id: int | None = None
+        self,
+        *,
+        since: int | None = None,
+        last_event_id: int | None = None,
+        on_response: Callable[[httpx.Response | None], None] | None = None,
     ) -> Generator[FeedFrame]:
         """``GET /api/v1/groups/events/stream`` as a signed-in person (a PAT): your own
         feed, scoped by the server to the rooms you are in and the kinds a client needs.
@@ -4576,7 +4580,10 @@ class ApiClient:
         # Frames: pepper's ``gateway/channels/groups_service/person_feed.py`` wraps the agent
         # stream's (see :class:`FeedFrame`); not described by the snapshot.
         yield from self._stream_feed(
-            "/api/v1/groups/events/stream", since=since, last_event_id=last_event_id
+            "/api/v1/groups/events/stream",
+            since=since,
+            last_event_id=last_event_id,
+            on_response=on_response,
         )
 
     def _stream_feed(
@@ -4588,10 +4595,13 @@ class ApiClient:
         start: str | None = None,
         read_timeout: float | None = None,
         deadline: float | None = None,
+        on_response: Callable[[httpx.Response | None], None] | None = None,
     ) -> Generator[FeedFrame]:
         """Open one SSE feed connection at ``path`` and yield its frames, until ``deadline``
         (see :class:`_DeadlineCut`) when one is given. A non-2xx response raises
-        :class:`ApiError` before any frame; a 2xx empty body ends the feed cleanly."""
+        :class:`ApiError` before any frame; a 2xx empty body ends the feed cleanly.
+        ``on_response`` receives the live response when it opens and ``None`` when it
+        closes, so a caller in another thread can close it to interrupt a blocked read."""
         headers = {
             "Authorization": f"Bearer {self._token.get_secret_value()}",
             "User-Agent": USER_AGENT,
@@ -4628,6 +4638,8 @@ class ApiClient:
             if not resp.is_success:
                 resp.read()
                 _raise_for_error(resp)
+            if on_response is not None:
+                on_response(resp)
             cut = _DeadlineCut(resp, deadline)
             try:
                 for frame in _iter_feed_frames(_bounded_lines(resp.iter_text())):
@@ -4636,13 +4648,15 @@ class ApiClient:
                     # window by more than the frame in hand.
                     if deadline is not None and time.monotonic() >= deadline:
                         return
-            except httpx.RequestError:
+            except (httpx.RequestError, httpx.StreamClosed):
                 if cut.fired:
                     # The deadline cut the connection: the stream ends, it did not fail.
                     return
                 raise
             finally:
                 cut.cancel()
+                if on_response is not None:
+                    on_response(None)
 
     # ------------------------------------------------------------------
     # Research projects (``/api/v1/research-projects``)
