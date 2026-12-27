@@ -193,6 +193,39 @@ def _within(limit: float | None, budget: float | None) -> float | None:
     return budget if limit is None else min(limit, budget)
 
 
+def _response_socket(resp: httpx.Response) -> socket.socket | None:
+    """The socket under a streaming response, or ``None`` when the transport has none to reach."""
+    stream = resp.extensions.get("network_stream")
+    if stream is None:
+        return None
+    try:
+        sock = stream.get_extra_info("socket")
+    except Exception:
+        return None
+    return sock if isinstance(sock, socket.socket) else None
+
+
+def _shutdown_socket(sock: socket.socket) -> None:
+    """Wake a read blocked on ``sock`` and close it.
+
+    shutdown wakes a blocked recv on POSIX and sends FIN to the peer, while close alone
+    does not wake a recv in another thread there. Windows does not end a pending recv on
+    shutdown, only on closesocket, so the socket is closed too. The reader then sees an
+    OSError, which httpx raises as ReadError.
+    """
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        sock.close()
+
+
+def _interrupt_response_read(resp: httpx.Response) -> None:
+    """Interrupt a read blocked on ``resp`` from another thread, when it has a socket."""
+    sock = _response_socket(resp)
+    if sock is not None:
+        _shutdown_socket(sock)
+
+
 class _DeadlineCut:
     """Cut a streaming response's connection at a ``time.monotonic()`` deadline.
 
@@ -211,22 +244,13 @@ class _DeadlineCut:
         self._timer: threading.Timer | None = None
         if deadline is None:
             return
-        stream = resp.extensions.get("network_stream")
-        sock = None
-        with contextlib.suppress(Exception):
-            sock = stream.get_extra_info("socket") if stream is not None else None
-        if not isinstance(sock, socket.socket):
+        sock = _response_socket(resp)
+        if sock is None:
             return
 
         def cut() -> None:
             self.fired = True
-            # shutdown wakes a read blocked on the socket on POSIX; Windows does not end a
-            # pending recv on shutdown, only on closesocket, so the socket is closed too.
-            # The reader then sees an OSError, which httpx raises as ReadError.
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
+            _shutdown_socket(sock)
 
         self._timer = threading.Timer(max(deadline - time.monotonic(), 0.0), cut)
         self._timer.daemon = True

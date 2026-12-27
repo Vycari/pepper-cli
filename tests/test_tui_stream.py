@@ -464,8 +464,9 @@ def test_reconnect_delay_stays_capped_after_a_very_long_outage() -> None:
 
 
 def test_stop_closes_an_open_stream_without_waiting_for_frames() -> None:
-    """#558: stop() must close the active SSE response so a frame-less blocked read exits."""
+    """#558: stop() must interrupt a blocked read waiting for the next frame."""
     opened = threading.Event()
+    registered = threading.Event()
     client_closed = threading.Event()
     release = threading.Event()
     responses: list[httpx.Response] = []
@@ -476,6 +477,7 @@ def test_stop_closes_an_open_stream_without_waiting_for_frames() -> None:
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
             self.end_headers()
+            self.wfile.write(ts.CURSOR_HEAD)
             self.wfile.flush()
             opened.set()
             self.connection.settimeout(0.1)
@@ -508,6 +510,7 @@ def test_stop_closes_an_open_stream_without_waiting_for_frames() -> None:
         def capture(response):
             if response is not None:
                 responses.append(response)
+                registered.set()
             if on_response is not None:
                 on_response(response)
 
@@ -519,6 +522,16 @@ def test_stop_closes_an_open_stream_without_waiting_for_frames() -> None:
     try:
         person.start()
         assert opened.wait(timeout=5), "stream connection was not opened"
+        assert registered.wait(timeout=5), "active response was not registered"
+        # The head cursor proves the worker consumed a frame and looped back
+        # into the blocking read for the next one. Settle briefly so it is
+        # inside that read before stop() has to interrupt it.
+        deadline = time.monotonic() + 5
+        while rec.resyncs < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert rec.resyncs == 1, "worker did not consume the head cursor"
+        assert person.last_id == 1
+        time.sleep(0.25)
         person.stop()
         person.join(timeout=2)
         worker = person._thread
@@ -527,7 +540,7 @@ def test_stop_closes_an_open_stream_without_waiting_for_frames() -> None:
         assert len(responses) == 1
         assert responses[0].is_closed
         assert rec.frames == []
-        assert rec.resyncs == 0
+        assert rec.resyncs == 1
     finally:
         release.set()
         person.stop()

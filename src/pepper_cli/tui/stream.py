@@ -26,13 +26,14 @@ The rules (``Vycari/groups`` ``docs/design/read-state-sync.md`` §9, and the web
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from pepper_cli.api_client import ApiError, UpgradeRequiredError
+from pepper_cli.api_client import ApiError, UpgradeRequiredError, _interrupt_response_read
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -131,12 +132,14 @@ class PersonStream:
     def _close_response(response: httpx.Response | None) -> None:
         if response is None:
             return
-        try:
+        # Shutdown the socket first, as _DeadlineCut does: response.close() alone
+        # only closes the fd, which does not wake a recv blocked in another thread
+        # on POSIX. Both steps suppress, so one failure cannot skip the next and
+        # the run loop still exits through the stop flag.
+        with contextlib.suppress(Exception):
+            _interrupt_response_read(response)
+        with contextlib.suppress(Exception):
             response.close()
-        except Exception:
-            # Closing from another thread is only a best-effort interrupt; the
-            # run loop still exits through the stop flag.
-            return
 
     def join(self, timeout: float | None = None) -> None:
         if self._thread is not None:
