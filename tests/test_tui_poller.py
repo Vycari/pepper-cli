@@ -112,6 +112,31 @@ def test_a_catch_up_asked_for_during_a_full_step_gets_its_own() -> None:
         assert rail.step().groups is None
 
 
+def test_refetch_all_stays_pending_when_a_room_is_skipped() -> None:
+    server = ts.standard_server()
+    with server.client() as api:
+        rail = poller.RailPoller(api)
+        rail.commit(rail.step())
+        asked = rail.refetch_all()
+        good_topic = dict(server.rooms[1]["topics"][0])
+        server.rooms[1]["topics"][0] = {"topic_id": "x"}  # malformed: skipped row
+        server.bump()
+        partial = rail.step()
+        assert partial.groups is not None
+        assert partial.groups.skipped == 1
+        assert partial.etag is None
+        assert partial.full == 0
+        rail.commit(partial)
+        server.rooms[1]["topics"][0] = good_topic
+        server.bump()
+        clean = rail.step()
+        assert clean.groups is not None
+        assert clean.groups.skipped == 0
+        assert clean.full == asked
+        rail.commit(clean)
+        assert rail.step().groups is None
+
+
 def _list_gets(server: ts.FakeServer) -> list[dict[str, str]]:
     return [h for h in server.headers_seen if "if-none-match" not in h]
 

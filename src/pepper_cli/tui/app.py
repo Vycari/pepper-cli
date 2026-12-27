@@ -615,8 +615,9 @@ class PepperApp(App[None]):
         self.fatal = message
         for loop in self._loops.values():
             loop.stop_timer()
-        if isinstance(self.screen, NewRoomScreen):
-            self.pop_screen()
+        for screen in list(self.screen_stack):
+            if isinstance(screen, NewRoomScreen):
+                screen.request_close()
         self.refresh_chrome()
 
     def _upgrade_required(self, exc: UpgradeRequiredError) -> None:
@@ -981,6 +982,8 @@ class PepperApp(App[None]):
                     del self._pending_created_existing[gid]
                     if gid not in present_ids:
                         self._provisional_room_names.pop(gid, None)
+                        if self.current.room_id == gid:
+                            self._pending_select_key = None
                         self.notify(
                             "That conversation already existed, but isn't in your active room list "
                             "(it may be archived).",
@@ -1007,8 +1010,6 @@ class PepperApp(App[None]):
         if not matches:
             return
         self._unconfirmed_notice = ""
-        if isinstance(self.screen, NewRoomScreen):
-            self.pop_screen()
         safe_name = sanitize_line(name)
         in_input_or_modal = isinstance(self.screen, ModalScreen) or self.focused is self.composer
         if len(matches) == 1:
@@ -1916,9 +1917,12 @@ class PepperApp(App[None]):
             ),
             current_key=current_key,
         )
-        if self._pending_select_key is not None and self.sidebar.has_key(self._pending_select_key):
-            self.sidebar.select_key(self._pending_select_key)
-            self._pending_select_key = None
+        if self._pending_select_key is not None:
+            if self.pane is not None or self._pending_select_key != state.sidebar_key(self.current):
+                self._pending_select_key = None
+            elif self.sidebar.has_key(self._pending_select_key):
+                self.sidebar.select_key(self._pending_select_key)
+                self._pending_select_key = None
         header = sanitize_line(
             state.pane_header(self.pane, shown)
             if self.pane is not None
@@ -3045,7 +3049,7 @@ class PepperApp(App[None]):
             return
         name, name_err = room_create.validate_room_name(raw_name)
         if name_err is not None or name is None:
-            screen.set_error(name_err or room_create.ROOM_CREATE_NAME_REQUIRED)
+            screen.set_error("Enter a room name.")
             return
         snapshot = {r.group_id for r in self.rooms}
         self._unconfirmed_notice = ""
@@ -3054,7 +3058,17 @@ class PepperApp(App[None]):
             "newroom",
             lambda: poller.create_room(self._api, name=name, tokens=tokens),
             lambda result: self._on_new_room_result(result, screen, snapshot, name),
+            on_error=lambda exc: self._on_new_room_error(exc, screen),
         )
+
+    def _on_new_room_error(self, exc: Exception, screen: NewRoomScreen) -> bool:
+        message = sanitize_line(f"Couldn't create room: {exc}")
+        if screen in self.screen_stack:
+            screen.unlock()
+            screen.set_error(message)
+        if self.screen is not screen:
+            self.notify(message, severity="error", markup=False)
+        return True
 
     def _on_new_room_result(
         self,
@@ -3066,15 +3080,15 @@ class PepperApp(App[None]):
         if result.kind == "cancelled":
             return
         if result.kind in ("contact_error", "pre_send"):
-            if screen.is_current:
+            if screen in self.screen_stack:
                 screen.unlock()
                 screen.set_error(result.message)
-            else:
+            if self.screen is not screen:
                 self.notify(result.message, severity="error", markup=False)
             return
         if result.kind == "unconfirmed":
-            if screen.is_current:
-                screen.dismiss(None)
+            if screen in self.screen_stack:
+                screen.request_close()
             target = self._force_rail_refresh()
             self._pending_create_check = (snapshot, name, target, time.monotonic() + 60.0)
             safe_name = sanitize_line(name)
@@ -3082,8 +3096,8 @@ class PepperApp(App[None]):
             self.notify(self._unconfirmed_notice, severity="warning", markup=False)
             return
         if result.kind == "created_no_topic":
-            if screen.is_current:
-                screen.dismiss(None)
+            if screen in self.screen_stack:
+                screen.request_close()
             resp = result.response
             if resp is not None and not resp.created:
                 self.notify("That conversation already existed.", markup=False)
@@ -3098,8 +3112,8 @@ class PepperApp(App[None]):
             return
         if result.kind == "created" and result.response is not None:
             resp = result.response
-            if screen.is_current:
-                screen.dismiss(None)
+            if screen in self.screen_stack:
+                screen.request_close()
             target = self._force_rail_refresh()
             if not resp.created:
                 self.notify("That conversation already existed.", markup=False)

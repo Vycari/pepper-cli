@@ -10,7 +10,7 @@ Adds room creation inside `pepper tui` so users can start a solo room (themselve
 Two entry points open the two-field modal (`NewRoomScreen`):
 
 - Pressing capital `N` (a non-priority binding shown in the footer as `N New room`, yielding to any focused text input or modal).
-- Selecting the `+ New room` row placed in the sidebar immediately below `Notes` (between the divider rule and `Pepper`).
+- Selecting the `+ New room` button in the sidebar between `Notes` and `Pepper` (replacing the divider rule with symmetric vertical spacing once rooms load).
 
 ## Architecture & Key Decisions
 

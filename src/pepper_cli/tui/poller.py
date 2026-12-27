@@ -167,7 +167,7 @@ class RailPoller:
             unread_missing=answered_404,
             etag=etag if (complete and not skipped) else None,
             seen=seen,
-            full=asked if full and complete else 0,
+            full=asked if full and complete and not skipped else 0,
         )
 
     def commit(self, update: RailUpdate) -> None:

@@ -220,6 +220,7 @@ class NewRoomScreen(ModalScreen[None]):
         self._on_cancel = on_cancel
         self._busy = False
         self._status_label = ""
+        self._close_pending = False
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
@@ -314,6 +315,19 @@ class NewRoomScreen(ModalScreen[None]):
         status_box = self.query_one("#room-status", Static)
         status_box.update(Text(""))
         status_box.display = False
+
+    def request_close(self) -> None:
+        """Unlock and close, even if another modal temporarily sits above this screen."""
+        self.unlock()
+        if self.app.screen is self:
+            self.dismiss(None)
+        else:
+            self._close_pending = True
+
+    def on_screen_resume(self) -> None:
+        if self._close_pending:
+            self._close_pending = False
+            self.dismiss(None)
 
 
 def room_info_text(info: dict[str, Any]) -> Text:
