@@ -1014,10 +1014,12 @@ class FilesystemProvider:
                     # fall back to literal segments that could expose an
                     # unrelated file.
                     rest_readings.append(_windows_parts(rest))
-                # When a \u escape is present, prefer escape-aware segment
-                # reading over the whole-string decode. The whole-string decode
-                # can collapse a native separator plus an escaped name into a
-                # literal uXXXX segment and select the wrong file.
+                # When a \u escape is present, the escape-aware segment reading
+                # is the only candidate. The whole-string decode is NOT a
+                # fallback: it collapses a native separator plus an escaped
+                # name ("sub\\\\u200ealone.md") into a literal "u200ealone.md"
+                # segment, so a missing escaped file would silently open the
+                # unrelated literal file instead of being refused.
                 if has_u:
                     for rest_reading in rest_readings:
                         if not rest_reading or any("\x00" in part for part in rest_reading):
@@ -1025,10 +1027,6 @@ class FilesystemProvider:
                         native_rest = Path(*rest_reading)
                         if native_rest not in rest_candidates:
                             rest_candidates.append(native_rest)
-                    if not saw_nul_rest:
-                        decoded_candidate = Path(decoded_rest)
-                        if decoded_candidate not in rest_candidates:
-                            rest_candidates.append(decoded_candidate)
                 else:
                     if not saw_nul_rest:
                         rest_candidates.append(Path(decoded_rest))
@@ -1073,10 +1071,12 @@ class FilesystemProvider:
             # literal segments that could expose an unrelated file.
             if not PureWindowsPath(relative).root and not has_u:
                 part_readings.append(_windows_parts(relative))
-            # When a \u escape is present, prefer escape-aware segment
-            # reading over the whole-string decode. The whole-string decode
-            # can collapse a native separator plus an escaped name into a
-            # literal uXXXX segment and select the wrong file.
+            # When a \u escape is present, the escape-aware segment reading
+            # is the only candidate. The whole-string decode is NOT a
+            # fallback: it collapses a native separator plus an escaped
+            # name ("sub\\\\u200ealone.md") into a literal "u200ealone.md"
+            # segment, so a missing escaped file would silently open the
+            # unrelated literal file instead of being refused.
             if has_u:
                 for parts in part_readings:
                     if not parts or any("\x00" in part for part in parts):
@@ -1084,10 +1084,6 @@ class FilesystemProvider:
                     native = Path(*parts)
                     if native not in candidates:
                         candidates.append(native)
-                if not saw_nul:
-                    decoded_candidate = Path(decoded)
-                    if decoded_candidate not in candidates:
-                        candidates.append(decoded_candidate)
             else:
                 if not saw_nul:
                     candidates.append(Path(decoded))

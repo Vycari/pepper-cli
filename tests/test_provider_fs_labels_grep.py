@@ -795,6 +795,8 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     (drive_root / "u200enotes").mkdir()
     (drive_root / "u200enotes" / "secret.txt").write_text("literal alone dir")
     (drive_root / "sub" / "u200ealone.md").write_text("literal nested drive")
+    (drive_root / "sub" / "\u200e-note.md").write_text("real escaped drive")
+    (drive_root / "sub" / "u200e-note.md").write_text("literal - drive")
     unc_root = tmp_path / "\\\\server\\sh\u202eare\\"
     unc_root.mkdir()
     (unc_root / "plan.md").write_text("unc plan")
@@ -952,6 +954,24 @@ def test_windows_drive_root_label_shown_without_doubled_backslashes(
     assert err and "literal nested unc" not in body
     body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/sub/\\\\u200f-real.md"})
     assert not err and "unc real escaped" in body and "unc literal wrong" not in body
+
+    # Greptile P1 residual: a MISSING escaped filename joined with a native
+    # separator (double backslash) must not fall through to the literal file.
+    body, err = provider.call("fs_read", {"path": "C:/sub\\\\u200ealone.md"})
+    assert err and "literal nested drive" not in body
+    body, err = provider.call("fs_list", {"path": "C:/sub\\\\u200ealone.md"})
+    assert err and "literal nested drive" not in body
+    body, err = provider.call(
+        "fs_grep", {"query": "literal nested drive", "path": "C:/sub\\\\u200ealone.md"}
+    )
+    assert err and "literal nested drive" not in body
+    body, err = provider.call("fs_read", {"path": "//server/sh\\u202eare/sub/\\\\u200ealone.md"})
+    assert err and "literal nested unc" not in body
+    body, err = provider.call("fs_read", {"path": "work/sub\\\\u200ealone.md"})
+    assert err and "literal work nested" not in body
+    # The real escaped file still wins when it exists (both files present).
+    body, err = provider.call("fs_read", {"path": "C:/sub\\\\u200e-note.md"})
+    assert not err and "real escaped drive" in body and "literal - drive" not in body
 
 
 @pytest.mark.skipif(
