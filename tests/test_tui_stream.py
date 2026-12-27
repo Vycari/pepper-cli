@@ -557,12 +557,17 @@ def test_stop_does_not_harm_another_request_after_the_stream_ends() -> None:
     release_whoami = threading.Event()
     outcome: dict[str, Any] = {}
     holder: dict[str, Any] = {}
+    client_ports: dict[str, int] = {}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:
+            client_ports[self.path.split("?")[0]] = self.client_address[1]
             if self.path.startswith("/api/v1/groups/events/stream"):
+                # Keep the socket open even if the client asked to close it:
+                # non-reuse must hold on the client side alone.
+                self.close_connection = False
                 frame = b'id: 2\nevent: message.created\ndata: {"topic_id": "x"}\n'
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -635,6 +640,8 @@ def test_stop_does_not_harm_another_request_after_the_stream_ends() -> None:
         assert not whoami_thread.is_alive()
         assert outcome.get("error") is None, outcome.get("error")
         assert outcome["whoami"].email == "alice@example.com"
+        # The streamed connection was not reused for the whoami request.
+        assert client_ports["/api/v1/groups/events/stream"] != client_ports["/api/v1/whoami"]
     finally:
         release_whoami.set()
         person.stop()
