@@ -699,6 +699,11 @@ class PepperApp(App[None]):
         if failures:
             return state.backoff_delay(failures)
         if kind == "rail":
+            if (
+                self._pending_create_check is not None
+                and time.monotonic() <= self._pending_create_check[3]
+            ):
+                return state.RAIL_INTERVAL
             return state.RAIL_INTERVAL_LIVE if self._stream_healthy else state.RAIL_INTERVAL
         if kind == "dm":
             if any(turn.phase == "checking" for turn in self.turns):

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -248,9 +249,14 @@ class NewRoomScreen(ModalScreen[None]):
                 yield Button("Cancel", variant="default", id="room-cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#room-error", Static).display = False
-        self.query_one("#room-status", Static).display = False
-        self.query_one("#room-contacts-input", Input).focus()
+        if not self.is_attached:
+            return
+        try:
+            self.query_one("#room-error", Static).display = False
+            self.query_one("#room-status", Static).display = False
+            self.query_one("#room-contacts-input", Input).focus()
+        except NoMatches:
+            return
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
@@ -308,13 +314,18 @@ class NewRoomScreen(ModalScreen[None]):
     def unlock(self) -> None:
         self._busy = False
         self._status_label = ""
-        self.query_one("#room-contacts-input", Input).disabled = False
-        self.query_one("#room-name-input", Input).disabled = False
-        self.query_one("#room-create", Button).disabled = False
-        self.query_one("#room-cancel", Button).disabled = False
-        status_box = self.query_one("#room-status", Static)
-        status_box.update(Text(""))
-        status_box.display = False
+        if not self.is_mounted:
+            return
+        try:
+            self.query_one("#room-contacts-input", Input).disabled = False
+            self.query_one("#room-name-input", Input).disabled = False
+            self.query_one("#room-create", Button).disabled = False
+            self.query_one("#room-cancel", Button).disabled = False
+            status_box = self.query_one("#room-status", Static)
+            status_box.update(Text(""))
+            status_box.display = False
+        except NoMatches:
+            return
 
     def request_close(self) -> None:
         """Unlock and close, even if another modal temporarily sits above this screen."""
@@ -325,7 +336,7 @@ class NewRoomScreen(ModalScreen[None]):
             self._close_pending = True
 
     def on_screen_resume(self) -> None:
-        if self._close_pending:
+        if self._close_pending and self.app.screen is self:
             self._close_pending = False
             self.dismiss(None)
 

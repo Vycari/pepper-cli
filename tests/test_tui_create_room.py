@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 
 import httpx
 import pytest
+from rich.text import Text
 from textual.widgets import Button, Input, Static
 
 from pepper_cli.tui import app as tui_app
@@ -618,4 +620,108 @@ async def test_unexpected_type_error_unlocks_new_room_screen_and_surfaces_error(
         )
         assert "unexpected" in plain(app.screen, "#room-error")
         await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+
+
+async def test_live_stream_reconciles_unconfirmed_create_after_skipped_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(state, "RAIL_INTERVAL", 15.0)
+    monkeypatch.setattr(state, "RAIL_INTERVAL_LIVE", 120.0)
+    now = [1000.0]
+    monkeypatch.setattr(tui_app, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    hold = threading.Event()
+    server = ts.standard_server()
+    server.streams = [ts.StreamScript(frames=[ts.CURSOR_HEAD], hold=hold)]
+
+    def _create_then_corrupt_and_timeout(body: dict[str, object]) -> dict[str, object]:
+        server.rooms.append(ts.room("trip-gid", str(body["name"]), [{"topic_id": "x"}]))
+        server.bump()
+        raise httpx.ReadTimeout("lost")
+
+    server.create_group_handler = _create_then_corrupt_and_timeout
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            await until(pilot, lambda: len(app.rooms) == 2 and app._stream_healthy)
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            app.screen.query_one("#room-name-input", Input).value = "Trip"
+            await pilot.click("#room-create")
+
+            await until(
+                pilot,
+                lambda: (
+                    app._pending_create_check is not None
+                    and app._rail_skipped == 1
+                    and not app._loops["rail"].busy
+                ),
+            )
+            delay = app._interval("rail")
+            assert delay == 15.0
+            assert delay < 60.0
+
+            server.rooms[-1]["topics"][0] = ts.topic(
+                "trip-tid", "General", "2026-09-16T18:00:00+00:00"
+            )
+            server.bump()
+            now[0] += delay
+            app._run("rail")
+
+            await until(
+                pilot,
+                lambda: (
+                    app._rail_skipped == 0
+                    and any(r.group_id == "trip-gid" for r in app.rooms)
+                    and not app._loops["rail"].busy
+                ),
+            )
+            assert isinstance(app.screen, ConfirmScreen)
+            assert app._unconfirmed_notice == ""
+        finally:
+            hold.set()
+
+
+async def test_fail_fatal_before_new_room_screen_mounts() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app._open_new_room()
+        app.fail_fatal(tui_app.LOGIN_HINT)
+        assert app.fatal == tui_app.LOGIN_HINT
+        await pilot.pause()
+        assert not isinstance(app.screen, NewRoomScreen)
+        assert "401" in plain(app, "#notice")
+
+
+async def test_on_screen_resume_skips_dismiss_while_covered_by_another_modal() -> None:
+    server = ts.standard_server()
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        new_room = app.screen
+        assert isinstance(new_room, NewRoomScreen)
+
+        app.push_screen(InfoScreen(Text("info")))
+        await until(pilot, lambda: isinstance(app.screen, InfoScreen))
+
+        new_room.request_close()
+        assert new_room._close_pending is True
+
+        app.pop_screen()
+        app.push_screen(PickerScreen("Pick", [("a", "A")]))
+        new_room.on_screen_resume()
+        assert new_room._close_pending is True
+        await pilot.pause()
+        assert isinstance(app.screen, PickerScreen)
+        assert new_room._close_pending is True
+
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, PickerScreen))
         await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
