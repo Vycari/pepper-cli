@@ -220,7 +220,13 @@ def _shutdown_socket(sock: socket.socket) -> None:
 
 
 def _interrupt_response_read(resp: httpx.Response) -> None:
-    """Interrupt a read blocked on ``resp`` from another thread, when it has a socket."""
+    """Interrupt a read blocked on ``resp`` from another thread, when it has a socket.
+
+    A closed response may already have returned its socket to the shared pool for
+    reuse by an unrelated request, so it must never be shut down here.
+    """
+    if resp.is_closed:
+        return
     sock = _response_socket(resp)
     if sock is not None:
         _shutdown_socket(sock)
@@ -250,7 +256,8 @@ class _DeadlineCut:
 
         def cut() -> None:
             self.fired = True
-            _shutdown_socket(sock)
+            if not resp.is_closed:
+                _shutdown_socket(sock)
 
         self._timer = threading.Timer(max(deadline - time.monotonic(), 0.0), cut)
         self._timer.daemon = True
@@ -4630,6 +4637,9 @@ class ApiClient:
             "Authorization": f"Bearer {self._token.get_secret_value()}",
             "User-Agent": USER_AGENT,
             "Accept": "text/event-stream",
+            # A dedicated stream connection is never pooled for reuse by an
+            # unrelated request on this shared client.
+            "Connection": "close",
         }
         if last_event_id is not None:
             headers["Last-Event-ID"] = str(last_event_id)

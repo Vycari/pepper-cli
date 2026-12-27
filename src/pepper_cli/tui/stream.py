@@ -124,9 +124,10 @@ class PersonStream:
             self._close_response(response)
 
     def _close_active_response(self) -> None:
+        # Hold the lock across the close so registration and clearing cannot
+        # interleave with the is_closed check and socket shutdown inside it.
         with self._response_lock:
-            response = self._active_response
-        self._close_response(response)
+            self._close_response(self._active_response)
 
     @staticmethod
     def _close_response(response: httpx.Response | None) -> None:

@@ -548,3 +548,97 @@ def test_stop_closes_an_open_stream_without_waiting_for_frames() -> None:
         server.shutdown()
         server.server_close()
         api.close()
+
+
+def test_stop_does_not_harm_another_request_after_the_stream_ends() -> None:
+    """#558: stop() after a clean stream end must not shut down a socket another
+    request may have reused from the shared client pool."""
+    whoami_started = threading.Event()
+    release_whoami = threading.Event()
+    outcome: dict[str, Any] = {}
+    holder: dict[str, Any] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/v1/groups/events/stream"):
+                frame = b'id: 2\nevent: message.created\ndata: {"topic_id": "x"}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(f"{len(frame):x}\r\n".encode() + frame + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            if self.path.startswith("/api/v1/whoami"):
+                whoami_started.set()
+                release_whoami.wait(timeout=10)
+                body = json.dumps(
+                    {
+                        "user_id": "u1",
+                        "email": "alice@example.com",
+                        "display_name": "Alice",
+                        "timezone": "UTC",
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    api = api_client.ApiClient(
+        server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        token=SecretStr("pep_pat_test"),
+    )
+
+    def fetch_whoami() -> None:
+        try:
+            outcome["whoami"] = api.whoami()
+        except Exception as exc:  # surfaced by the assertion below
+            outcome["error"] = exc
+
+    def on_frame(_frame: api_client.FeedFrame) -> None:
+        # The trailing frame arrives after the response closed, so a pooled
+        # socket may already serve the whoami request started here.
+        thread = threading.Thread(target=fetch_whoami, daemon=True)
+        holder["whoami_thread"] = thread
+        thread.start()
+        whoami_started.wait(timeout=10)
+        holder["person"].stop()
+        release_whoami.set()
+
+    handler = stream.StreamHandler(
+        on_frame=on_frame, on_live=lambda _live: None, on_resync=lambda: None
+    )
+    person = stream.PersonStream(api, handler, delay=lambda _failures: 0.0)
+    holder["person"] = person
+    try:
+        person.start()
+        person.join(timeout=10)
+        worker = person._thread
+        assert worker is not None and not worker.is_alive()
+        whoami_thread = holder.get("whoami_thread")
+        assert whoami_thread is not None
+        whoami_thread.join(timeout=10)
+        assert not whoami_thread.is_alive()
+        assert outcome.get("error") is None, outcome.get("error")
+        assert outcome["whoami"].email == "alice@example.com"
+    finally:
+        release_whoami.set()
+        person.stop()
+        person.join(timeout=10)
+        server.shutdown()
+        server.server_close()
+        api.close()
