@@ -480,7 +480,8 @@ def _set_windows_dacl(path: Path, sddl: str) -> None:
         if not present.value:
             raise OSError("SDDL described no DACL")
         # SE_FILE_OBJECT=1; DACL_SECURITY_INFORMATION=4. The DACL is replaced;
-        # the object owner is left as it was.
+        # the object owner is left as it was, and the SDDL's owner ACE names
+        # that same owner so the private-ACL check agrees.
         error = advapi32.SetNamedSecurityInfoW(str(path), 1, 4, None, None, dacl, None)
         if error:
             raise OSError(error, "SetNamedSecurityInfoW failed")
