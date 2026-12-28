@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pytest
 
 from pepper_cli import api_client
@@ -460,3 +461,191 @@ def test_reconnect_delay_stays_capped_after_a_very_long_outage() -> None:
     # ended the stream thread for the rest of the session.
     assert stream.reconnect_delay(1025) == stream.RECONNECT_MAX
     assert stream.reconnect_delay(10**6) == stream.RECONNECT_MAX
+
+
+def test_stop_closes_an_open_stream_without_waiting_for_frames() -> None:
+    """#558: stop() must interrupt a blocked read waiting for the next frame."""
+    opened = threading.Event()
+    registered = threading.Event()
+    client_closed = threading.Event()
+    release = threading.Event()
+    responses: list[httpx.Response] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(ts.CURSOR_HEAD)
+            self.wfile.flush()
+            opened.set()
+            self.connection.settimeout(0.1)
+            while not release.is_set():
+                try:
+                    chunk = self.connection.recv(1)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    client_closed.set()
+                    return
+                if chunk == b"":
+                    client_closed.set()
+                    return
+            self.close_connection = True
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    api = api_client.ApiClient(
+        server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        token=SecretStr("pep_pat_test"),
+    )
+    real_watch = api.watch_person_events
+
+    def watch_person_events(*, since=None, last_event_id=None, on_response=None):
+        def capture(response):
+            if response is not None:
+                responses.append(response)
+                registered.set()
+            if on_response is not None:
+                on_response(response)
+
+        return real_watch(since=since, last_event_id=last_event_id, on_response=capture)
+
+    api.watch_person_events = watch_person_events  # type: ignore[method-assign]
+    rec = Recorder()
+    person = stream.PersonStream(api, rec.handler(), delay=lambda _failures: 0.0)
+    try:
+        person.start()
+        assert opened.wait(timeout=5), "stream connection was not opened"
+        assert registered.wait(timeout=5), "active response was not registered"
+        # The head cursor proves the worker consumed a frame and looped back
+        # into the blocking read for the next one. Settle briefly so it is
+        # inside that read before stop() has to interrupt it.
+        deadline = time.monotonic() + 5
+        while rec.resyncs < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert rec.resyncs == 1, "worker did not consume the head cursor"
+        assert person.last_id == 1
+        time.sleep(0.25)
+        person.stop()
+        person.join(timeout=2)
+        worker = person._thread
+        assert worker is not None and not worker.is_alive()
+        assert client_closed.wait(timeout=2), "server did not observe client close"
+        assert len(responses) == 1
+        assert responses[0].is_closed
+        assert rec.frames == []
+        assert rec.resyncs == 1
+    finally:
+        release.set()
+        person.stop()
+        person.join(timeout=2)
+        server.shutdown()
+        server.server_close()
+        api.close()
+
+
+def test_stop_does_not_harm_another_request_after_the_stream_ends() -> None:
+    """#558: stop() after a clean stream end must not shut down a socket another
+    request may have reused from the shared client pool."""
+    whoami_started = threading.Event()
+    release_whoami = threading.Event()
+    outcome: dict[str, Any] = {}
+    holder: dict[str, Any] = {}
+    client_ports: dict[str, int] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            client_ports[self.path.split("?")[0]] = self.client_address[1]
+            if self.path.startswith("/api/v1/groups/events/stream"):
+                # Keep the socket open even if the client asked to close it:
+                # non-reuse must hold on the client side alone.
+                self.close_connection = False
+                frame = b'id: 2\nevent: message.created\ndata: {"topic_id": "x"}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(f"{len(frame):x}\r\n".encode() + frame + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            if self.path.startswith("/api/v1/whoami"):
+                whoami_started.set()
+                release_whoami.wait(timeout=10)
+                body = json.dumps(
+                    {
+                        "user_id": "u1",
+                        "email": "alice@example.com",
+                        "display_name": "Alice",
+                        "timezone": "UTC",
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    api = api_client.ApiClient(
+        server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        token=SecretStr("pep_pat_test"),
+    )
+
+    def fetch_whoami() -> None:
+        try:
+            outcome["whoami"] = api.whoami()
+        except Exception as exc:  # surfaced by the assertion below
+            outcome["error"] = exc
+
+    def on_frame(_frame: api_client.FeedFrame) -> None:
+        # The trailing frame arrives after the response closed, so a pooled
+        # socket may already serve the whoami request started here.
+        thread = threading.Thread(target=fetch_whoami, daemon=True)
+        holder["whoami_thread"] = thread
+        thread.start()
+        whoami_started.wait(timeout=10)
+        holder["person"].stop()
+        release_whoami.set()
+
+    handler = stream.StreamHandler(
+        on_frame=on_frame, on_live=lambda _live: None, on_resync=lambda: None
+    )
+    person = stream.PersonStream(api, handler, delay=lambda _failures: 0.0)
+    holder["person"] = person
+    try:
+        person.start()
+        person.join(timeout=10)
+        worker = person._thread
+        assert worker is not None and not worker.is_alive()
+        whoami_thread = holder.get("whoami_thread")
+        assert whoami_thread is not None
+        whoami_thread.join(timeout=10)
+        assert not whoami_thread.is_alive()
+        assert outcome.get("error") is None, outcome.get("error")
+        assert outcome["whoami"].email == "alice@example.com"
+        # The streamed connection was not reused for the whoami request.
+        assert client_ports["/api/v1/groups/events/stream"] != client_ports["/api/v1/whoami"]
+    finally:
+        release_whoami.set()
+        person.stop()
+        person.join(timeout=10)
+        server.shutdown()
+        server.server_close()
+        api.close()

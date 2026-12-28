@@ -193,6 +193,45 @@ def _within(limit: float | None, budget: float | None) -> float | None:
     return budget if limit is None else min(limit, budget)
 
 
+def _response_socket(resp: httpx.Response) -> socket.socket | None:
+    """The socket under a streaming response, or ``None`` when the transport has none to reach."""
+    stream = resp.extensions.get("network_stream")
+    if stream is None:
+        return None
+    try:
+        sock = stream.get_extra_info("socket")
+    except Exception:
+        return None
+    return sock if isinstance(sock, socket.socket) else None
+
+
+def _shutdown_socket(sock: socket.socket) -> None:
+    """Wake a read blocked on ``sock`` and close it.
+
+    shutdown wakes a blocked recv on POSIX and sends FIN to the peer, while close alone
+    does not wake a recv in another thread there. Windows does not end a pending recv on
+    shutdown, only on closesocket, so the socket is closed too. The reader then sees an
+    OSError, which httpx raises as ReadError.
+    """
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        sock.close()
+
+
+def _interrupt_response_read(resp: httpx.Response) -> None:
+    """Interrupt a read blocked on ``resp`` from another thread, when it has a socket.
+
+    A closed response may already have returned its socket to the shared pool for
+    reuse by an unrelated request, so it must never be shut down here.
+    """
+    if resp.is_closed:
+        return
+    sock = _response_socket(resp)
+    if sock is not None:
+        _shutdown_socket(sock)
+
+
 class _DeadlineCut:
     """Cut a streaming response's connection at a ``time.monotonic()`` deadline.
 
@@ -211,22 +250,14 @@ class _DeadlineCut:
         self._timer: threading.Timer | None = None
         if deadline is None:
             return
-        stream = resp.extensions.get("network_stream")
-        sock = None
-        with contextlib.suppress(Exception):
-            sock = stream.get_extra_info("socket") if stream is not None else None
-        if not isinstance(sock, socket.socket):
+        sock = _response_socket(resp)
+        if sock is None:
             return
 
         def cut() -> None:
             self.fired = True
-            # shutdown wakes a read blocked on the socket on POSIX; Windows does not end a
-            # pending recv on shutdown, only on closesocket, so the socket is closed too.
-            # The reader then sees an OSError, which httpx raises as ReadError.
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
+            if not resp.is_closed:
+                _shutdown_socket(sock)
 
         self._timer = threading.Timer(max(deadline - time.monotonic(), 0.0), cut)
         self._timer.daemon = True
@@ -4595,7 +4626,11 @@ class ApiClient:
         )
 
     def watch_person_events(
-        self, *, since: int | None = None, last_event_id: int | None = None
+        self,
+        *,
+        since: int | None = None,
+        last_event_id: int | None = None,
+        on_response: Callable[[httpx.Response | None], None] | None = None,
     ) -> Generator[FeedFrame]:
         """``GET /api/v1/groups/events/stream`` as a signed-in person (a PAT): your own
         feed, scoped by the server to the rooms you are in and the kinds a client needs.
@@ -4615,7 +4650,10 @@ class ApiClient:
         # Frames: pepper's ``gateway/channels/groups_service/person_feed.py`` wraps the agent
         # stream's (see :class:`FeedFrame`); not described by the snapshot.
         yield from self._stream_feed(
-            "/api/v1/groups/events/stream", since=since, last_event_id=last_event_id
+            "/api/v1/groups/events/stream",
+            since=since,
+            last_event_id=last_event_id,
+            on_response=on_response,
         )
 
     def _stream_feed(
@@ -4627,14 +4665,20 @@ class ApiClient:
         start: str | None = None,
         read_timeout: float | None = None,
         deadline: float | None = None,
+        on_response: Callable[[httpx.Response | None], None] | None = None,
     ) -> Generator[FeedFrame]:
         """Open one SSE feed connection at ``path`` and yield its frames, until ``deadline``
         (see :class:`_DeadlineCut`) when one is given. A non-2xx response raises
-        :class:`ApiError` before any frame; a 2xx empty body ends the feed cleanly."""
+        :class:`ApiError` before any frame; a 2xx empty body ends the feed cleanly.
+        ``on_response`` receives the live response when it opens and ``None`` when it
+        closes, so a caller in another thread can close it to interrupt a blocked read."""
         headers = {
             "Authorization": f"Bearer {self._token.get_secret_value()}",
             "User-Agent": USER_AGENT,
             "Accept": "text/event-stream",
+            # A dedicated stream connection is never pooled for reuse by an
+            # unrelated request on this shared client.
+            "Connection": "close",
         }
         if last_event_id is not None:
             headers["Last-Event-ID"] = str(last_event_id)
@@ -4667,6 +4711,8 @@ class ApiClient:
             if not resp.is_success:
                 resp.read()
                 _raise_for_error(resp)
+            if on_response is not None:
+                on_response(resp)
             cut = _DeadlineCut(resp, deadline)
             try:
                 for frame in _iter_feed_frames(_bounded_lines(resp.iter_text())):
@@ -4675,13 +4721,15 @@ class ApiClient:
                     # window by more than the frame in hand.
                     if deadline is not None and time.monotonic() >= deadline:
                         return
-            except httpx.RequestError:
+            except (httpx.RequestError, httpx.StreamClosed):
                 if cut.fired:
                     # The deadline cut the connection: the stream ends, it did not fail.
                     return
                 raise
             finally:
                 cut.cancel()
+                if on_response is not None:
+                    on_response(None)
 
     # ------------------------------------------------------------------
     # Research projects (``/api/v1/research-projects``)
