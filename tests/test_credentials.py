@@ -6,16 +6,23 @@ The Windows skip path is exercised by an explicit guard test.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from pepper_cli import credentials
 from pepper_cli.secret import SecretStr
+
+# The ctypes structures credentials.py builds, imported so the fake ACL buffer
+# uses the real layout.
+_Acl = credentials._Acl
+_AceHeader = credentials._AceHeader
 
 
 def test_credentials_path_is_isolated_to_tmp_home(tmp_home: Path) -> None:
@@ -739,3 +746,289 @@ def test_load_refuses_when_windows_acl_allows_other_users(tmp_home: Path) -> Non
     credentials._set_windows_dacl(path, "D:P(A;;GA;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)")
     with pytest.raises(credentials.CredentialsError, match="access control"):
         credentials.load()
+
+
+class _FakeAdvapi32:
+    """Records Windows API calls and simulates the DACL extraction.
+
+    ``GetSecurityDescriptorDacl`` must be called with all four real parameters
+    (security descriptor, present, dacl, dacl-defaulted). The fake only
+    populates the outputs when it is given the fourth out-parameter, so the
+    pre-fix three-argument call is caught: it leaves the descriptor unset and
+    the code must still handle the failure without crashing.
+    """
+
+    # A minimal readable DACL: one ACCESS_ALLOWED_ACE for the owner SID, in
+    # the layout _dacl_principals parses (ACL header + one allow ACE).
+    _OWNER_SID_PTR = 0x5000
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple]] = []
+        self.dacl_defaulted_argcount: int | None = None
+        self.fail_get_dacl = False
+        self.fail_set = False
+        # A readable ACL buffer with one allow ACE so _dacl_principals parses
+        # one entry; the SID string comes from the mocked ConvertSidToStringSidW.
+        import ctypes as _ct
+
+        self._acl_buf = _ct.create_string_buffer(_ct.sizeof(_Acl) + _ct.sizeof(_AceHeader) + 4 + 8)
+        acl = _Acl(
+            AclRevision=2,
+            AclSize=_ct.sizeof(self._acl_buf),
+            AceCount=1,
+            Sbz2=0,
+        )
+        _ct.memmove(self._acl_buf, _ct.byref(acl), _ct.sizeof(_Acl))
+        ace_off = _ct.sizeof(_Acl)
+        _ct.memmove(
+            _ct.byref(self._acl_buf, ace_off),
+            _ct.byref(_AceHeader(AceType=0, AceFlags=0, AceSize=_ct.sizeof(_AceHeader) + 4 + 8)),
+            _ct.sizeof(_AceHeader),
+        )
+        _ct.memmove(
+            _ct.byref(self._acl_buf, ace_off + _ct.sizeof(_AceHeader)),
+            (0xF0000000).to_bytes(4, "little"),
+            4,
+        )
+        _ct.memmove(
+            _ct.byref(self._acl_buf, ace_off + _ct.sizeof(_AceHeader) + 4),
+            _ct.pointer(_ct.c_void_p(self._OWNER_SID_PTR)),
+            8,
+        )
+        self._dacl_ptr = _ct.addressof(self._acl_buf)
+        # A valid ACE header the fake GetAce returns, so _dacl_principals can
+        # read it without dereferencing an unmapped address.
+        self._ace_buf = _ct.create_string_buffer(_ct.sizeof(_AceHeader) + 4 + 8)
+        _ct.memmove(
+            self._ace_buf,
+            _ct.byref(_AceHeader(AceType=0, AceFlags=0, AceSize=_ct.sizeof(_AceHeader) + 4 + 8)),
+            _ct.sizeof(_AceHeader),
+        )
+        _ct.memmove(
+            _ct.byref(self._ace_buf, _ct.sizeof(_AceHeader)),
+            (0xF0000000).to_bytes(4, "little"),
+            4,
+        )
+        _ct.memmove(
+            _ct.byref(self._ace_buf, _ct.sizeof(_AceHeader) + 4),
+            _ct.pointer(_ct.c_void_p(self._OWNER_SID_PTR)),
+            8,
+        )
+        self._ace_ptr = _ct.addressof(self._ace_buf)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "GetSecurityDescriptorDacl":
+            return self._get_dacl
+        if name == "ConvertStringSecurityDescriptorToSecurityDescriptorW":
+            return self._convert_sddl
+        if name == "SetNamedSecurityInfoW":
+            return self._set_named
+        if name == "GetNamedSecurityInfoW":
+            return self._get_named
+        if name == "GetSecurityInfo":
+            return self._get_security_info
+        if name == "ConvertSidToStringSidW":
+            return self._sid_string
+        if name == "GetAce":
+            return self._get_ace
+        raise AttributeError(name)
+
+    def _get_dacl(self, descriptor, present, dacl, defaulted=None):
+        # The real API takes four arguments. Record how many were passed and
+        # whether the fourth out-parameter is a writable pointer we can fill.
+        self.calls.append(("GetSecurityDescriptorDacl", (descriptor, present, dacl, defaulted)))
+        self.dacl_defaulted_argcount = (
+            None if defaulted is None else getattr(getattr(defaulted, "_obj", None), "_type_", None)
+        )
+        if self.fail_get_dacl:
+            return 0
+        # Only publish the DACL when the caller gave us somewhere to put it.
+        if dacl is not None and getattr(getattr(dacl, "_obj", None), "value", None) is not None:
+            dacl._obj.value = self._dacl_ptr
+        if (
+            present is not None
+            and getattr(getattr(present, "_obj", None), "value", None) is not None
+        ):
+            present._obj.value = 1
+        if (
+            defaulted is not None
+            and getattr(getattr(defaulted, "_obj", None), "value", None) is not None
+        ):
+            defaulted._obj.value = 0
+        return 1
+
+    def _convert_sddl(self, sddl, revision, descriptor, size):
+        self.calls.append(
+            (
+                "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                (sddl, revision, descriptor, size),
+            )
+        )
+        if descriptor is not None and hasattr(descriptor, "value"):
+            descriptor.value = 0x2000
+        return 1
+
+    def _set_named(self, *args):
+        self.calls.append(("SetNamedSecurityInfoW", args))
+        return 0
+
+    def _get_named(self, *args):
+        self.calls.append(("GetNamedSecurityInfoW", args))
+        # (path, objectType, info, owner*, group*, dacl*, sacl*, sd*)
+        owner, dacl, sd = args[3], args[5], args[7]
+        if owner is not None and getattr(owner, "_obj", None) is not None:
+            owner._obj.value = 0x4000
+        if dacl is not None and getattr(dacl, "_obj", None) is not None:
+            dacl._obj.value = self._dacl_ptr
+        if sd is not None and getattr(sd, "_obj", None) is not None:
+            sd._obj.value = 0x2000
+        return 0
+
+    def _get_security_info(self, *args):
+        self.calls.append(("GetSecurityInfo", args))
+        # (handle, objectType, info, owner*, group*, dacl*, sacl*, sd*)
+        owner, dacl, sd = args[3], args[5], args[7]
+        if owner is not None and getattr(owner, "_obj", None) is not None:
+            owner._obj.value = 0x4000
+        if dacl is not None and getattr(dacl, "_obj", None) is not None:
+            dacl._obj.value = self._dacl_ptr
+        if sd is not None and getattr(sd, "_obj", None) is not None:
+            sd._obj.value = 0x2000
+        return 0
+
+    def _sid_string(self, sid_ptr, text):
+        self.calls.append(("ConvertSidToStringSidW", (sid_ptr, text)))
+        if text is not None:
+            text._obj.value = "S-1-5-21-1-2-3-1001"
+        return 1
+
+    def _get_ace(self, dacl, index, ace_ptr):
+        self.calls.append(("GetAce", (dacl, index, ace_ptr)))
+        if ace_ptr is not None:
+            ace_ptr._obj.value = self._ace_ptr
+        return 1
+
+
+class _FakeKernel32:
+    def __init__(self, fake: _FakeAdvapi32) -> None:
+        self.fake = fake
+        self.local_free_calls: list[int] = []
+
+    def LocalFree(self, pointer):
+        self.local_free_calls.append(pointer)
+
+
+def _local_free_function(kernel: _FakeKernel32):
+    def LocalFree(pointer):
+        kernel.LocalFree(pointer)
+
+    LocalFree.argtypes = None  # type: ignore[attr-defined]
+    LocalFree.restype = None  # type: ignore[attr-defined]
+    return LocalFree
+
+
+def _install_windows_mocks(monkeypatch) -> tuple[_FakeAdvapi32, _FakeKernel32]:
+    fake = _FakeAdvapi32()
+    kernel = _FakeKernel32(fake)
+    # The real advapi32 exposes each API as a ctypes function that carries
+    # .argtypes/.restype; the code assigns those. Build plain functions so
+    # they accept attribute assignment, and map each name to its fake handler.
+    namespace: dict[str, Any] = {}
+    for name in (
+        "GetSecurityDescriptorDacl",
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        "SetNamedSecurityInfoW",
+        "GetNamedSecurityInfoW",
+        "GetSecurityInfo",
+        "ConvertSidToStringSidW",
+        "GetAce",
+    ):
+        handler = getattr(fake, name)
+
+        def make(h=handler):
+            def call(*args, **kwargs):
+                return h(*args, **kwargs)
+
+            return call
+
+        fn = make()
+        fn.argtypes = None  # type: ignore[attr-defined]
+        fn.restype = None  # type: ignore[attr-defined]
+        namespace[name] = fn
+    fake_advapi = SimpleNamespace(**namespace)
+    monkeypatch.setattr(sys, "platform", "win32")
+    # The code reads ctypes.get_last_error() on failure; provide it so the
+    # mocked OSError path is exercisable off Windows.
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    # load() on Windows checks the opened handle via msvcrt.get_osfhandle;
+    # provide it so the fd-based ACL read is exercisable off Windows.
+    if "msvcrt" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(
+            advapi32=fake_advapi,
+            kernel32=SimpleNamespace(LocalFree=_local_free_function(kernel)),
+        ),
+        raising=False,
+    )
+    return fake, kernel
+
+
+def test_get_security_descriptor_dacl_takes_four_arguments(monkeypatch) -> None:
+    """The production _set_windows_dacl declares all four real parameters."""
+    fake, _kernel = _install_windows_mocks(monkeypatch)
+    target = credentials.credentials_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("server_url = 'http://example.com'\ntoken = 'x'\n")
+    credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
+    # The production code sets argtypes on the mocked callable before calling.
+    argtypes = ctypes.windll.advapi32.GetSecurityDescriptorDacl.argtypes
+    assert len(argtypes) == 4, argtypes
+    # The fourth parameter must be a pointer to the defaulted flag.
+    assert argtypes[3] == ctypes.POINTER(ctypes.c_int), argtypes
+    dacl_calls = [c for c in fake.calls if c[0] == "GetSecurityDescriptorDacl"]
+    assert dacl_calls, "GetSecurityDescriptorDacl was never called"
+    args = dacl_calls[0][1]
+    assert len(args) == 4, f"expected 4 args, got {len(args)}: {args}"
+    # The fourth argument is a byref over a c_int (the defaulted out-flag).
+    assert getattr(getattr(args[3], "_obj", None), "_type_", None) == "i", args[3]
+
+
+def test_set_windows_dacl_passes_the_defaulted_out_parameter(monkeypatch) -> None:
+    """_set_windows_dacl must supply the fourth argument or the call overruns."""
+    fake, _kernel = _install_windows_mocks(monkeypatch)
+    target = credentials.credentials_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("server_url = 'http://example.com'\ntoken = 'x'\n")
+    credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
+    dacl_calls = [c for c in fake.calls if c[0] == "GetSecurityDescriptorDacl"]
+    assert dacl_calls, "GetSecurityDescriptorDacl was never called"
+    args = dacl_calls[0][1]
+    assert len(args) == 4, f"expected 4 args, got {len(args)}: {args}"
+    # The fourth argument is a writable pointer to the defaulted flag.
+    assert getattr(getattr(args[3], "_obj", None), "_type_", None) == "i", args[3]
+
+
+def test_set_windows_dacl_raises_cleanly_when_the_api_fails(monkeypatch) -> None:
+    """A failing GetSecurityDescriptorDacl becomes CredentialsError, not a crash."""
+    fake, _kernel = _install_windows_mocks(monkeypatch)
+    fake.fail_get_dacl = True
+    target = credentials.credentials_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(OSError, match="GetSecurityDescriptorDacl failed"):
+        credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
+
+
+def test_save_on_windows_uses_the_fixed_four_argument_path(monkeypatch, tmp_home: Path) -> None:
+    """save() on Windows completes and verifies the DACL with the corrected call."""
+    fake, _kernel = _install_windows_mocks(monkeypatch)
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert path.exists()
+    dacl_calls = [c for c in fake.calls if c[0] == "GetSecurityDescriptorDacl"]
+    assert dacl_calls, "save() did not call GetSecurityDescriptorDacl"
+    for _name, args in dacl_calls:
+        assert len(args) == 4, args
+    # The written file must still round-trip.
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"

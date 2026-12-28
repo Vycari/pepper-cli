@@ -451,16 +451,24 @@ def _set_windows_dacl(path: Path, sddl: str) -> None:
     try:
         # SetNamedSecurityInfoW takes a DACL, not a security descriptor:
         # extract the DACL the SDDL described before passing it.
+        # GetSecurityDescriptorDacl takes (securityDescriptor, daclPresent,
+        # dacl, daclDefaulted): the defaulted flag is an out parameter and
+        # must be present or the call reads past the end of the argument list.
         advapi32.GetSecurityDescriptorDacl.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int),
         ]
         advapi32.GetSecurityDescriptorDacl.restype = ctypes.c_int
         present = ctypes.c_int()
+        defaulted = ctypes.c_int()
         dacl = ctypes.c_void_p()
         if not advapi32.GetSecurityDescriptorDacl(
-            descriptor, ctypes.byref(present), ctypes.byref(dacl)
+            descriptor,
+            ctypes.byref(present),
+            ctypes.byref(dacl),
+            ctypes.byref(defaulted),
         ):
             raise OSError(ctypes.get_last_error(), "GetSecurityDescriptorDacl failed")  # ty: ignore[missing-attribute]
         if not present.value:
