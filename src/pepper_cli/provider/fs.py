@@ -1286,6 +1286,26 @@ class FilesystemProvider:
         """
         return any(_is_within(root.path, real) and root.path != real for root in self._roots)
 
+    def _inside_secret_ancestor(self, real: Path) -> bool:
+        """Whether ``real`` sits under a secret-named component below its root.
+
+        The most specific declared root wins, so a folder the user declared is
+        never an "ancestor secret" for its own contents. When this is true the
+        walk must not crawl the folder's unrelated siblings: only entries that
+        lead to a declared root may be descended, so an excluded secret subtree
+        cannot drain the grep budget or be reported unreadable.
+        """
+        matching = [r for r in self._roots if _is_within(real, r.path)]
+        if not matching:
+            return False
+        root = max(matching, key=lambda r: len(r.path.parts))
+        if real == root.path:
+            return False
+        rel = real.relative_to(root.path)
+        # The folder's own name counts when it is below the root: scanning the
+        # contents of a secret-named folder must not crawl its siblings.
+        return any(_is_secret_name(part) for part in rel.parts)
+
     def _refuse_secret(self, real: Path) -> None:
         """Refuse ``real`` if it names a secret file or sits under one."""
         if self._has_secret_part(real):
@@ -1334,6 +1354,20 @@ class FilesystemProvider:
             if not _showable(name):
                 unshowable += 1
                 continue
+            # Once the cap is reached the remaining entries are not resolved or
+            # statted: that keeps listing O(MAX_LIST_ENTRIES) filesystem work on
+            # large directories and stops a later permission error from aborting
+            # an otherwise successful capped listing. Only the name is inspected
+            # to decide whether a real, non-secret entry remains (which means
+            # truncated) or the leftovers are excluded secrets/unshowable names.
+            if len(rows) >= MAX_LIST_ENTRIES:
+                # Past the cap only the name is inspected: a secret-named
+                # leftover is excluded and must not fake truncation, while any
+                # other remaining entry would have been shown, so the listing
+                # is truncated. No entry past the cap is resolved or statted.
+                if not (not self._allow_secret_files and _is_secret_name(name)):
+                    truncated = True
+                continue
             # A listing names a symlink's target as if it were a file here,
             # and ``stat()`` follows the link — so an outward link would
             # publish an external file's existence and size. Same containment
@@ -1362,14 +1396,6 @@ class FilesystemProvider:
             except PathRefused:
                 # Replaced by a link between the check and the stat: not
                 # listed, like any other entry outside the grant.
-                continue
-            # The cap is applied to entries that pass every filter and would
-            # be shown, so a cap is not mistaken for truncation when the
-            # entries past it are excluded secrets or unshowable names: those
-            # are counted and filtered first and must not set truncated. Only
-            # an entry that would actually be shown past the cap truncates.
-            if len(rows) >= MAX_LIST_ENTRIES:
-                truncated = True
                 continue
             shown = _display_name(name)
             if stat.S_ISDIR(info.st_mode):
@@ -1490,6 +1516,26 @@ class FilesystemProvider:
                         kind = "link-dir" if entry.is_symlink() else "dir"
                     else:
                         kind = "file"
+                    # Once inside a secret-named ancestor (not itself a declared
+                    # root), only descend into entries that lead to a declared
+                    # root: the folder's unrelated siblings are excluded and must
+                    # not be crawled, or they drain the entry budget and get
+                    # reported unreadable before the declared root is reached.
+                    if (
+                        not self._allow_secret_files
+                        and self._inside_secret_ancestor(dirpath)
+                    ):
+                        if entry.is_dir() and not entry.is_symlink():
+                            candidate = (dirpath / entry.name).resolve(strict=False)
+                            if self._is_declared_root(candidate) or self._contains_declared_root(
+                                candidate
+                            ):
+                                budget.entries_left -= 1
+                                if budget.entries_left < 0:
+                                    budget.exhausted = True
+                                    break
+                                listing.append((entry.name, "dir"))
+                        continue
                     # Debit before appending so the walk never yields past the
                     # entry cap: the entry that would exceed the budget is not
                     # listed (and not searched), and marks the search exhausted.

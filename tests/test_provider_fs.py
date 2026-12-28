@@ -610,6 +610,96 @@ def test_grep_reaches_a_declared_root_beneath_a_secret_named_ancestor(
     assert "Host nested" in hits
 
 
+def test_grep_does_not_crawl_undeclared_siblings_inside_a_secret_ancestor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-a32874b3 (round 4): a secret ancestor's excluded siblings are not crawled.
+
+    When a declared root sits beneath an undeclared secret-named folder
+    (e.g. workspace/.aws/public), a scoped grep must reach it without
+    descending into the folder's unrelated sibling subtrees (workspace/.aws/
+    cache), which would otherwise drain the budget and be reported unreadable
+    before the declared root is reached.
+    """
+    workspace = tmp_path / "workspace"
+    declared = workspace / ".aws" / "public"
+    declared.mkdir(parents=True)
+    (declared / "note.md").write_text("Host prod\n")
+    cache = workspace / ".aws" / "cache"
+    cache.mkdir()
+    for i in range(50):
+        (cache / f"token-{i:02}.json").write_text("token noise\n")
+    unreadable = workspace / ".aws" / "private"
+    unreadable.mkdir()
+    (unreadable / "x").write_text("secret\n")
+
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 20)
+
+    real_scandir = provider_fs.os.scandir
+
+    def scandir_denying_private(path):
+        if str(path) == str(unreadable):
+            raise PermissionError(13, "Permission denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(provider_fs.os, "scandir", scandir_denying_private)
+
+    provider = FilesystemProvider([workspace, declared])
+    hits, err = provider.call("fs_grep", {"query": "Host", "path": "workspace"})
+    assert not err
+    assert "Host prod" in hits
+    # The excluded sibling subtree was not crawled, so it neither drained the
+    # budget nor produced an unreadable-excluded notice.
+    assert "search incomplete" not in hits
+    assert "could not be read" not in hits
+
+
+def test_list_does_not_stat_entries_past_the_cap(tmp_path: Path, monkeypatch) -> None:
+    """VR-88007fd8: entries past MAX_LIST_ENTRIES are not resolved or statted.
+
+    A capped listing must not stat every remaining entry (unbounded work, and
+    a later permission error must not abort the listing): with a symlink past
+    the cap into an execute-only directory, fs_list still returns the capped
+    truncated listing and only resolves the entries it shows.
+    """
+    import os
+
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    for i in range(4):
+        (root / f"a{i}.md").write_text("x")
+    restricted = root / "restricted"
+    restricted.mkdir()
+    (restricted / "f.txt").write_text("x")
+    os.chmod(restricted, 0o111)  # noqa: S103 - execute-only dir, the test's precondition
+    (root / "z_link.txt").symlink_to(restricted / "f.txt")
+
+    lstat_calls: list[str] = []
+    real_lstat = provider_fs._lstat_within
+
+    def spy_lstat(file_root, real, **kwargs):
+        lstat_calls.append(real.name)
+        return real_lstat(file_root, real, **kwargs)
+
+    monkeypatch.setattr(provider_fs, "_lstat_within", spy_lstat)
+
+    try:
+        text, is_error = FilesystemProvider([root]).call("fs_list", {})
+    finally:
+        os.chmod(restricted, 0o755)  # noqa: S103 - restore for teardown
+    assert not is_error
+    # The capped listing is returned (truncated) and does not stat past-cap
+    # entries, so the symlink into the 0o111 directory neither aborts it nor
+    # is resolved; only the entries shown before the cap were statted.
+    assert "truncated" in text
+    assert "z_link.txt" not in text
+    assert "z_link.txt" not in lstat_calls
+    # Every statted entry is one that was shown before the cap (the directory
+    # and the first ordinary file); nothing past the cap is resolved.
+    assert len(lstat_calls) <= 2, lstat_calls
+
+
 def test_entry_budget_counts_folders_and_stops_before_descending_past_it(
     tmp_path: Path, monkeypatch
 ) -> None:
