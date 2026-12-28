@@ -1344,6 +1344,7 @@ class FilesystemProvider:
         rows: list[str] = []
         truncated = False
         unshowable = 0
+        probes = 0
         entries = sorted(
             _scan_dir(root, target, secret_check=self._has_secret_part),
             key=lambda e: (not e[1], e[0].lower()),
@@ -1365,31 +1366,25 @@ class FilesystemProvider:
             # so truncated) from a plain secret (not shown), and a permission
             # error on that probe skips it rather than aborting the listing.
             if len(rows) >= MAX_LIST_ENTRIES:
-                # Once truncation is established, only keep counting unshowable
-                # names; do not probe any further entries on disk.
-                if truncated:
+                # Once truncation is established or the past-cap probe budget is
+                # spent, only keep counting unshowable names; do not probe any
+                # further entries on disk.
+                if truncated or probes >= MAX_LIST_ENTRIES:
                     continue
                 if self._allow_secret_files:
                     truncated = True
                     continue
-                if _is_secret_name(name):
-                    # A secret-named entry can only be shown if it is an
-                    # explicitly declared root; skip probing altogether when no
-                    # declared root has a secret-looking name.
-                    if not any(_is_secret_name(r.path.name) for r in self._roots):
-                        continue
-                    try:
-                        probe = self._contained(target / name)
-                    except OSError:
-                        probe = None
-                    if probe is not None and self._is_declared_root(probe):
-                        truncated = True
-                    continue
+                probes += 1
                 try:
                     probe = self._contained(target / name)
                 except OSError:
                     probe = None
-                if probe is not None and not self._has_secret_part(probe):
+                if probe is None:
+                    continue
+                if _is_secret_name(name):
+                    if self._is_declared_root(probe):
+                        truncated = True
+                elif not self._has_secret_part(probe):
                     truncated = True
                 continue
             # A listing names a symlink's target as if it were a file here,

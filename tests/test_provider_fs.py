@@ -749,7 +749,7 @@ def test_list_past_cap_keeps_a_declared_secret_root_and_skips_a_hidden_symlink(
 
 
 def test_list_stops_probing_once_truncated_is_established(tmp_path: Path, monkeypatch) -> None:
-    """VR-88007fd8: once truncation is known, past-cap entries are not probed."""
+    """VR-88007fd8 / Greptile P2: past-cap probes stop on truncation and stay bounded."""
     monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
     root = tmp_path / "root"
     root.mkdir()
@@ -772,6 +772,50 @@ def test_list_stops_probing_once_truncated_is_established(tmp_path: Path, monkey
     assert "truncated" in text
     # Two shown entries + at most one probe to establish truncation.
     assert len(contained_calls) <= 3, contained_calls
+
+    # Declared .ssh root with 2 ordinary files followed by many excluded .pem
+    # files: probes past the cap must stay bounded by MAX_LIST_ENTRIES.
+    ssh_root = tmp_path / ".ssh"
+    ssh_root.mkdir()
+    (ssh_root / "a.md").write_text("x")
+    (ssh_root / "b.md").write_text("x")
+    for i in range(50):
+        (ssh_root / f"k{i:02}.pem").write_text("SECRET\n")
+    ssh_provider = FilesystemProvider([ssh_root])
+    ssh_calls: list[str] = []
+    real_ssh_contained = ssh_provider._contained
+
+    def spy_ssh_contained(path: Path):
+        ssh_calls.append(path.name)
+        return real_ssh_contained(path)
+
+    monkeypatch.setattr(ssh_provider, "_contained", spy_ssh_contained)
+    ssh_text, ssh_err = ssh_provider.call("fs_list", {})
+    assert not ssh_err
+    assert "truncated" not in ssh_text
+    assert len(ssh_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, ssh_calls
+
+    # Ordinary-named symlinks to excluded secrets past the cap: also bounded.
+    link_root = tmp_path / "links"
+    link_root.mkdir()
+    (link_root / "a.md").write_text("x")
+    (link_root / "b.md").write_text("x")
+    (link_root / "z_secret.pem").write_text("SECRET\n")
+    for i in range(50):
+        (link_root / f"z{i:02}.txt").symlink_to(link_root / "z_secret.pem")
+    link_provider = FilesystemProvider([link_root])
+    link_calls: list[str] = []
+    real_link_contained = link_provider._contained
+
+    def spy_link_contained(path: Path):
+        link_calls.append(path.name)
+        return real_link_contained(path)
+
+    monkeypatch.setattr(link_provider, "_contained", spy_link_contained)
+    link_text, link_err = link_provider.call("fs_list", {})
+    assert not link_err
+    assert "truncated" not in link_text
+    assert len(link_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, link_calls
 
 
 def test_grep_skips_ordinary_entries_inside_a_secret_ancestor(tmp_path: Path, monkeypatch) -> None:
@@ -834,11 +878,23 @@ def test_grep_secret_ancestor_traversal_is_bounded_by_entry_budget(
         roots.append(declared)
     monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 4)
 
+    scandir_paths: list[Path] = []
+    real_scandir = provider_fs.os.scandir
+
+    def spy_scandir(path):
+        scandir_paths.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(provider_fs.os, "scandir", spy_scandir)
+
     provider = FilesystemProvider(roots)
     text, err = provider.call("fs_grep", {"query": "needle", "path": "workspace"})
     assert not err
     assert "No matches" in text
     assert "search incomplete" in text
+    # Without the budget debit in _secret_ancestor_children, all 10 nested
+    # roots would be descended and scandir'd.
+    assert len(scandir_paths) <= provider_fs.MAX_GREP_ENTRIES + 1, scandir_paths
 
 
 def test_entry_budget_counts_folders_and_stops_before_descending_past_it(
