@@ -1521,10 +1521,7 @@ class FilesystemProvider:
                     # root: the folder's unrelated siblings are excluded and must
                     # not be crawled, or they drain the entry budget and get
                     # reported unreadable before the declared root is reached.
-                    if (
-                        not self._allow_secret_files
-                        and self._inside_secret_ancestor(dirpath)
-                    ):
+                    if not self._allow_secret_files and self._inside_secret_ancestor(dirpath):
                         if entry.is_dir() and not entry.is_symlink():
                             candidate = (dirpath / entry.name).resolve(strict=False)
                             if self._is_declared_root(candidate) or self._contains_declared_root(
