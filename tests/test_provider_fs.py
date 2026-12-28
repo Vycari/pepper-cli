@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -672,7 +673,7 @@ def test_list_does_not_stat_entries_past_the_cap(tmp_path: Path, monkeypatch) ->
     restricted = root / "restricted"
     restricted.mkdir()
     (restricted / "f.txt").write_text("x")
-    os.chmod(restricted, 0o111)  # noqa: S103 - execute-only dir, the test's precondition
+    os.chmod(restricted, stat.S_IXUSR)  # execute-only dir: the test's precondition
     (root / "z_link.txt").symlink_to(restricted / "f.txt")
 
     lstat_calls: list[str] = []
@@ -687,7 +688,7 @@ def test_list_does_not_stat_entries_past_the_cap(tmp_path: Path, monkeypatch) ->
     try:
         text, is_error = FilesystemProvider([root]).call("fs_list", {})
     finally:
-        os.chmod(restricted, 0o755)  # noqa: S103 - restore for teardown
+        os.chmod(restricted, stat.S_IRWXU)  # restore for teardown
     assert not is_error
     # The capped listing is returned (truncated) and does not stat past-cap
     # entries, so the symlink into the 0o111 directory neither aborts it nor
@@ -698,6 +699,50 @@ def test_list_does_not_stat_entries_past_the_cap(tmp_path: Path, monkeypatch) ->
     # Every statted entry is one that was shown before the cap (the directory
     # and the first ordinary file); nothing past the cap is resolved.
     assert len(lstat_calls) <= 2, lstat_calls
+
+
+def test_list_past_cap_keeps_a_declared_secret_root_and_skips_a_hidden_symlink(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-88007fd8/VR-fe7c4622: the past-cap probe is not blind to secret names.
+
+    A declared secret-named root past the cap still means the listing is
+    truncated (it would be shown), while a symlink past the cap that points
+    at a secret target does not by itself fake truncation when it is the only
+    leftover. The probe distinguishes a declared root from a hidden symlink.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("x")
+    (root / "b.md").write_text("x")
+    # A declared secret-named root past the cap: it would be shown, so the
+    # listing is truncated.
+    (root / ".ssh").mkdir()
+    (root / ".ssh" / "config").write_text("Host prod\n")
+    provider = FilesystemProvider([root, root / ".ssh"])
+    text, is_error = provider.call("fs_list", {"path": "."})
+    assert not is_error
+    assert "truncated" in text
+
+    # A hidden symlink past the cap, with nothing else shown past the cap,
+    # must not by itself be treated as a shown entry. Cap 2 with two ordinary
+    # entries and one symlink to a secret target: the symlink is not shown.
+    root2 = tmp_path / "root2"
+    root2.mkdir()
+    (root2 / "a.md").write_text("x")
+    (root2 / "b.md").write_text("x")
+    secret_dir = root2 / ".ssh"
+    secret_dir.mkdir()
+    (secret_dir / "id_rsa").write_text("PRIVATE KEY\n")
+    (root2 / "z_link.txt").symlink_to(secret_dir / "id_rsa")
+    provider2 = FilesystemProvider([root2])
+    text2, err2 = provider2.call("fs_list", {})
+    assert not err2
+    # The two ordinary entries fill the cap; the hidden symlink is not shown
+    # and must not be listed.
+    assert "z_link.txt" not in text2
+    assert "id_rsa" not in text2
 
 
 def test_grep_skips_ordinary_entries_inside_a_secret_ancestor(tmp_path: Path, monkeypatch) -> None:

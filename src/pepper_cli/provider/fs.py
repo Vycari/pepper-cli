@@ -1354,18 +1354,40 @@ class FilesystemProvider:
             if not _showable(name):
                 unshowable += 1
                 continue
-            # Once the cap is reached the remaining entries are not resolved or
-            # statted: that keeps listing O(MAX_LIST_ENTRIES) filesystem work on
-            # large directories and stops a later permission error from aborting
-            # an otherwise successful capped listing. Only the name is inspected
-            # to decide whether a real, non-secret entry remains (which means
-            # truncated) or the leftovers are excluded secrets/unshowable names.
+            # Once the cap is reached the listing is truncated, but we still have to
+            # tell a genuinely hidden leftover (a secret file, a secret-named
+            # folder that is not a declared root, or a symlink to one) apart
+            # from a declared root that would still be shown: dropping the
+            # latter silently or truncating on the former would both be wrong.
+            # Non-secret, showable leftovers need no stat to know they would be
+            # shown, so they set the truncation immediately. For a secret-named
+            # leftover we resolve it just enough to tell a declared root (shown,
+            # so truncated) from a plain secret (not shown), and a permission
+            # error on that probe skips it rather than aborting the listing.
             if len(rows) >= MAX_LIST_ENTRIES:
-                # Past the cap only the name is inspected: a secret-named
-                # leftover is excluded and must not fake truncation, while any
-                # other remaining entry would have been shown, so the listing
-                # is truncated. No entry past the cap is resolved or statted.
-                if not (not self._allow_secret_files and _is_secret_name(name)):
+                # Past the cap, decide whether this leftover would still be
+                # shown: dropping a declared secret-named root or truncating on
+                # a hidden symlink would both be wrong. A non-secret name that
+                # is not a refused symlink would be shown; a secret-named
+                # leftover counts only when it is a declared root. Probes are
+                # guarded so a permission error skips the entry instead of
+                # aborting the capped listing.
+                if self._allow_secret_files:
+                    truncated = True
+                    continue
+                if not _is_secret_name(name):
+                    try:
+                        probe = self._contained(target / name)
+                    except OSError:
+                        probe = None
+                    if probe is not None and not self._has_secret_part(probe):
+                        truncated = True
+                    continue
+                try:
+                    probe = self._contained(target / name)
+                except OSError:
+                    probe = None
+                if probe is not None and self._is_declared_root(probe):
                     truncated = True
                 continue
             # A listing names a symlink's target as if it were a file here,
