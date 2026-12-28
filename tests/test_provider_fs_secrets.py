@@ -288,6 +288,88 @@ def test_many_secret_named_files_do_not_unbound_grep_enumeration(notes: Path, mo
     assert "search incomplete" in text
 
 
+def test_secret_entries_across_subdirectories_are_budgeted_and_stop_the_walk(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Secret-skipped entries in every subdirectory share one entry budget.
+
+    Each subdirectory holds more secrets than the budget, and they sit across
+    several subdirectories, so a walk that did not charge skipped secrets to
+    the budget would keep enumerating every subdirectory. The search must stop
+    within the budget and report an incomplete search instead of descending
+    into the remaining subdirectories.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    for i in range(5):
+        sub = root / f"d{i}"
+        sub.mkdir()
+        for j in range(100):
+            (sub / f"cert-{j:03}.pem").write_text("needle nothing\n")
+    (root / "plain.md").write_text("needle match\n")
+
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 10)
+    pulled = 0
+    real_scandir = provider_fs.os.scandir
+
+    class _Counting:
+        def __init__(self, it):
+            self.it = it
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def __iter__(self):
+            nonlocal pulled
+            for entry in self.it:
+                pulled += 1
+                yield entry
+
+    def spy(path):
+        return _Counting(real_scandir(path))
+
+    monkeypatch.setattr(provider_fs.os, "scandir", spy)
+    text, err = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not err
+    # At most the budget plus one entry was ever enumerated, and the walk stopped
+    # rather than draining every subdirectory of secrets.
+    assert pulled <= provider_fs.MAX_GREP_ENTRIES + 1, pulled
+    assert "search incomplete" in text
+
+
+def test_scoped_search_finds_files_under_declared_secret_named_nested_root(
+    tmp_path: Path,
+) -> None:
+    """A scoped grep/list on an outer root still reaches an explicitly declared nested root."""
+    workspace = tmp_path / "workspace"
+    inner = workspace / ".ssh"
+    inner.mkdir(parents=True)
+    (inner / "config").write_text("Host prod\n")
+    (inner / "id_rsa").write_text("PRIVATE KEY\n")
+    provider = FilesystemProvider([workspace, inner])
+
+    hits, err = provider.call("fs_grep", {"query": "Host", "path": "workspace"})
+    assert not err
+    assert "Host prod" in hits
+    # The secret key inside the declared root is still refused.
+    assert "PRIVATE KEY" not in hits
+
+    listing, list_err = provider.call("fs_list", {"path": "workspace"})
+    assert not list_err
+    assert ".ssh/" in listing
+
+    # And the declared root remains directly addressable and only its secrets refused.
+    key, key_err = provider.call("fs_read", {"path": ".ssh/id_rsa"})
+    assert key_err
+    assert "PRIVATE KEY" not in key
+    ordinary, ordinary_err = provider.call("fs_read", {"path": ".ssh/config"})
+    assert not ordinary_err
+    assert "Host prod" in ordinary
+
+
 class _FakeEntry:
     def __init__(self, name: str) -> None:
         self.name = name

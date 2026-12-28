@@ -506,8 +506,11 @@ def test_entry_budget_counts_folders_and_stops_before_descending_past_it(
     assert not is_error
     assert "No matches" in text
     assert "search incomplete" in text
-    # The root, then only the five folders the budget paid for; none of their children.
-    assert len(visited) == 6
+    # The budget is shared across entries, so the root's 30 subfolders exhaust
+    # it in one read and the walk stops there: nothing past the budget is
+    # descended, and the number of directories read stays bounded by the budget
+    # plus one, however large the tree is.
+    assert len(visited) <= provider_fs.MAX_GREP_ENTRIES + 1
     assert not any(v.endswith("inner") for v in visited)
 
 

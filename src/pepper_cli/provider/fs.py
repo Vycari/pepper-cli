@@ -1264,6 +1264,17 @@ class FilesystemProvider:
         rel = real.relative_to(root.path)
         return any(_is_secret_name(part) for part in rel.parts)
 
+    def _is_declared_root(self, real: Path) -> bool:
+        """Whether ``real`` is itself one of the folders the user declared.
+
+        A folder with a secret-looking name (``.ssh``, ``.aws``) is still
+        listed when it is an explicitly declared root, because the user named
+        it on purpose: its contents are judged against the most specific root
+        by :meth:`_has_secret_part`, so ordinary files inside it stay readable
+        and only genuinely secret files inside it stay refused.
+        """
+        return any(_is_within(real, root.path) and real == root.path for root in self._roots)
+
     def _refuse_secret(self, real: Path) -> None:
         """Refuse ``real`` if it names a secret file or sits under one."""
         if self._has_secret_part(real):
@@ -1306,17 +1317,15 @@ class FilesystemProvider:
             _scan_dir(root, target, secret_check=self._has_secret_part),
             key=lambda e: (not e[1], e[0].lower()),
         )
-        for name, _is_dir in entries:
+        for name, _entry_is_dir in entries:
             if name in IGNORED_NAMES:
-                continue
-            if not self._allow_secret_files and _is_secret_name(name):
-                continue
-            if not _showable(name):
-                unshowable += 1
                 continue
             if len(rows) >= MAX_LIST_ENTRIES:
                 truncated = True
                 break
+            if not _showable(name):
+                unshowable += 1
+                continue
             # A listing names a symlink's target as if it were a file here,
             # and ``stat()`` follows the link — so an outward link would
             # publish an external file's existence and size. Same containment
@@ -1324,7 +1333,21 @@ class FilesystemProvider:
             # the size then comes from the object the checked name still
             # points at, not from a second lookup by pathname.
             real = self._contained(target / name)
-            if real is None or self._has_secret_part(real):
+            if real is None:
+                continue
+            # A secret name is hidden by default, but a folder the user
+            # declared explicitly stays: its own contents are judged by
+            # _has_secret_part below, so ordinary files are still shown and
+            # secret files inside it are still refused. An ordinary secret
+            # file is refused here, and a secret-named folder that is not a
+            # declared root is refused as a whole.
+            if (
+                not self._allow_secret_files
+                and _is_secret_name(name)
+                and not self._is_declared_root(real)
+            ):
+                continue
+            if self._has_secret_part(real):
                 continue
             try:
                 info = _lstat_within(self._root_for(real), real, secret_check=self._has_secret_part)
@@ -1371,12 +1394,12 @@ class FilesystemProvider:
         """Yield candidate files under ``start``, ignoring the usual noise.
 
         Every yielded file and every subfolder spends one of ``budget``'s
-        entries; a subfolder is paid for before it is descended, and the ones
-        the budget cannot cover are not descended at all. When the budget is
-        spent with entries still unvisited, ``budget.exhausted`` is set before
-        the walk stops, so the caller can tell a search that ran out of walk
-        from one that finished. A folder that cannot be listed is counted in
-        ``budget.unreadable`` rather than skipped in silence.
+        entries; :meth:`_read_dir` debits each entry it reads, including the
+        ones it skips for secrecy, so a folder larger than the allowance is
+        cut and ``budget.exhausted`` is set before the walk stops, letting the
+        caller tell a search that ran out of walk from one that finished. A
+        folder that cannot be listed is counted in ``budget.unreadable`` rather
+        than skipped in silence.
 
         Order is depth-first, files before subfolders, each sorted by name —
         but only within the slice :meth:`_read_dir` read, which is at most the
@@ -1391,20 +1414,16 @@ class FilesystemProvider:
         """
         pending = [start]
         while pending:
+            if budget.exhausted:
+                return
             dirpath = pending.pop()
             listing = self._read_dir(dirpath, budget)
             files = sorted(name for name, kind in listing if kind == "file")
             for filename in files:
-                if budget.entries_left <= 0:
-                    budget.exhausted = True
-                    return
-                budget.entries_left -= 1
                 yield dirpath / filename
             subdirs = sorted(name for name, kind in listing if kind != "file")
-            if len(subdirs) > budget.entries_left:
-                del subdirs[budget.entries_left :]
-                budget.exhausted = True
-            budget.entries_left -= len(subdirs)
+            if budget.exhausted:
+                return
             descend = {name for name, kind in listing if kind == "dir"}
             pending.extend(dirpath / d for d in reversed(subdirs) if d in descend)
 
@@ -1414,33 +1433,45 @@ class FilesystemProvider:
         ``kind`` is ``"dir"``, ``"link-dir"`` (a symlinked folder, never
         descended) or ``"file"``. Ignored names are dropped as they are read
         and cost nothing; there are only a handful of them, so they cannot
-        stretch the read. Secret names match unbounded patterns (every
-        ``*.pem`` in a folder, say), so skipped secret entries count toward
-        the same allowance and stop the read, marking the search exhausted,
-        unless secret files are allowed. The extra entry past the allowance
-        is what tells a folder that fits from one that was cut. A listing
-        that fails part way keeps what it read and counts the folder as
-        unreadable.
+        stretch the read. Every other entry, shown or skipped for being a
+        secret name, spends one entry of the shared budget: a secret name
+        matches unbounded patterns (every ``*.pem`` in a folder, say), so it
+        must not be free. Running out of budget stops the read, marks the
+        search exhausted, and lets the walk stop, unless secret files are
+        allowed. A listing that fails part way keeps what it read and counts
+        the folder as unreadable.
         """
         listing: list[tuple[str, str]] = []
-        secret_skipped = 0
         try:
             with os.scandir(dirpath) as it:
                 for entry in it:
                     if entry.name in IGNORED_NAMES:
                         continue
                     if not self._allow_secret_files and _is_secret_name(entry.name):
-                        secret_skipped += 1
-                        if len(listing) + secret_skipped > budget.entries_left:
+                        # A secret name matches unbounded patterns (every
+                        # ``*.pem`` in a folder, say), so it must not be free:
+                        # it spends the same entry allowance as a shown entry.
+                        # But a folder the user declared explicitly is still
+                        # walked, so scoped searches reach ordinary files under
+                        # a secret-named nested root; only genuinely secret
+                        # files inside it stay refused by _has_secret_part.
+                        budget.entries_left -= 1
+                        if budget.entries_left < 0:
                             budget.exhausted = True
                             break
+                        if entry.is_dir() and not entry.is_symlink():
+                            if self._is_declared_root((dirpath / entry.name).resolve(strict=False)):
+                                listing.append((entry.name, "dir"))
+                            continue
                         continue
                     if entry.is_dir():
                         kind = "link-dir" if entry.is_symlink() else "dir"
                     else:
                         kind = "file"
                     listing.append((entry.name, kind))
-                    if len(listing) > budget.entries_left:
+                    budget.entries_left -= 1
+                    if budget.entries_left < 0:
+                        budget.exhausted = True
                         break
         except OSError:
             budget.unreadable += 1
