@@ -1003,6 +1003,8 @@ class PepperApp(App[None]):
         if time.monotonic() > deadline:
             self._pending_create_check = None
             return
+        if self._loops["newroom"].busy:
+            return
         if groups.degraded or update.full < target_full or getattr(groups, "skipped", 0) > 0:
             return
         folded_name = name.strip().casefold()
