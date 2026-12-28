@@ -505,6 +505,7 @@ async def test_created_no_topic_and_created_false_absent_room() -> None:
         await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
         await until(pilot, lambda: any("That conversation already existed." in m for m in seen))
         await until(pilot, lambda: any("no topic id was returned" in m for m in seen))
+        await until(pilot, lambda: any("may be archived" in m for m in seen))
 
     # created: false with valid topic_id where group_id is absent after full refresh.
     server2 = ts.standard_server()
@@ -679,6 +680,72 @@ async def test_live_stream_reconciles_unconfirmed_create_after_skipped_row(
                 ),
             )
             assert isinstance(app.screen, ConfirmScreen)
+            assert app._unconfirmed_notice == ""
+        finally:
+            hold.set()
+
+
+async def test_unconfirmed_reconciliation_offers_late_room_on_subsequent_conditional_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(state, "RAIL_INTERVAL", 15.0)
+    monkeypatch.setattr(state, "RAIL_INTERVAL_LIVE", 120.0)
+    now = [1000.0]
+    monkeypatch.setattr(tui_app, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    hold = threading.Event()
+    server = ts.standard_server()
+    server.streams = [ts.StreamScript(frames=[ts.CURSOR_HEAD], hold=hold)]
+
+    def _timeout_before_commit(_body: dict[str, object]) -> dict[str, object]:
+        raise httpx.ReadTimeout("lost")
+
+    server.create_group_handler = _timeout_before_commit
+    app = tui_app.PepperApp(server.client())
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            await until(pilot, lambda: len(app.rooms) == 2 and app._stream_healthy)
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            app.screen.query_one("#room-name-input", Input).value = "Late"
+            await pilot.click("#room-create")
+
+            # First forced full refresh completes cleanly with no match yet:
+            # the check stays active with target_full relaxed to 0.
+            await until(
+                pilot,
+                lambda: (
+                    app._pending_create_check is not None
+                    and app._pending_create_check[2] == 0
+                    and not app._loops["rail"].busy
+                ),
+            )
+            delay = app._interval("rail")
+            assert delay == 15.0
+            assert not isinstance(app.screen, ConfirmScreen)
+
+            # Server finishes creating the room before the 60s deadline; next
+            # poll is conditional (update.full == 0).
+            server.rooms.append(
+                ts.room(
+                    "late-gid",
+                    "Late",
+                    [ts.topic("late-tid", "General", "2026-09-16T18:00:00+00:00")],
+                )
+            )
+            server.bump()
+            now[0] += delay
+            app._run("rail")
+
+            await until(
+                pilot,
+                lambda: (
+                    any(r.group_id == "late-gid" for r in app.rooms) and not app._loops["rail"].busy
+                ),
+            )
+            assert isinstance(app.screen, ConfirmScreen)
+            assert app._pending_create_check is None
             assert app._unconfirmed_notice == ""
         finally:
             hold.set()

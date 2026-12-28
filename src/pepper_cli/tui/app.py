@@ -1005,7 +1005,6 @@ class PepperApp(App[None]):
             return
         if groups.degraded or update.full < target_full or getattr(groups, "skipped", 0) > 0:
             return
-        self._pending_create_check = None
         folded_name = name.strip().casefold()
         matches = [
             r
@@ -1013,7 +1012,10 @@ class PepperApp(App[None]):
             if r.group_id not in snapshot_ids and r.display_name.strip().casefold() == folded_name
         ]
         if not matches:
+            if target_full:
+                self._pending_create_check = (snapshot_ids, name, 0, deadline)
             return
+        self._pending_create_check = None
         self._unconfirmed_notice = ""
         safe_name = sanitize_line(name)
         in_input_or_modal = isinstance(self.screen, ModalScreen) or self.focused is self.composer
@@ -3103,9 +3105,11 @@ class PepperApp(App[None]):
         if result.kind == "created_no_topic":
             if screen in self.screen_stack:
                 screen.request_close()
+            target = self._force_rail_refresh()
             resp = result.response
             if resp is not None and not resp.created:
                 self.notify("That conversation already existed.", markup=False)
+                self._pending_created_existing[resp.group_id] = target
             gid = sanitize_line(resp.group_id) if resp is not None else "unknown"
             self.notify(
                 f"Created {sanitize_line(name)!r} ({gid}), but no topic id was returned; "
@@ -3113,7 +3117,6 @@ class PepperApp(App[None]):
                 severity="warning",
                 markup=False,
             )
-            self._force_rail_refresh()
             return
         if result.kind == "created" and result.response is not None:
             resp = result.response
