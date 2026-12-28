@@ -421,7 +421,13 @@ def _windows_acl_principals_for_fd(fd: int) -> tuple[str, list[str]]:
 
 
 def _set_windows_dacl(path: Path, sddl: str) -> None:
-    """Replace ``path``'s DACL with the one described by ``sddl`` (SE_REVISION_1)."""
+    """Replace ``path``'s DACL with the one described by ``sddl`` (SE_REVISION_1).
+
+    The SDDL describes a full security descriptor; the DACL is written while
+    the owner is left untouched, so the object owner keeps its existing SID
+    and the DACL's owner ACE must name that same owner (the caller builds it
+    from the file's current owner).
+    """
     advapi32 = _configure_advapi32()
     advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         ctypes.c_wchar_p,
@@ -449,11 +455,11 @@ def _set_windows_dacl(path: Path, sddl: str) -> None:
             "ConvertStringSecurityDescriptorToSecurityDescriptorW failed",
         )
     try:
-        # SetNamedSecurityInfoW takes a DACL, not a security descriptor:
-        # extract the DACL the SDDL described before passing it.
-        # GetSecurityDescriptorDacl takes (securityDescriptor, daclPresent,
-        # dacl, daclDefaulted): the defaulted flag is an out parameter and
-        # must be present or the call reads past the end of the argument list.
+        # SetNamedSecurityInfoW takes a DACL, not a security descriptor: extract
+        # the DACL the SDDL described before passing it. GetSecurityDescriptorDacl
+        # takes (securityDescriptor, daclPresent, dacl, daclDefaulted): the
+        # defaulted flag is an out parameter and must be present or the call reads
+        # past the end of the argument list.
         advapi32.GetSecurityDescriptorDacl.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_int),
@@ -473,7 +479,8 @@ def _set_windows_dacl(path: Path, sddl: str) -> None:
             raise OSError(ctypes.get_last_error(), "GetSecurityDescriptorDacl failed")  # ty: ignore[missing-attribute]
         if not present.value:
             raise OSError("SDDL described no DACL")
-        # SE_FILE_OBJECT=1; DACL_SECURITY_INFORMATION=4.
+        # SE_FILE_OBJECT=1; DACL_SECURITY_INFORMATION=4. The DACL is replaced;
+        # the object owner is left as it was.
         error = advapi32.SetNamedSecurityInfoW(str(path), 1, 4, None, None, dacl, None)
         if error:
             raise OSError(error, "SetNamedSecurityInfoW failed")
