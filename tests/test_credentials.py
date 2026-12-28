@@ -927,8 +927,10 @@ def _local_free_function(kernel: _FakeKernel32):
     return LocalFree
 
 
-def _install_windows_mocks(monkeypatch) -> tuple[_FakeAdvapi32, _FakeKernel32]:
-    fake = _FakeAdvapi32()
+def _install_windows_mocks(
+    monkeypatch, fake: _FakeAdvapi32 | None = None
+) -> tuple[_FakeAdvapi32, _FakeKernel32]:
+    fake = fake if fake is not None else _FakeAdvapi32()
     kernel = _FakeKernel32(fake)
     # The real advapi32 exposes each API as a ctypes function that carries
     # .argtypes/.restype; the code assigns those. Build plain functions so
@@ -1032,3 +1034,91 @@ def test_save_on_windows_uses_the_fixed_four_argument_path(monkeypatch, tmp_home
         assert len(args) == 4, args
     # The written file must still round-trip.
     assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+
+
+def test_save_sets_a_protected_owner_and_system_dacl_on_the_temp_file(
+    monkeypatch, tmp_home: Path
+) -> None:
+    """save() applies a protected DACL granting only the owner and SYSTEM.
+
+    Trace of the temp file: save() writes credentials.toml.tmp, reads its
+    current owner, replaces the DACL with ``D:P(A;;FA;;;owner)(A;;FA;;;SYSTEM)``
+    using DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION so
+    inherited parent ACEs are blocked, verifies it, then atomically replaces
+    the temp file.
+    """
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert path.exists()
+    sddl_calls = [
+        c for c in fake.calls if c[0] == "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    ]
+    assert sddl_calls == [
+        (
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            (
+                "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FA;;;S-1-5-18)",
+                1,
+                sddl_calls[0][1][2],
+                None,
+            ),
+        )
+    ]
+    set_indices = [i for i, c in enumerate(fake.calls) if c[0] == "SetNamedSecurityInfoW"]
+    assert len(set_indices) == 1, fake.calls
+    set_args = fake.calls[set_indices[0]][1]
+    assert set_args[0].endswith(".tmp"), set_args[0]
+    assert set_args[1] == 1, set_args  # SE_FILE_OBJECT
+    # DACL_SECURITY_INFORMATION (0x4) | PROTECTED_DACL_SECURITY_INFORMATION (0x80000000)
+    assert set_args[2] == 0x80000004, set_args
+    # Verification must read the temp file ACL after SetNamedSecurityInfoW.
+    verify_indices = [
+        i
+        for i, c in enumerate(fake.calls)
+        if c[0] == "GetNamedSecurityInfoW" and c[1][0] == set_args[0]
+    ]
+    assert verify_indices and verify_indices[-1] > set_indices[0], fake.calls
+    # The final file must round-trip and load.
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+
+
+def test_save_blocks_inherited_aces_via_protected_dacl_flag(monkeypatch, tmp_home: Path) -> None:
+    """save() fails closed unless PROTECTED_DACL_SECURITY_INFORMATION is set."""
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    protected = False
+    orig_set_named = fake._set_named
+
+    def track_set_named(*args):
+        nonlocal protected
+        protected = bool(args[2] & 0x80000000)
+        return orig_set_named(*args)
+
+    monkeypatch.setattr(ctypes.windll.advapi32, "SetNamedSecurityInfoW", track_set_named)
+    monkeypatch.setattr(
+        credentials,
+        "_dacl_principals",
+        lambda _owner, _dacl: (
+            "S-1-5-21-1-2-3-1001",
+            ["S-1-5-21-1-2-3-1001", "S-1-5-18"]
+            if protected
+            else ["S-1-5-21-1-2-3-1001", "S-1-5-18", "S-1-5-32-545"],
+        ),
+    )
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert path.exists()
+    assert protected is True
+
+
+def test_acl_is_private_refuses_an_extra_principal() -> None:
+    """_acl_is_private refuses any ALLOW principal beyond owner and SYSTEM."""
+    owner = "S-1-5-21-1-2-3-1001"
+    # Owner + SYSTEM only: private.
+    assert credentials._acl_is_private(owner, [owner, "S-1-5-18"])
+    # An extra inherited group ACE: not private.
+    assert not credentials._acl_is_private(owner, [owner, "S-1-5-18", "S-1-5-32-545"])
+    # Missing the owner: not private.
+    assert not credentials._acl_is_private(owner, ["S-1-5-18"])
+    # Empty: not private (fails closed).
+    assert not credentials._acl_is_private(owner, [])

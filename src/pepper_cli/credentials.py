@@ -271,6 +271,10 @@ def is_blocking_directory(path: Path) -> bool:
 
 
 _SYSTEM_SID = "S-1-5-18"
+_SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x00000001
+_DACL_SECURITY_INFORMATION = 0x00000004
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 
 
 class _Acl(ctypes.Structure):
@@ -367,8 +371,8 @@ def _windows_acl_principals(path: Path) -> tuple[str, list[str]]:
     # SE_FILE_OBJECT=1; OWNER_SECURITY_INFORMATION(1) | DACL_SECURITY_INFORMATION(4).
     error = advapi32.GetNamedSecurityInfoW(
         str(path),
-        1,
-        1 | 4,
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
         ctypes.byref(owner),
         None,
         ctypes.byref(dacl),
@@ -404,8 +408,8 @@ def _windows_acl_principals_for_fd(fd: int) -> tuple[str, list[str]]:
     descriptor = ctypes.c_void_p()
     error = advapi32.GetSecurityInfo(
         ctypes.c_void_p(msvcrt.get_osfhandle(fd)),  # ty: ignore[missing-attribute]
-        1,
-        1 | 4,
+        _SE_FILE_OBJECT,
+        _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
         ctypes.byref(owner),
         None,
         ctypes.byref(dacl),
@@ -478,9 +482,17 @@ def _set_windows_dacl(path: Path, sddl: str) -> None:
             raise OSError(ctypes.get_last_error(), "GetSecurityDescriptorDacl failed")  # ty: ignore[missing-attribute]
         if not present.value:
             raise OSError("SDDL described no DACL")
-        # SE_FILE_OBJECT=1; DACL_SECURITY_INFORMATION=4. The DACL is replaced;
-        # the object owner is left as it was.
-        error = advapi32.SetNamedSecurityInfoW(str(path), 1, 4, None, None, dacl, None)
+        # PROTECTED_DACL_SECURITY_INFORMATION blocks inherited parent ACEs;
+        # without it SetNamedSecurityInfoW ignores D:P and re-inherits them.
+        error = advapi32.SetNamedSecurityInfoW(
+            str(path),
+            _SE_FILE_OBJECT,
+            _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            dacl,
+            None,
+        )
         if error:
             raise OSError(error, "SetNamedSecurityInfoW failed")
     finally:
