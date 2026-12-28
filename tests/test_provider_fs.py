@@ -222,6 +222,55 @@ def test_list_truncates_at_the_cap_and_says_so(notes: Path, monkeypatch) -> None
     assert "truncated" in text
 
 
+def test_list_cap_is_not_truncated_by_trailing_secret_files(tmp_path: Path, monkeypatch) -> None:
+    """Entries past the cap that are excluded secrets do not fake truncation.
+
+    VR-fe7c4622: the cap must apply to entries that would actually be shown,
+    so ordinary entries up to the cap return without a truncation warning and
+    a secret sorting after the cap is neither listed nor reported as one.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 3)
+    root = tmp_path / "root"
+    root.mkdir()
+    for i in range(3):
+        (root / f"a{i}.md").write_text("x")
+    (root / "server.key").write_text("secret key\n")  # sorts after the ordinary entries
+    text, is_error = FilesystemProvider([root]).call("fs_list", {})
+    assert not is_error
+    assert "truncated" not in text
+    assert "a0.md" in text and "a2.md" in text
+    assert "server.key" not in text
+
+
+def test_list_cap_drops_no_unshowable_notice_for_trailing_names(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-fe7c4622: unshowable names past the cap are still counted in the notice.
+
+    A directory at the cap whose later entry is unshowable must still report
+    the unshowable count rather than truncating early and dropping the notice.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("x")
+    (root / "b.md").write_text("x")
+    (root / "z.md").write_text("x")
+    # Treat the last entry as unshowable (as an undecodable name would be) and
+    # assert it is still counted in the notice rather than dropping it or
+    # mistaking the cap for truncation.
+    real_showable = provider_fs._showable
+    monkeypatch.setattr(
+        provider_fs,
+        "_showable",
+        lambda text: False if text == "z.md" else real_showable(text),
+    )
+    text, is_error = FilesystemProvider([root]).call("fs_list", {})
+    assert not is_error
+    assert "can't be shown" in text
+    assert "truncated" not in text
+
+
 def test_grep_stops_at_the_match_cap(notes: Path, monkeypatch) -> None:
     monkeypatch.setattr(provider_fs, "MAX_GREP_MATCHES", 2)
     (notes / "many.md").write_text("needle\n" * 10)
@@ -507,6 +556,58 @@ def test_entry_budget_stops_a_walk_of_unusable_entries_and_says_so(
     # orders the directory, and the search reports that it stopped early.
     assert pulled <= provider_fs.MAX_GREP_ENTRIES + 1, pulled
     assert "search incomplete" in text
+
+
+def test_grep_does_not_search_past_the_entry_cap(tmp_path: Path, monkeypatch) -> None:
+    """VR-2eb2c460: the walk never opens a file past the entry budget.
+
+    With MAX_GREP_ENTRIES = 2 and three matching files, the third must not be
+    opened or reported, and the search must say it stopped rather than
+    claiming every file was searched.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("a.md", "b.md", "c.md"):
+        (root / name).write_text("needle\n")
+    opened: list[str] = []
+    real_open = provider_fs._open_file
+
+    def counting_open(file_root, real, **kwargs):
+        opened.append(real.name)
+        return real_open(file_root, real, **kwargs)
+
+    monkeypatch.setattr(provider_fs, "_open_file", counting_open)
+    text, is_error = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not is_error
+    # At most the entry budget was searched; the third file is not opened.
+    assert len(opened) <= 2, opened
+    assert len({n for n in opened if n.endswith(".md")}) <= 2
+    assert "search incomplete" in text
+
+
+def test_grep_reaches_a_declared_root_beneath_a_secret_named_ancestor(
+    tmp_path: Path,
+) -> None:
+    """A scoped search descends a secret-named folder that holds a declared root.
+
+    VR-cfdcd8f8 narrower case: a declared root nested under a secret-named
+    ancestor that is not itself declared must still be reached by a scoped
+    grep on the outer root, while unrelated secret folders stay skipped.
+    """
+    workspace = tmp_path / "workspace"
+    secret_ancestor = workspace / ".ssh"
+    secret_ancestor.mkdir(parents=True)
+    declared = secret_ancestor / "config.d"
+    declared.mkdir()
+    (declared / "conf").write_text("Host nested\\n")
+    (workspace / "plain.md").write_text("Host outer\\n")
+    provider = FilesystemProvider([workspace, declared])
+
+    hits, err = provider.call("fs_grep", {"query": "Host", "path": "workspace"})
+    assert not err
+    assert "Host outer" in hits
+    assert "Host nested" in hits
 
 
 def test_entry_budget_counts_folders_and_stops_before_descending_past_it(

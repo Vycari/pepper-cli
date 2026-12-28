@@ -1275,6 +1275,17 @@ class FilesystemProvider:
         """
         return any(_is_within(real, root.path) and real == root.path for root in self._roots)
 
+    def _contains_declared_root(self, real: Path) -> bool:
+        """Whether a declared root sits somewhere under ``real``.
+
+        A secret-named folder that is not itself declared can still hold an
+        explicitly declared root deeper down (for example ``.ssh`` containing
+        the declared ``.ssh/config.d``). The walk must descend through such a
+        folder to reach that root, while still never descending into a secret
+        folder that holds no declared root.
+        """
+        return any(_is_within(root.path, real) and root.path != real for root in self._roots)
+
     def _refuse_secret(self, real: Path) -> None:
         """Refuse ``real`` if it names a secret file or sits under one."""
         if self._has_secret_part(real):
@@ -1320,9 +1331,6 @@ class FilesystemProvider:
         for name, _entry_is_dir in entries:
             if name in IGNORED_NAMES:
                 continue
-            if len(rows) >= MAX_LIST_ENTRIES:
-                truncated = True
-                break
             if not _showable(name):
                 unshowable += 1
                 continue
@@ -1354,6 +1362,14 @@ class FilesystemProvider:
             except PathRefused:
                 # Replaced by a link between the check and the stat: not
                 # listed, like any other entry outside the grant.
+                continue
+            # The cap is applied to entries that pass every filter and would
+            # be shown, so a cap is not mistaken for truncation when the
+            # entries past it are excluded secrets or unshowable names: those
+            # are counted and filtered first and must not set truncated. Only
+            # an entry that would actually be shown past the cap truncates.
+            if len(rows) >= MAX_LIST_ENTRIES:
+                truncated = True
                 continue
             shown = _display_name(name)
             if stat.S_ISDIR(info.st_mode):
@@ -1460,7 +1476,13 @@ class FilesystemProvider:
                             budget.exhausted = True
                             break
                         if entry.is_dir() and not entry.is_symlink():
-                            if self._is_declared_root((dirpath / entry.name).resolve(strict=False)):
+                            candidate = (dirpath / entry.name).resolve(strict=False)
+                            # Keep a secret-named folder when it is a declared
+                            # root or holds one, so a scoped search reaches the
+                            # roots nested beneath a secret-named ancestor.
+                            if self._is_declared_root(candidate) or self._contains_declared_root(
+                                candidate
+                            ):
                                 listing.append((entry.name, "dir"))
                             continue
                         continue
@@ -1468,11 +1490,14 @@ class FilesystemProvider:
                         kind = "link-dir" if entry.is_symlink() else "dir"
                     else:
                         kind = "file"
-                    listing.append((entry.name, kind))
+                    # Debit before appending so the walk never yields past the
+                    # entry cap: the entry that would exceed the budget is not
+                    # listed (and not searched), and marks the search exhausted.
                     budget.entries_left -= 1
                     if budget.entries_left < 0:
                         budget.exhausted = True
                         break
+                    listing.append((entry.name, kind))
         except OSError:
             budget.unreadable += 1
         return listing
