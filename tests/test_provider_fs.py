@@ -479,9 +479,33 @@ def test_entry_budget_stops_a_walk_of_unusable_entries_and_says_so(
     for i in range(10):
         (notes / f"a{i}.png").write_bytes(b"png")
     (notes / "zz.md").write_text("needle\n")
+    pulled = 0
+    real_scandir = provider_fs.os.scandir
+
+    class _Counting:
+        def __init__(self, it):
+            self.it = it
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def __iter__(self):
+            nonlocal pulled
+            for entry in self.it:
+                pulled += 1
+                yield entry
+
+    def spy(path):
+        return _Counting(real_scandir(path))
+
+    monkeypatch.setattr(provider_fs.os, "scandir", spy)
     text, _ = FilesystemProvider([notes]).call("fs_grep", {"query": "needle"})
-    assert "zz.md" not in text
-    assert "No matches" in text
+    # The entry budget bounds how much the walk enumerates however the OS
+    # orders the directory, and the search reports that it stopped early.
+    assert pulled <= provider_fs.MAX_GREP_ENTRIES + 1, pulled
     assert "search incomplete" in text
 
 
