@@ -751,6 +751,72 @@ async def test_unconfirmed_reconciliation_offers_late_room_on_subsequent_conditi
             hold.set()
 
 
+@pytest.mark.parametrize("with_topic", [False, True])
+async def test_retry_after_unconfirmed_excludes_confirmed_group_from_reconciliation(
+    with_topic: bool,
+) -> None:
+    server = ts.standard_server()
+    seen_calls = [0]
+
+    def _timeout_then_succeed(body: dict[str, object]) -> dict[str, object]:
+        seen_calls[0] += 1
+        if seen_calls[0] == 1:
+            raise httpx.ReadTimeout("lost")
+        server.rooms.append(
+            ts.room(
+                "trip-2",
+                str(body["name"]),
+                [ts.topic("trip-2-tid", "General", "2026-09-16T18:00:00+00:00")],
+            )
+        )
+        server.bump()
+        resp: dict[str, object] = {
+            "group_id": "trip-2",
+            "display_name": body["name"],
+            "created": True,
+        }
+        if with_topic:
+            resp["topic_id"] = "trip-2-tid"
+        return resp
+
+    server.create_group_handler = _timeout_then_succeed
+    app = tui_app.PepperApp(server.client())
+    seen = notices(app)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: len(app.rooms) == 2)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "Trip"
+        await pilot.click("#room-create")
+
+        await until(
+            pilot,
+            lambda: (
+                app._pending_create_check is not None
+                and app._pending_create_check[2] == 0
+                and not app._loops["rail"].busy
+            ),
+        )
+        assert not any(r.display_name == "Trip" for r in app.rooms)
+
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "Trip"
+        await pilot.click("#room-create")
+
+        await until(
+            pilot,
+            lambda: any(r.group_id == "trip-2" for r in app.rooms) and not app._loops["rail"].busy,
+        )
+        await pilot.pause()
+        assert not isinstance(app.screen, ConfirmScreen)
+        assert not any("appeared in the sidebar" in m for m in seen)
+        assert app._pending_create_check is not None
+        assert "trip-2" in app._pending_create_check[0]
+
+
 async def test_fail_fatal_before_new_room_screen_mounts() -> None:
     server = ts.standard_server()
     app = tui_app.PepperApp(server.client())

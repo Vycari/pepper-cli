@@ -3105,8 +3105,10 @@ class PepperApp(App[None]):
         if result.kind == "created_no_topic":
             if screen in self.screen_stack:
                 screen.request_close()
-            target = self._force_rail_refresh()
             resp = result.response
+            if resp is not None and self._pending_create_check is not None:
+                self._pending_create_check[0].add(resp.group_id)
+            target = self._force_rail_refresh()
             if resp is not None and not resp.created:
                 self.notify("That conversation already existed.", markup=False)
                 self._pending_created_existing[resp.group_id] = target
@@ -3122,6 +3124,8 @@ class PepperApp(App[None]):
             resp = result.response
             if screen in self.screen_stack:
                 screen.request_close()
+            if self._pending_create_check is not None:
+                self._pending_create_check[0].add(resp.group_id)
             target = self._force_rail_refresh()
             if not resp.created:
                 self.notify("That conversation already existed.", markup=False)
