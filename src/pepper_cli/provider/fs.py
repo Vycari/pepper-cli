@@ -96,6 +96,68 @@ IGNORED_NAMES = frozenset(
     }
 )
 
+#: Exact (lowercase) names that commonly hold secrets, excluded by default.
+#: This is a conservative safeguard on top of containment, not a substitute
+#: for it: a declared root is still the boundary, and files outside it are
+#: refused even when secret files are allowed. The list is deliberately
+#: bounded to well known credential files and folders. Template files such
+#: as ``.env.example`` are not secrets and stay readable (see
+#: :func:`_is_secret_name`). ``--allow-secret-files`` opts out of this
+#: exclusion for the whole invocation.
+SECRET_NAMES = frozenset(
+    {
+        ".env",
+        ".envrc",
+        ".git-credentials",
+        ".gnupg",
+        ".kube",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".aws",
+        ".ssh",
+        "credentials",
+        "credentials.json",
+    }
+)
+
+#: Suffixes (lowercase) that commonly mark private key or certificate
+#: material, excluded by default for the same reason as :data:`SECRET_NAMES`.
+SECRET_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx"})
+
+#: Final suffixes that mark a ``.env`` file as a template rather than a
+#: secret, so ``.env.example`` and friends stay readable by default.
+_ENV_TEMPLATE_SUFFIXES = frozenset({"example", "sample", "template", "dist"})
+
+#: Private key file name prefixes, excluding the public half (``.pub``).
+_PRIVATE_KEY_PREFIXES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
+
+
+def _is_secret_name(name: str) -> bool:
+    """Whether one path component looks like it holds a secret.
+
+    The comparison is lowercase, so ``.ENV`` and ``CERT.PEM`` are caught as
+    well as their usual spellings. ``.env`` and ``.env.*`` are secrets
+    unless the final suffix marks a template (``example``, ``sample``,
+    ``template`` or ``dist``). Public key halves (``id_rsa.pub``) are not
+    secrets.
+    """
+    lowered = name.lower()
+    if lowered in SECRET_NAMES:
+        return True
+    if lowered == ".env":
+        return True
+    if lowered.startswith(".env."):
+        final_suffix = lowered.rsplit(".", 1)[-1]
+        if final_suffix not in _ENV_TEMPLATE_SUFFIXES:
+            return True
+    if any(lowered.endswith(suffix) for suffix in SECRET_SUFFIXES):
+        return True
+    return any(
+        lowered.startswith(prefix) for prefix in _PRIVATE_KEY_PREFIXES
+    ) and not lowered.endswith(".pub")
+
+
 #: Suffixes treated as binary without reading them. The NUL-byte sniff below
 #: is the real test; this is the cheap one that avoids opening a 2 GB video
 #: to discover it is a video.
@@ -830,7 +892,10 @@ class _GrepBudget:
 class FilesystemProvider:
     """The three tools, bound to the roots one CLI invocation declared."""
 
-    def __init__(self, roots: Sequence[str | os.PathLike[str]]) -> None:
+    def __init__(
+        self, roots: Sequence[str | os.PathLike[str]], *, allow_secret_files: bool = False
+    ) -> None:
+        self._allow_secret_files = allow_secret_files
         resolved: list[_ResolvedRoot] = []
         seen: set[Path] = set()
         for raw in roots:
@@ -1161,6 +1226,26 @@ class FilesystemProvider:
                 return root.path
         raise PathRefused(_OUTSIDE)
 
+    def _has_secret_part(self, real: Path) -> bool:
+        """Whether any component of ``real`` below its root is a secret name.
+
+        Only parts below the declared root count, so a root that is itself
+        a folder named ``.ssh`` is not refused for its own name. Skipped
+        entirely when secret files are allowed.
+        """
+        if self._allow_secret_files:
+            return False
+        rel = real.relative_to(self._root_for(real))
+        return any(_is_secret_name(part) for part in rel.parts)
+
+    def _refuse_secret(self, real: Path) -> None:
+        """Refuse ``real`` if it names a secret file or sits under one."""
+        if self._has_secret_part(real):
+            raise PathRefused(
+                "That path looks like it holds a secret, so it is excluded by default. "
+                "Pass --allow-secret-files to include secret files."
+            )
+
     def _label_for(self, path: Path) -> str:
         """``root-name/relative/path`` — how a result names a file.
 
@@ -1187,6 +1272,7 @@ class FilesystemProvider:
             names = "\n".join(f"{_display_name(_label_text(r.label))}/" for r in self._roots)
             return f"Shared folders:\n{names}"
         target = self._resolve(relative) if relative else self._roots[0].path
+        self._refuse_secret(target)
         if not target.is_dir():
             raise PathRefused("That isn't a folder.")
         root = self._root_for(target)
@@ -1196,6 +1282,8 @@ class FilesystemProvider:
         entries = sorted(_scan_dir(root, target), key=lambda e: (not e[1], e[0].lower()))
         for name, _is_dir in entries:
             if name in IGNORED_NAMES:
+                continue
+            if not self._allow_secret_files and _is_secret_name(name):
                 continue
             if not _showable(name):
                 unshowable += 1
@@ -1210,7 +1298,7 @@ class FilesystemProvider:
             # the size then comes from the object the checked name still
             # points at, not from a second lookup by pathname.
             real = self._contained(target / name)
-            if real is None:
+            if real is None or self._has_secret_part(real):
                 continue
             try:
                 info = _lstat_within(self._root_for(real), real)
@@ -1246,6 +1334,7 @@ class FilesystemProvider:
         if not relative:
             raise PathRefused("Which file? `path` is required.")
         target = self._resolve(relative)
+        self._refuse_secret(target)
         with _open_file(self._root_for(target), target) as fh:
             if _is_binary(fh, target):
                 raise PathRefused("That file is binary — there's no text to read.")
@@ -1293,22 +1382,24 @@ class FilesystemProvider:
             descend = {name for name, kind in listing if kind == "dir"}
             pending.extend(dirpath / d for d in reversed(subdirs) if d in descend)
 
-    @staticmethod
-    def _read_dir(dirpath: Path, budget: _GrepBudget) -> list[tuple[str, str]]:
+    def _read_dir(self, dirpath: Path, budget: _GrepBudget) -> list[tuple[str, str]]:
         """At most ``entries_left + 1`` ``(name, kind)`` pairs from ``dirpath``.
 
         ``kind`` is ``"dir"``, ``"link-dir"`` (a symlinked folder, never
         descended) or ``"file"``. Ignored names are dropped as they are read
         and cost nothing; there are only a handful of them, so they cannot
-        stretch the read. The extra entry past the allowance is what tells a
-        folder that fits from one that was cut. A listing that fails part way
-        keeps what it read and counts the folder as unreadable.
+        stretch the read. Secret names are dropped the same way unless
+        secret files are allowed. The extra entry past the allowance is what
+        tells a folder that fits from one that was cut. A listing that fails
+        part way keeps what it read and counts the folder as unreadable.
         """
         listing: list[tuple[str, str]] = []
         try:
             with os.scandir(dirpath) as it:
                 for entry in it:
                     if entry.name in IGNORED_NAMES:
+                        continue
+                    if not self._allow_secret_files and _is_secret_name(entry.name):
                         continue
                     if entry.is_dir():
                         kind = "link-dir" if entry.is_symlink() else "dir"
@@ -1402,6 +1493,7 @@ class FilesystemProvider:
             raise PathRefused("What should I search for? `query` is required.")
         if relative:
             start = self._resolve(relative)
+            self._refuse_secret(start)
             if not start.is_dir():
                 raise PathRefused("That isn't a folder.")
             starts: tuple[Path, ...] = (start,)
@@ -1426,6 +1518,11 @@ class FilesystemProvider:
             # would otherwise return content the user never granted.
             real = self._contained(candidate)
             if real is None or real.suffix.lower() in BINARY_SUFFIXES:
+                continue
+            # A symlinked file with an innocent name can still resolve to a
+            # secret file inside the root, so the candidate is judged on its
+            # resolved parts below the root, not only on the name walked to.
+            if self._has_secret_part(real):
                 continue
             label = self._label_for(real)
             if not _showable(label):
@@ -1557,6 +1654,8 @@ __all__ = [
     "MAX_PATH_CHARS",
     "MAX_QUERY_CHARS",
     "MAX_READ_BYTES",
+    "SECRET_NAMES",
+    "SECRET_SUFFIXES",
     "FilesystemProvider",
     "PathRefused",
 ]

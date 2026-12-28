@@ -55,7 +55,9 @@ credentials from this machine when you're done with it.
 - **Let Pepper read files on this machine:** add `--root PATH` to `pepper chat`
   (or `pepper tui`, or `pepper run`) and Pepper can read the files under that
   folder for this session only. It can only read them, never change them, and
-  nothing outside the folders you name is reachable. Repeat `--root` for more
+  nothing outside the folders you name is reachable. Files that look like
+  secrets, such as `.env` files or private keys, are left out unless you also
+  pass `--allow-secret-files`. Repeat `--root` for more
   than one folder. A search that has to stop early, in a very large folder or a
   very large file, says so rather than reporting that nothing was found.
 - **Save a prompt as a script:** `pepper run FILE` sends the file's text as one

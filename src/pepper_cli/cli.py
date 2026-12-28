@@ -1004,6 +1004,12 @@ def _build_parser(
             "Read-only; the search runs here and only matches are sent."
         ),
     )
+    p_tui.add_argument(
+        "--allow-secret-files",
+        action="store_true",
+        dest="allow_secret_files",
+        help="Include secret files (for example .env or private keys), excluded by default.",
+    )
     p_tui.set_defaults(handler=cmd_tui)
 
     p_chat = sub.add_parser(
@@ -1038,6 +1044,12 @@ def _build_parser(
             "Let this turn read files under PATH on this machine (repeatable). "
             "Read-only; the search runs here and only matches are sent."
         ),
+    )
+    p_chat.add_argument(
+        "--allow-secret-files",
+        action="store_true",
+        dest="allow_secret_files",
+        help="Include secret files (for example .env or private keys), excluded by default.",
     )
     p_chat.set_defaults(handler=cmd_chat)
     p_chat.add_argument(
@@ -3903,7 +3915,10 @@ def cmd_tui(args: argparse.Namespace) -> int:
     if creds is None:
         return 1
     try:
-        provider = _build_provider(getattr(args, "root", None))
+        provider = _build_provider(
+            getattr(args, "root", None),
+            allow_secret_files=getattr(args, "allow_secret_files", False),
+        )
     except provider_fs.PathRefused as exc:
         _emit_error(None, "usage", f"--root: {exc}")
         return 2
@@ -3939,7 +3954,10 @@ def cmd_chat(args: argparse.Namespace) -> int:
     if creds is None:
         return 1
     try:
-        provider = _build_provider(getattr(args, "root", None))
+        provider = _build_provider(
+            getattr(args, "root", None),
+            allow_secret_files=getattr(args, "allow_secret_files", False),
+        )
     except provider_fs.PathRefused as exc:
         _emit_error(error_args, "usage", f"--root: {exc}")
         return 2
@@ -4008,7 +4026,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         _emit_error(args, "usage", f"{args.file}: {exc}")
         return 2
     try:
-        provider = _build_provider(args.root)
+        provider = _build_provider(
+            args.root, allow_secret_files=getattr(args, "allow_secret_files", False)
+        )
     except provider_fs.PathRefused as exc:
         _emit_error(args, "usage", f"--root: {exc}")
         return 2
@@ -4018,7 +4038,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     return _send_one_shot(args, creds, provider, message)
 
 
-def _build_provider(roots: list[str] | None) -> provider_fs.FilesystemProvider | None:
+def _build_provider(
+    roots: list[str] | None, allow_secret_files: bool = False
+) -> provider_fs.FilesystemProvider | None:
     """The filesystem provider for this invocation, or ``None``.
 
     ``None`` is the whole no-``--root`` contract: no manifest is sent, the
@@ -4027,7 +4049,7 @@ def _build_provider(roots: list[str] | None) -> provider_fs.FilesystemProvider |
     """
     if not roots:
         return None
-    return provider_fs.FilesystemProvider(roots)
+    return provider_fs.FilesystemProvider(roots, allow_secret_files=allow_secret_files)
 
 
 #: Static slash commands the REPL recognizes regardless of skill
@@ -12092,6 +12114,12 @@ def _add_run_arguments(p_run: argparse.ArgumentParser) -> None:
             "Let this turn read files under PATH on this machine (repeatable). "
             "Read-only; the search runs here and only matches are sent."
         ),
+    )
+    p_run.add_argument(
+        "--allow-secret-files",
+        action="store_true",
+        dest="allow_secret_files",
+        help="Include secret files (for example .env or private keys), excluded by default.",
     )
     p_run.add_argument(
         "--json",
