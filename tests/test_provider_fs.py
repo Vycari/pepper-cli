@@ -530,10 +530,10 @@ def test_files_that_fail_to_open_do_not_spend_the_file_budget(notes: Path, monke
     (notes / "zz.md").write_text("needle here\n")
     real_open_file = provider_fs._open_file
 
-    def refuse_locked(root: Path, real: Path):
+    def refuse_locked(root: Path, real: Path, **kwargs):
         if "locked" in real.name:
             raise PermissionError(13, "Permission denied")
-        return real_open_file(root, real)
+        return real_open_file(root, real, **kwargs)
 
     monkeypatch.setattr(provider_fs, "_open_file", refuse_locked)
     text, _ = FilesystemProvider([notes]).call("fs_grep", {"query": "needle"})
@@ -551,10 +551,10 @@ def test_a_clean_miss_is_not_claimed_when_a_file_could_not_be_opened(
     (notes / "locked.md").write_text("needle\n")
     real_open_file = provider_fs._open_file
 
-    def refuse_locked(root: Path, real: Path):
+    def refuse_locked(root: Path, real: Path, **kwargs):
         if real.name == "locked.md":
             raise PermissionError(13, "Permission denied")
-        return real_open_file(root, real)
+        return real_open_file(root, real, **kwargs)
 
     monkeypatch.setattr(provider_fs, "_open_file", refuse_locked)
     text, is_error = FilesystemProvider([notes]).call("fs_grep", {"query": "needle"})

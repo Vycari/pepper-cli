@@ -29,7 +29,7 @@ import re
 import stat
 import sys
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import IO, Any
@@ -178,6 +178,10 @@ _SNIFF_BYTES = 8_000
 
 
 _OUTSIDE = "That path isn't inside the folder you shared, or doesn't exist."
+_SECRET_REFUSAL = (
+    "That path looks like it holds a secret, so it is excluded by default. "
+    "Pass --allow-secret-files to include secret files."
+)
 
 #: ``errno`` values an ``O_NOFOLLOW`` walk raises when a component that was a
 #: plain directory or file at check time is, by open time, a symlink, a
@@ -233,19 +237,25 @@ def _scan_fd(fd: int) -> list[tuple[str, bool]]:
         return [(e.name, e.is_dir()) for e in it]
 
 
-def _require_within(root: Path, fd: int) -> None:
+def _require_within(
+    root: Path, fd: int, *, secret_check: Callable[[Path], bool] | None = None
+) -> None:
     """Refuse unless the object open on ``fd`` lives inside ``root``.
 
     The check is on the handle, so swapping a name to point outside and back
     again around the open changes nothing: whatever was opened is what is
     judged. Where the handle cannot be located, refuse rather than fall back
-    to a pathname check that a swap can race.
+    to a pathname check that a swap can race. ``secret_check``, when given,
+    also refuses when the opened object's final path names a secret, so a
+    swap to an in-root secret file cannot slip past a pathname check.
     """
     where = _final_path(fd)
     if where is None:
         raise PathRefused(_NO_GUARANTEE)
     if not _is_within(where, root):
         raise PathRefused(_OUTSIDE)
+    if secret_check is not None and secret_check(where):
+        raise PathRefused(_SECRET_REFUSAL)
 
 
 def _read_capped_info(fh: IO[bytes]) -> tuple[str, bool]:
@@ -320,7 +330,9 @@ def _race_refusal(exc: OSError) -> PathRefused | None:
     return PathRefused(_OUTSIDE) if exc.errno in _RACE_ERRNOS else None
 
 
-def _open_file(root: Path, real: Path) -> IO[bytes]:
+def _open_file(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> IO[bytes]:
     """``real`` (resolved, inside ``root``) opened for reading, bound to what was opened.
 
     The file is opened ``O_NOFOLLOW | O_NONBLOCK`` relative to a descriptor for
@@ -332,7 +344,7 @@ def _open_file(root: Path, real: Path) -> IO[bytes]:
     """
     try:
         if not _HAS_DIRFD:
-            return _open_file_by_path(root, real)
+            return _open_file_by_path(root, real, secret_check=secret_check)
         parts = real.relative_to(root).parts
         parent = _open_dir_fd(root, parts[:-1])
         try:
@@ -361,25 +373,29 @@ def _wrap_regular(fd: int) -> IO[bytes]:
         raise
 
 
-def _open_file_by_path(root: Path, real: Path) -> IO[bytes]:
+def _open_file_by_path(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> IO[bytes]:
     # Opening a directory by path raises PermissionError on Windows, which
     # would read as "permission denied"; say "not a file" on every platform.
     if real.is_dir():
         raise PathRefused("That isn't a readable file.")
     fd = os.open(real, os.O_RDONLY | _O_BINARY | _O_NONBLOCK | _O_CLOEXEC)
     try:
-        _require_within(root, fd)
+        _require_within(root, fd, secret_check=secret_check)
     except BaseException:
         os.close(fd)
         raise
     return _wrap_regular(fd)
 
 
-def _lstat_within(root: Path, real: Path) -> os.stat_result:
+def _lstat_within(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> os.stat_result:
     """``lstat`` of ``real`` through its parent's descriptor; a symlink is a race."""
     try:
         if not _HAS_DIRFD:
-            return _stat_by_handle(root, real)
+            return _stat_by_handle(root, real, secret_check=secret_check)
         parts = real.relative_to(root).parts
         parent = _open_dir_fd(root, parts[:-1])
         try:
@@ -396,7 +412,9 @@ def _lstat_within(root: Path, real: Path) -> os.stat_result:
     return result
 
 
-def _stat_by_handle(root: Path, real: Path) -> os.stat_result:
+def _stat_by_handle(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> os.stat_result:
     """The no-``dir_fd`` stat: open ``real``, check where the handle lives, ``fstat`` it.
 
     The open follows links, so the stat describes what the name points at, and
@@ -404,13 +422,15 @@ def _stat_by_handle(root: Path, real: Path) -> os.stat_result:
     """
     fd = _open_for_check(real, directory=False)
     try:
-        _require_within(root, fd)
+        _require_within(root, fd, secret_check=secret_check)
         return os.fstat(fd)
     finally:
         os.close(fd)
 
 
-def _scan_dir(root: Path, real: Path) -> list[tuple[str, bool]]:
+def _scan_dir(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> list[tuple[str, bool]]:
     """``(name, is_dir)`` for ``real`` (resolved, inside ``root``), read through a descriptor.
 
     ``is_dir`` is read while the descriptor is open: a ``DirEntry`` from a
@@ -430,7 +450,7 @@ def _scan_dir(root: Path, real: Path) -> list[tuple[str, bool]]:
         raise
     try:
         if not _HAS_DIRFD:
-            _require_within(root, fd)
+            _require_within(root, fd, secret_check=secret_check)
         return _scan_fd(fd)
     finally:
         os.close(fd)
@@ -1230,21 +1250,24 @@ class FilesystemProvider:
         """Whether any component of ``real`` below its root is a secret name.
 
         Only parts below the declared root count, so a root that is itself
-        a folder named ``.ssh`` is not refused for its own name. Skipped
-        entirely when secret files are allowed.
+        a folder named ``.ssh`` is not refused for its own name. The most
+        specific matching root wins: an inner declared root nested inside
+        an outer one is judged from the inner root, whatever their order.
+        Skipped entirely when secret files are allowed.
         """
         if self._allow_secret_files:
             return False
-        rel = real.relative_to(self._root_for(real))
+        matching = [r for r in self._roots if _is_within(real, r.path)]
+        if not matching:
+            raise PathRefused(_OUTSIDE)
+        root = max(matching, key=lambda r: len(r.path.parts))
+        rel = real.relative_to(root.path)
         return any(_is_secret_name(part) for part in rel.parts)
 
     def _refuse_secret(self, real: Path) -> None:
         """Refuse ``real`` if it names a secret file or sits under one."""
         if self._has_secret_part(real):
-            raise PathRefused(
-                "That path looks like it holds a secret, so it is excluded by default. "
-                "Pass --allow-secret-files to include secret files."
-            )
+            raise PathRefused(_SECRET_REFUSAL)
 
     def _label_for(self, path: Path) -> str:
         """``root-name/relative/path`` — how a result names a file.
@@ -1279,7 +1302,10 @@ class FilesystemProvider:
         rows: list[str] = []
         truncated = False
         unshowable = 0
-        entries = sorted(_scan_dir(root, target), key=lambda e: (not e[1], e[0].lower()))
+        entries = sorted(
+            _scan_dir(root, target, secret_check=self._has_secret_part),
+            key=lambda e: (not e[1], e[0].lower()),
+        )
         for name, _is_dir in entries:
             if name in IGNORED_NAMES:
                 continue
@@ -1301,7 +1327,7 @@ class FilesystemProvider:
             if real is None or self._has_secret_part(real):
                 continue
             try:
-                info = _lstat_within(self._root_for(real), real)
+                info = _lstat_within(self._root_for(real), real, secret_check=self._has_secret_part)
             except PathRefused:
                 # Replaced by a link between the check and the stat: not
                 # listed, like any other entry outside the grant.
@@ -1335,7 +1361,7 @@ class FilesystemProvider:
             raise PathRefused("Which file? `path` is required.")
         target = self._resolve(relative)
         self._refuse_secret(target)
-        with _open_file(self._root_for(target), target) as fh:
+        with _open_file(self._root_for(target), target, secret_check=self._has_secret_part) as fh:
             if _is_binary(fh, target):
                 raise PathRefused("That file is binary — there's no text to read.")
             text = _read_capped(fh)
@@ -1388,18 +1414,26 @@ class FilesystemProvider:
         ``kind`` is ``"dir"``, ``"link-dir"`` (a symlinked folder, never
         descended) or ``"file"``. Ignored names are dropped as they are read
         and cost nothing; there are only a handful of them, so they cannot
-        stretch the read. Secret names are dropped the same way unless
-        secret files are allowed. The extra entry past the allowance is what
-        tells a folder that fits from one that was cut. A listing that fails
-        part way keeps what it read and counts the folder as unreadable.
+        stretch the read. Secret names match unbounded patterns (every
+        ``*.pem`` in a folder, say), so skipped secret entries count toward
+        the same allowance and stop the read, marking the search exhausted,
+        unless secret files are allowed. The extra entry past the allowance
+        is what tells a folder that fits from one that was cut. A listing
+        that fails part way keeps what it read and counts the folder as
+        unreadable.
         """
         listing: list[tuple[str, str]] = []
+        secret_skipped = 0
         try:
             with os.scandir(dirpath) as it:
                 for entry in it:
                     if entry.name in IGNORED_NAMES:
                         continue
                     if not self._allow_secret_files and _is_secret_name(entry.name):
+                        secret_skipped += 1
+                        if len(listing) + secret_skipped > budget.entries_left:
+                            budget.exhausted = True
+                            break
                         continue
                     if entry.is_dir():
                         kind = "link-dir" if entry.is_symlink() else "dir"
@@ -1534,7 +1568,7 @@ class FilesystemProvider:
                 budget.exhausted = True
                 break
             try:
-                fh = _open_file(self._root_for(real), real)
+                fh = _open_file(self._root_for(real), real, secret_check=self._has_secret_part)
             except (OSError, PathRefused):
                 # One unreadable, non-regular or just-replaced file does not
                 # fail a search over a folder, and costs nothing against the

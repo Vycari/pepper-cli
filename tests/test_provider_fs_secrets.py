@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
-from pepper_cli import cli
+from pepper_cli import cli, credentials, tui
+from pepper_cli.provider import fs as provider_fs
 from pepper_cli.provider.fs import FilesystemProvider, _is_secret_name
+from pepper_cli.secret import SecretStr
 
 
 @pytest.fixture
@@ -232,3 +235,193 @@ def test_build_provider_threads_allow_secret_files(notes: Path) -> None:
     text, err = opted_in.call("fs_read", {"path": ".env"})
     assert not err
     assert "topsecret" in text
+
+
+def test_nested_declared_secret_named_root_is_accessible(tmp_path: Path) -> None:
+    """An explicitly declared inner root counts in its own right, whatever the order."""
+    workspace = tmp_path / "workspace"
+    inner = workspace / ".ssh"
+    inner.mkdir(parents=True)
+    (inner / "config").write_text("Host prod\n")
+    (inner / "id_rsa").write_text("PRIVATE KEY\n")
+    provider = FilesystemProvider([workspace, inner])
+
+    body, err = provider.call("fs_read", {"path": ".ssh/config"})
+    assert not err
+    assert "Host prod" in body
+
+    listing, list_err = provider.call("fs_list", {"path": ".ssh"})
+    assert not list_err
+    assert "config" in listing
+    assert "id_rsa" not in listing
+
+    hits, grep_err = provider.call("fs_grep", {"query": "Host"})
+    assert not grep_err
+    assert "Host prod" in hits
+
+    key_body, key_err = provider.call("fs_read", {"path": ".ssh/id_rsa"})
+    assert key_err
+    assert "PRIVATE KEY" not in key_body
+
+
+def test_many_secret_named_files_do_not_unbound_grep_enumeration(notes: Path, monkeypatch) -> None:
+    """Secret-skipped entries count toward the grep entry budget."""
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 10)
+    pulled = 0
+
+    class _SecretListing:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            return None
+
+        def __iter__(self):
+            nonlocal pulled
+            for i in range(1_000_000):
+                pulled += 1
+                yield _FakeEntry(f"cert-{i:07}.pem")
+
+    monkeypatch.setattr(provider_fs.os, "scandir", lambda _path: _SecretListing())
+    text, _ = FilesystemProvider([notes]).call("fs_grep", {"query": "needle"})
+    assert pulled <= 25
+    assert "search incomplete" in text
+
+
+class _FakeEntry:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def is_dir(self) -> bool:
+        return False
+
+    def is_symlink(self) -> bool:
+        return False
+
+
+_HAS_PROC_FD = Path("/proc/self/fd").is_dir()
+
+
+@pytest.fixture
+def path_fallback(monkeypatch) -> None:
+    """The Windows shape on Linux: no dir_fd, handle located via /proc."""
+    if not _HAS_PROC_FD:
+        pytest.skip("needs /proc/self/fd to stand in for GetFinalPathNameByHandleW")
+    monkeypatch.setattr(provider_fs, "_HAS_DIRFD", False)
+    monkeypatch.setattr(
+        provider_fs, "_final_path", lambda fd: Path(os.readlink(f"/proc/self/fd/{fd}"))
+    )
+
+
+@pytest.mark.usefixtures("path_fallback")
+def test_symlink_swap_to_secret_file_is_refused_on_open(tmp_path: Path, monkeypatch) -> None:
+    """A swap to an in-root secret file after pathname checks must not leak."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "plan.md").write_text("ordinary\n")
+    (root / ".env").write_text("TOKEN=topsecret\n")
+    provider = FilesystemProvider([root])
+    resolved = (root / "plan.md").resolve()
+
+    def swapping_resolve(_relative):
+        link = root / "plan.md"
+        link.unlink()
+        link.symlink_to(root / ".env")
+        return resolved
+
+    monkeypatch.setattr(provider, "_resolve", swapping_resolve)
+    text, err = provider.call("fs_read", {"path": "plan.md"})
+    assert err
+    assert "topsecret" not in text
+
+
+@pytest.mark.usefixtures("path_fallback")
+def test_symlink_swap_to_secret_file_is_not_stated_in_listings(tmp_path: Path, monkeypatch) -> None:
+    """A swapped-in secret target must not publish its size under an innocent name."""
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "plan.md").write_text("ordinary\n")
+    (root / ".env").write_text("TOKEN=topsecret\n")
+    provider = FilesystemProvider([root])
+    real_contained = provider._contained
+
+    def swapping_contained(candidate):
+        real = real_contained(candidate)
+        if real is not None and candidate.name == "plan.md":
+            link = root / "plan.md"
+            link.unlink()
+            link.symlink_to(root / ".env")
+        return real
+
+    monkeypatch.setattr(provider, "_contained", swapping_contained)
+    listing, err = provider.call("fs_list", {})
+    assert not err
+    assert "plan.md" not in listing
+
+
+def test_cmd_chat_forwards_allow_secret_files(notes: Path, monkeypatch) -> None:
+    seen: dict[str, object] = {}
+
+    class _Api:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+    monkeypatch.setattr(
+        cli,
+        "_load_or_error",
+        lambda *_: credentials.Credentials(server_url="http://test", token=SecretStr("t")),
+    )
+    monkeypatch.setattr(cli.api_client, "ApiClient", lambda **kw: _Api())
+    monkeypatch.setattr(
+        cli,
+        "_stream_one_turn",
+        lambda api, message, *, provider, trace, json_args=None: (
+            seen.update(provider=provider) or True
+        ),
+    )
+    args = cli._build_parser()[0].parse_args(
+        ["chat", "--root", str(notes), "--allow-secret-files", "hello"]
+    )
+    assert cli.cmd_chat(args) == 0
+    body, err = seen["provider"].call("fs_read", {"path": ".env"})  # type: ignore[attr-defined]
+    assert not err
+    assert "topsecret" in body
+
+
+def test_cmd_tui_forwards_allow_secret_files(notes: Path, monkeypatch) -> None:
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(
+        cli,
+        "_load_or_error",
+        lambda *_: credentials.Credentials(server_url="http://test", token=SecretStr("t")),
+    )
+    monkeypatch.setattr(tui, "run", lambda **kw: seen.update(kw) or 0)
+    assert cli.main(["tui", "--root", str(notes), "--allow-secret-files"]) == 0
+    body, err = seen["provider"].call("fs_read", {"path": ".env"})  # type: ignore[attr-defined]
+    assert not err
+    assert "topsecret" in body
+
+
+def test_cmd_run_forwards_allow_secret_files(notes: Path, tmp_path: Path, monkeypatch) -> None:
+    seen: dict[str, object] = {}
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("look\n")
+    monkeypatch.setattr(
+        cli,
+        "_load_or_error",
+        lambda *_: credentials.Credentials(server_url="http://test", token=SecretStr("t")),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_send_one_shot",
+        lambda args, creds, provider, message: seen.update(provider=provider) or 0,
+    )
+    assert cli.main(["run", str(prompt), "--root", str(notes), "--allow-secret-files"]) == 0
+    body, err = seen["provider"].call("fs_read", {"path": ".env"})  # type: ignore[attr-defined]
+    assert not err
+    assert "topsecret" in body
