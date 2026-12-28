@@ -310,7 +310,7 @@ def _sid_string(sid_ptr: int) -> str:
     try:
         return text.value or ""
     finally:
-        advapi32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+        _local_free(ctypes.cast(text, ctypes.c_void_p).value or 0)
 
 
 def _dacl_principals(owner_ptr: int, dacl_ptr: int) -> tuple[str, list[str]]:
@@ -337,10 +337,14 @@ def _dacl_principals(owner_ptr: int, dacl_ptr: int) -> tuple[str, list[str]]:
 
 
 def _configure_advapi32() -> Any:
-    advapi32 = ctypes.windll.advapi32  # ty: ignore[missing-attribute]
-    advapi32.LocalFree.argtypes = [ctypes.c_void_p]
-    advapi32.LocalFree.restype = ctypes.c_void_p
-    return advapi32
+    return ctypes.windll.advapi32  # ty: ignore[missing-attribute]
+
+
+def _local_free(pointer: int) -> None:
+    kernel32 = ctypes.windll.kernel32  # ty: ignore[missing-attribute]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.LocalFree(ctypes.c_void_p(pointer))
 
 
 def _windows_acl_principals(path: Path) -> tuple[str, list[str]]:
@@ -376,7 +380,7 @@ def _windows_acl_principals(path: Path) -> tuple[str, list[str]]:
     try:
         return _dacl_principals(owner.value or 0, dacl.value or 0)
     finally:
-        advapi32.LocalFree(descriptor)
+        _local_free(descriptor.value or 0)
 
 
 def _windows_acl_principals_for_fd(fd: int) -> tuple[str, list[str]]:
@@ -413,7 +417,7 @@ def _windows_acl_principals_for_fd(fd: int) -> tuple[str, list[str]]:
     try:
         return _dacl_principals(owner.value or 0, dacl.value or 0)
     finally:
-        advapi32.LocalFree(descriptor)
+        _local_free(descriptor.value or 0)
 
 
 def _set_windows_dacl(path: Path, sddl: str) -> None:
@@ -466,7 +470,7 @@ def _set_windows_dacl(path: Path, sddl: str) -> None:
         if error:
             raise OSError(error, "SetNamedSecurityInfoW failed")
     finally:
-        advapi32.LocalFree(descriptor)
+        _local_free(descriptor.value or 0)
 
 
 def _require_private_windows_acl(path: Path, fd: int | None = None) -> None:
