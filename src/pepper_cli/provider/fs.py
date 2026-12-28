@@ -1365,29 +1365,31 @@ class FilesystemProvider:
             # so truncated) from a plain secret (not shown), and a permission
             # error on that probe skips it rather than aborting the listing.
             if len(rows) >= MAX_LIST_ENTRIES:
-                # Past the cap, decide whether this leftover would still be
-                # shown: dropping a declared secret-named root or truncating on
-                # a hidden symlink would both be wrong. A non-secret name that
-                # is not a refused symlink would be shown; a secret-named
-                # leftover counts only when it is a declared root. Probes are
-                # guarded so a permission error skips the entry instead of
-                # aborting the capped listing.
+                # Once truncation is established, only keep counting unshowable
+                # names; do not probe any further entries on disk.
+                if truncated:
+                    continue
                 if self._allow_secret_files:
                     truncated = True
                     continue
-                if not _is_secret_name(name):
+                if _is_secret_name(name):
+                    # A secret-named entry can only be shown if it is an
+                    # explicitly declared root; skip probing altogether when no
+                    # declared root has a secret-looking name.
+                    if not any(_is_secret_name(r.path.name) for r in self._roots):
+                        continue
                     try:
                         probe = self._contained(target / name)
                     except OSError:
                         probe = None
-                    if probe is not None and not self._has_secret_part(probe):
+                    if probe is not None and self._is_declared_root(probe):
                         truncated = True
                     continue
                 try:
                     probe = self._contained(target / name)
                 except OSError:
                     probe = None
-                if probe is not None and self._is_declared_root(probe):
+                if probe is not None and not self._has_secret_part(probe):
                     truncated = True
                 continue
             # A listing names a symlink's target as if it were a file here,
@@ -1491,6 +1493,41 @@ class FilesystemProvider:
             descend = {name for name, kind in listing if kind == "dir"}
             pending.extend(dirpath / d for d in reversed(subdirs) if d in descend)
 
+    def _secret_ancestor_children(
+        self, dirpath: Path, budget: _GrepBudget
+    ) -> list[tuple[str, str]]:
+        """Direct child folders of ``dirpath`` that lead to a declared root.
+
+        When ``dirpath`` sits inside an undeclared secret-named ancestor,
+        every ordinary sibling inside it is excluded. Stepping straight to the
+        child names derived from ``self._roots`` avoids ``os.scandir`` over
+        unrelated siblings while keeping traversal toward nested declared roots
+        bounded by ``budget``.
+        """
+        child_names: list[str] = []
+        seen: set[str] = set()
+        for root in self._roots:
+            if _is_within(root.path, dirpath) and root.path != dirpath:
+                child_name = root.path.relative_to(dirpath).parts[0]
+                if child_name not in seen and child_name not in IGNORED_NAMES:
+                    seen.add(child_name)
+                    child_names.append(child_name)
+        listing: list[tuple[str, str]] = []
+        for child_name in child_names:
+            try:
+                st = (dirpath / child_name).lstat()
+            except OSError:
+                budget.unreadable += 1
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            budget.entries_left -= 1
+            if budget.entries_left < 0:
+                budget.exhausted = True
+                break
+            listing.append((child_name, "dir"))
+        return listing
+
     def _read_dir(self, dirpath: Path, budget: _GrepBudget) -> list[tuple[str, str]]:
         """At most ``entries_left + 1`` ``(name, kind)`` pairs from ``dirpath``.
 
@@ -1505,6 +1542,8 @@ class FilesystemProvider:
         allowed. A listing that fails part way keeps what it read and counts
         the folder as unreadable.
         """
+        if not self._allow_secret_files and self._inside_secret_ancestor(dirpath):
+            return self._secret_ancestor_children(dirpath, budget)
         listing: list[tuple[str, str]] = []
         try:
             with os.scandir(dirpath) as it:
@@ -1538,23 +1577,6 @@ class FilesystemProvider:
                         kind = "link-dir" if entry.is_symlink() else "dir"
                     else:
                         kind = "file"
-                    # Once inside a secret-named ancestor (not itself a declared
-                    # root), only descend into entries that lead to a declared
-                    # root: the folder's unrelated siblings are excluded and must
-                    # not be crawled, or they drain the entry budget and get
-                    # reported unreadable before the declared root is reached.
-                    if not self._allow_secret_files and self._inside_secret_ancestor(dirpath):
-                        if entry.is_dir() and not entry.is_symlink():
-                            candidate = (dirpath / entry.name).resolve(strict=False)
-                            if self._is_declared_root(candidate) or self._contains_declared_root(
-                                candidate
-                            ):
-                                budget.entries_left -= 1
-                                if budget.entries_left < 0:
-                                    budget.exhausted = True
-                                    break
-                                listing.append((entry.name, "dir"))
-                        continue
                     # Debit before appending so the walk never yields past the
                     # entry cap: the entry that would exceed the budget is not
                     # listed (and not searched), and marks the search exhausted.
