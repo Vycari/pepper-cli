@@ -297,7 +297,11 @@ Notes:
   the same "no such room or note, or you are not a member" rather than
   confirming which one it was.
 - **`notes create`/`notes edit`** take the body from `$EDITOR` by default, or
-  from `--file PATH` (or `--file -` for stdin) read up front instead. `edit`
+  from `--file PATH` (or `--file -` for stdin) read up front instead. Each
+  `--image` picture is read through one bounded handle (at most the upload
+  limit plus one byte is read to judge it), and one command may attach at
+  most 20 pictures totalling 100 MiB; a set over either limit is refused
+  before anything uploads. `edit`
   sends nothing when the result is byte-identical to what was there (a
   trailing newline `$EDITOR` alone adds doesn't count as a change; `--file`
   and stdin are compared byte for byte) and defaults `If-Match` to the etag

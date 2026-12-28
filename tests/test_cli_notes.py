@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 
 import pytest
@@ -2101,6 +2102,95 @@ def test_notes_image_refuses_a_non_picture_before_any_call(
     assert rc == 2
     assert not _FakeNotesApi.instances
     assert "isn't a picture" in capsys.readouterr().err
+
+
+def test_notes_images_refuse_over_the_aggregate_budget_before_any_call(
+    tmp_home, patch_api, capsys, tmp_path, monkeypatch
+) -> None:
+    """#554: individually valid pictures over the aggregate budget refuse early."""
+    _login(tmp_home)
+    monkeypatch.chdir(tmp_path)
+    assert cli._UPLOAD_AGGREGATE_LIMIT == cli._UPLOAD_READ_LIMIT
+    monkeypatch.setattr(cli, "_UPLOAD_READ_LIMIT", 1000)
+    monkeypatch.setattr(cli, "_UPLOAD_AGGREGATE_LIMIT", 100)
+    (tmp_path / "a.png").write_bytes(b"\x89PNG" + b"x" * 56)
+    (tmp_path / "b.png").write_bytes(b"\x89PNG" + b"y" * 56)
+    (tmp_path / "draft.md").write_text("x\n", encoding="utf-8")
+    patch_api(create=_create_result())
+    rc = cli.main(
+        ["notes", "create", "Post", "--file", "draft.md", "--image", "a.png", "--image", "b.png"]
+    )
+    assert rc == 2
+    assert "aggregate limit" in capsys.readouterr().err
+    assert not _FakeNotesApi.instances
+
+
+def test_notes_images_refuse_over_the_count_limit_before_any_call(
+    tmp_home, patch_api, capsys, tmp_path, monkeypatch
+) -> None:
+    """#554: more pictures than the count limit refuse before any file is read."""
+    _login(tmp_home)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_MAX_NOTE_IMAGES", 2)
+    for name in ("a.png", "b.png", "c.png"):
+        (tmp_path / name).write_bytes(b"\x89PNG")
+    (tmp_path / "draft.md").write_text("x\n", encoding="utf-8")
+    patch_api(create=_create_result())
+    rc = cli.main(
+        [
+            "notes",
+            "create",
+            "Post",
+            "--file",
+            "draft.md",
+            "--image",
+            "a.png",
+            "--image",
+            "b.png",
+            "--image",
+            "c.png",
+        ]
+    )
+    assert rc == 2
+    assert "too many --image files (3)" in capsys.readouterr().err
+    assert not _FakeNotesApi.instances
+
+
+def test_notes_image_that_grows_after_size_check_refuses_before_any_call(
+    tmp_home, patch_api, capsys, tmp_path, monkeypatch
+) -> None:
+    """#555: a picture growing past the budget mid-read refuses with no upload."""
+    _login(tmp_home)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_UPLOAD_READ_LIMIT", 16)
+    monkeypatch.setattr(cli, "_UPLOAD_AGGREGATE_LIMIT", 16)
+    (tmp_path / "growing.png").write_bytes(b"\x89PNG" + b"x" * 96)
+    (tmp_path / "draft.md").write_text("x\n", encoding="utf-8")
+    real_fstat = os.fstat
+
+    def small_fstat(fd):
+        st = real_fstat(fd)
+        return os.stat_result(
+            (
+                st.st_mode,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                st.st_uid,
+                st.st_gid,
+                4,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    monkeypatch.setattr(os, "fstat", small_fstat)
+    patch_api(create=_create_result())
+    rc = cli.main(["notes", "create", "Post", "--file", "draft.md", "--image", "growing.png"])
+    assert rc == 2
+    assert "aggregate limit" in capsys.readouterr().err
+    assert not _FakeNotesApi.instances
 
 
 def test_notes_edit_image_rewrites_before_sending(

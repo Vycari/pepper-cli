@@ -416,7 +416,9 @@ ever want to look back at a specific conversation in detail.
   whether they're written `![description](chart.svg)` or as an Obsidian embed
   like `![[chart.svg]]` or `![[chart.svg|description]]`. A picture the draft
   never mentions is added at the end. `notes edit` takes `--image` the same
-  way; for a room's note, give it `--room <room>` too. Each run uploads the pictures again, so the older copies stay in the
+  way; for a room's note, give it `--room <room>` too. One command can attach
+  at most 20 pictures and 100 MiB of pictures in total; a set over either
+  limit is refused before anything uploads. Each run uploads the pictures again, so the older copies stay in the
   room's files until you delete them.
 <!-- rollout: blog -->
 - **Blog posts:** a room's Blog app publishes the room's notes, so a post

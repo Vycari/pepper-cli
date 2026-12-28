@@ -1150,6 +1150,51 @@ def test_chat_history_reads_the_trajectory_id_and_tolerates_its_absence() -> Non
 
 
 # ---------------------------------------------------------------------------
+# upload_artifact
+
+
+def test_upload_artifact_bytearray_preserves_multipart_file_part() -> None:
+    """A bytearray upload streams the original buffer as the file part.
+
+    The mock captures the rendered multipart body so the assertion covers
+    the wire boundary httpx actually sends: filename, content type, and
+    exact contents. The patterned payload is deliberately larger than one
+    stream read chunk and includes every byte value.
+    """
+    seen: dict[str, object] = {}
+    original = bytearray(bytes(range(256)) * 513)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["method"] = request.method
+        seen["url"] = str(request.url)
+        seen["content_type"] = request.headers["content-type"]
+        seen["body"] = request.content
+        return httpx.Response(
+            201,
+            json={"id": "art-1", "name": "bounded.bin", "mime_type": "application/octet-stream"},
+        )
+
+    with api_client.ApiClient(
+        server_url="http://example.com", token=SecretStr("pep_pat_abc"), client=_mock(handler)
+    ) as api:
+        result = api.upload_artifact(
+            filename="bounded.bin", content=original, content_type="application/octet-stream"
+        )
+
+    body = seen["body"]
+    assert isinstance(body, bytes)
+    assert seen["method"] == "POST"
+    assert seen["url"] == "http://example.com/api/v1/artifacts/upload"
+    assert str(seen["content_type"]).startswith("multipart/form-data; boundary=")
+    assert b'filename="bounded.bin"' in body
+    # The file part carries its own Content-Type header (distinct from the
+    # outer multipart content type captured above).
+    assert b"Content-Type: application/octet-stream" in body
+    assert bytes(original) in body
+    assert result["id"] == "art-1"
+
+
+# ---------------------------------------------------------------------------
 # Non-2xx responses
 
 
