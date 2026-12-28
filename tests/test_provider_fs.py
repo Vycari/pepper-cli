@@ -700,6 +700,35 @@ def test_list_does_not_stat_entries_past_the_cap(tmp_path: Path, monkeypatch) ->
     assert len(lstat_calls) <= 2, lstat_calls
 
 
+def test_grep_skips_ordinary_entries_inside_a_secret_ancestor(tmp_path: Path, monkeypatch) -> None:
+    """Greptile P2: ordinary entries inside a secret ancestor are not walked.
+
+    A scoped grep of an outer root must not enumerate or budget the ordinary
+    files and folders directly inside a secret-named folder that is not itself
+    on a path to a declared root: they are skipped, so a large such folder does
+    not keep the walk busy past the declared root.
+    """
+    workspace = tmp_path / "workspace"
+    declared = workspace / ".aws" / "public"
+    declared.mkdir(parents=True)
+    (declared / "note.md").write_text("Host prod\n")
+    # A large ordinary folder directly inside the secret ancestor, not leading
+    # to a declared root: it must not be walked or budgeted.
+    noisy = workspace / ".aws" / "cache"
+    noisy.mkdir()
+    for i in range(200):
+        (noisy / f"file-{i:03}.txt").write_text("noise\n")
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 10)
+
+    provider = FilesystemProvider([workspace, declared])
+    hits, err = provider.call("fs_grep", {"query": "Host", "path": "workspace"})
+    assert not err
+    assert "Host prod" in hits
+    assert "search incomplete" not in hits
+    # The 200 ordinary files inside the secret ancestor were not enumerated.
+    assert "file-000" not in hits
+
+
 def test_entry_budget_counts_folders_and_stops_before_descending_past_it(
     tmp_path: Path, monkeypatch
 ) -> None:
