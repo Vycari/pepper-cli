@@ -743,7 +743,7 @@ def test_save_writes_private_windows_acl(tmp_home: Path) -> None:
 def test_load_refuses_when_windows_acl_allows_other_users(tmp_home: Path) -> None:
     path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     # Grant Everyone generic access on top of the owner entry, then load must refuse.
-    credentials._set_windows_security(path, "O:OW:GAF(A;;GA;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)")
+    credentials._set_windows_dacl(path, "D:P(A;;GA;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)")
     with pytest.raises(credentials.CredentialsError, match="access control"):
         credentials.load()
 
@@ -819,8 +819,6 @@ class _FakeAdvapi32:
     def __getattr__(self, name: str) -> Any:
         if name == "GetSecurityDescriptorDacl":
             return self._get_dacl
-        if name == "GetSecurityDescriptorOwner":
-            return self._get_owner
         if name == "ConvertStringSecurityDescriptorToSecurityDescriptorW":
             return self._convert_sddl
         if name == "SetNamedSecurityInfoW":
@@ -834,19 +832,6 @@ class _FakeAdvapi32:
         if name == "GetAce":
             return self._get_ace
         raise AttributeError(name)
-
-    def _get_owner(self, descriptor, owner, defaulted=None):
-        # The real API takes three arguments (securityDescriptor, owner,
-        # ownerDefaulted). Record the call and publish the owner pointer.
-        self.calls.append(("GetSecurityDescriptorOwner", (descriptor, owner, defaulted)))
-        if owner is not None and getattr(getattr(owner, "_obj", None), "value", None) is not None:
-            owner._obj.value = self._OWNER_SID_PTR
-        if (
-            defaulted is not None
-            and getattr(getattr(defaulted, "_obj", None), "value", None) is not None
-        ):
-            defaulted._obj.value = 0
-        return 1
 
     def _get_dacl(self, descriptor, present, dacl, defaulted=None):
         # The real API takes four arguments. Record how many were passed and
@@ -951,7 +936,6 @@ def _install_windows_mocks(monkeypatch) -> tuple[_FakeAdvapi32, _FakeKernel32]:
     namespace: dict[str, Any] = {}
     for name in (
         "GetSecurityDescriptorDacl",
-        "GetSecurityDescriptorOwner",
         "ConvertStringSecurityDescriptorToSecurityDescriptorW",
         "SetNamedSecurityInfoW",
         "GetNamedSecurityInfoW",
@@ -993,12 +977,12 @@ def _install_windows_mocks(monkeypatch) -> tuple[_FakeAdvapi32, _FakeKernel32]:
 
 
 def test_get_security_descriptor_dacl_takes_four_arguments(monkeypatch) -> None:
-    """The production _set_windows_security declares all four real parameters."""
+    """The production _set_windows_dacl declares all four real parameters."""
     fake, _kernel = _install_windows_mocks(monkeypatch)
     target = credentials.credentials_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("server_url = 'http://example.com'\ntoken = 'x'\n")
-    credentials._set_windows_security(target, "O:OW:GAF(A;;FA;;;OW)(A;;FA;;;SY)")
+    credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
     # The production code sets argtypes on the mocked callable before calling.
     argtypes = ctypes.windll.advapi32.GetSecurityDescriptorDacl.argtypes
     assert len(argtypes) == 4, argtypes
@@ -1012,31 +996,29 @@ def test_get_security_descriptor_dacl_takes_four_arguments(monkeypatch) -> None:
     assert getattr(getattr(args[3], "_obj", None), "_type_", None) == "i", args[3]
 
 
-def test_set_windows_security_passes_the_defaulted_out_parameter(monkeypatch) -> None:
-    """_set_windows_security must supply the fourth argument or the call overruns."""
+def test_set_windows_dacl_passes_the_defaulted_out_parameter(monkeypatch) -> None:
+    """_set_windows_dacl must supply the fourth argument or the call overruns."""
     fake, _kernel = _install_windows_mocks(monkeypatch)
     target = credentials.credentials_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("server_url = 'http://example.com'\ntoken = 'x'\n")
-    credentials._set_windows_security(target, "O:OW:GAF(A;;FA;;;OW)(A;;FA;;;SY)")
+    credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
     dacl_calls = [c for c in fake.calls if c[0] == "GetSecurityDescriptorDacl"]
     assert dacl_calls, "GetSecurityDescriptorDacl was never called"
     args = dacl_calls[0][1]
     assert len(args) == 4, f"expected 4 args, got {len(args)}: {args}"
     # The fourth argument is a writable pointer to the defaulted flag.
     assert getattr(getattr(args[3], "_obj", None), "_type_", None) == "i", args[3]
-    # The owner is extracted and set together with the DACL.
-    assert any(c[0] == "GetSecurityDescriptorOwner" for c in fake.calls)
 
 
-def test_set_windows_security_raises_cleanly_when_the_api_fails(monkeypatch) -> None:
+def test_set_windows_dacl_raises_cleanly_when_the_api_fails(monkeypatch) -> None:
     """A failing GetSecurityDescriptorDacl becomes OSError, not a crash."""
     fake, _kernel = _install_windows_mocks(monkeypatch)
     fake.fail_get_dacl = True
     target = credentials.credentials_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     with pytest.raises(OSError, match="GetSecurityDescriptorDacl failed"):
-        credentials._set_windows_security(target, "O:OW:GAF(A;;FA;;;OW)(A;;FA;;;SY)")
+        credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
 
 
 def test_save_on_windows_uses_the_fixed_four_argument_path(monkeypatch, tmp_home: Path) -> None:

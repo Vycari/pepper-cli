@@ -420,15 +420,14 @@ def _windows_acl_principals_for_fd(fd: int) -> tuple[str, list[str]]:
         _local_free(descriptor.value or 0)
 
 
-def _set_windows_security(path: Path, sddl: str) -> None:
-    """Apply the full security descriptor ``sddl`` to ``path`` (SE_REVISION_1).
+def _set_windows_dacl(path: Path, sddl: str) -> None:
+    """Replace ``path``'s DACL with the one described by ``sddl`` (SE_REVISION_1).
 
-    The SDDL is a complete descriptor (owner, group, DACL, SACL). The owner
-    and the DACL are extracted from it and written together with
-    ``SetNamedSecurityInfoW`` under ``OWNER_SECURITY_INFORMATION |
-    DACL_SECURITY_INFORMATION`` so the object owner and the DACL are updated
-    atomically and consistently: the DACL's owner ACE names the same owner as
-    the object, which is what the private-ACL check requires.
+    The SDDL describes a DACL; it is converted to a security descriptor, the
+    DACL is extracted with the four-argument ``GetSecurityDescriptorDacl``, and
+    that DACL is written back with ``SetNamedSecurityInfoW``. The object owner
+    is left untouched; the caller builds the SDDL from the file's current owner
+    so the DACL's owner ACE names that same owner.
     """
     advapi32 = _configure_advapi32()
     advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
@@ -448,12 +447,9 @@ def _set_windows_security(path: Path, sddl: str) -> None:
         ctypes.c_void_p,
     ]
     advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
-    advapi32.GetSecurityDescriptorOwner.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int),
-    ]
-    advapi32.GetSecurityDescriptorOwner.restype = ctypes.c_int
+    # GetSecurityDescriptorDacl takes (securityDescriptor, daclPresent, dacl,
+    # daclDefaulted): the defaulted flag is an out parameter and must be present
+    # or the call reads past the end of the argument list.
     advapi32.GetSecurityDescriptorDacl.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int),
@@ -470,16 +466,6 @@ def _set_windows_security(path: Path, sddl: str) -> None:
             "ConvertStringSecurityDescriptorToSecurityDescriptorW failed",
         )
     try:
-        # Extract the owner and the DACL the SDDL described. Both out
-        # parameters are set before anything is applied.
-        owner = ctypes.c_void_p()
-        owner_defaulted = ctypes.c_int()
-        if not advapi32.GetSecurityDescriptorOwner(
-            descriptor,
-            ctypes.byref(owner),
-            ctypes.byref(owner_defaulted),
-        ):
-            raise OSError(ctypes.get_last_error(), "GetSecurityDescriptorOwner failed")  # ty: ignore[missing-attribute]
         present = ctypes.c_int()
         defaulted = ctypes.c_int()
         dacl = ctypes.c_void_p()
@@ -492,16 +478,9 @@ def _set_windows_security(path: Path, sddl: str) -> None:
             raise OSError(ctypes.get_last_error(), "GetSecurityDescriptorDacl failed")  # ty: ignore[missing-attribute]
         if not present.value:
             raise OSError("SDDL described no DACL")
-        # SE_FILE_OBJECT=1; OWNER_SECURITY_INFORMATION(1) | DACL_SECURITY_INFORMATION(4).
-        error = advapi32.SetNamedSecurityInfoW(
-            str(path),
-            1,
-            1 | 4,
-            owner,
-            None,
-            dacl,
-            None,
-        )
+        # SE_FILE_OBJECT=1; DACL_SECURITY_INFORMATION=4. The DACL is replaced;
+        # the object owner is left as it was.
+        error = advapi32.SetNamedSecurityInfoW(str(path), 1, 4, None, None, dacl, None)
         if error:
             raise OSError(error, "SetNamedSecurityInfoW failed")
     finally:
@@ -688,11 +667,10 @@ def save(server_url: str, token: SecretStr) -> Path:
         if sys.platform.startswith("win"):
             try:
                 owner_sid, _allowed = _windows_acl_principals(tmp)
-                # Full SDDL: owner + a protected DACL granting only the owner
-                # and SYSTEM. Setting owner and DACL together keeps the DACL's
-                # owner ACE consistent with the object owner.
-                sddl = f"O:{owner_sid}:GA(A;;FA;;;{owner_sid})(A;;FA;;;{_SYSTEM_SID})"
-                _set_windows_security(tmp, sddl)
+                # DACL-only: replace the temp file's DACL with a protected one
+                # granting only its current owner and SYSTEM. The owner is left
+                # as it was, and the SDDL names that same owner in the DACL.
+                _set_windows_dacl(tmp, f"D:P(A;;FA;;;{owner_sid})(A;;FA;;;{_SYSTEM_SID})")
                 _require_private_windows_acl(tmp)
             except CredentialsError:
                 raise
