@@ -2172,6 +2172,7 @@
           },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "type": "string"
           }
         },
@@ -2192,6 +2193,7 @@
           },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "type": "string"
           },
           "marks": {
@@ -2210,6 +2212,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "type": "string"
           },
           "source": {
@@ -2232,6 +2235,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "type": "string"
           }
         },
@@ -2244,6 +2248,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "type": "string"
           },
           "labels": {
@@ -2272,6 +2277,7 @@
           },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "type": "string"
           },
           "final": {
