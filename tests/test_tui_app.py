@@ -795,8 +795,8 @@ async def test_sealed_degraded_disabled_modal_and_fatal_room_binding_states() ->
         assert app.check_action("room_apps", ()) is False
         assert "i" not in app.screen.active_bindings
         assert "a" not in app.screen.active_bindings
-        assert "i" not in _footer_keys(app)
-        assert "a" not in _footer_keys(app)
+        # The footer recomposes on a later refresh than the bindings change, so wait for it.
+        await until(pilot, lambda: "i" not in _footer_keys(app) and "a" not in _footer_keys(app))
         await pilot.press("i")
         assert (
             sum(1 for _m, p, _q in server.requests if p == f"/api/v1/groups/{ts.ROOM_A}")
