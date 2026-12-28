@@ -712,3 +712,30 @@ def test_load_accepts_a_self_hosted_https_url(monkeypatch) -> None:
     monkeypatch.delenv(credentials.ALLOW_INSECURE_HTTP_ENV, raising=False)
     _write_creds_file("https://pepper.selfhosted.example:8443/")
     assert credentials.load().server_url == "https://pepper.selfhosted.example:8443"
+
+
+def test_acl_is_private_only_for_owner_and_system() -> None:
+    owner = "S-1-5-21-1-2-3-1001"
+    system = credentials._SYSTEM_SID
+    assert credentials._acl_is_private(owner, [owner, system])
+    assert credentials._acl_is_private(owner, [owner])
+    assert not credentials._acl_is_private(owner, [owner, "S-1-5-32-545"])  # Users
+    assert not credentials._acl_is_private(owner, [system])
+    assert not credentials._acl_is_private(owner, [])
+
+
+@pytest.mark.skipif(not sys.platform.startswith("win"), reason="Windows ACL only")
+def test_save_writes_private_windows_acl(tmp_home: Path) -> None:
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    owner_sid, allowed = credentials._windows_acl_principals(path)
+    assert credentials._acl_is_private(owner_sid, allowed)
+    assert credentials.load().token.get_secret_value() == "pep_pat_abc"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("win"), reason="Windows ACL only")
+def test_load_refuses_when_windows_acl_allows_other_users(tmp_home: Path) -> None:
+    path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    # Grant Everyone generic access on top of the owner entry, then load must refuse.
+    credentials._set_windows_dacl(path, "D:P(A;;GA;;;WD)(A;;FA;;;OW)(A;;FA;;;SY)")
+    with pytest.raises(credentials.CredentialsError, match="access control"):
+        credentials.load()

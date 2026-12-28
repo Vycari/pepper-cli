@@ -11,7 +11,11 @@ owner only). On load we refuse to read a file with wider permissions
 and tell the user how to tighten them — protects against a token leak
 if the dotfile accidentally ends up world-readable (e.g. tarred up,
 synced to a shared drive, committed to a public dotfiles repo). The
-write path always creates the file with ``0600``.
+write path always creates the file with ``0600``. On Windows there are no
+POSIX modes to check, so the equivalent rule is a DACL that grants access
+only to the current user (owner) and SYSTEM: ``save()`` sets it before the
+file replaces the previous credentials, and ``load()`` refuses the file
+when that private ACL cannot be established.
 
 The file must also be a regular file, opened without following
 symlinks where the platform supports it: a symlinked, FIFO, or
@@ -26,6 +30,7 @@ import a library for. ``tomllib`` (stdlib) handles the read.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import ipaddress
 import os
@@ -36,6 +41,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from pepper_cli.secret import SecretStr
@@ -264,16 +270,237 @@ def is_blocking_directory(path: Path) -> bool:
     return bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY)
 
 
-def _check_mode(mode: int, path: Path) -> None:
-    """Raise :class:`CredentialsError` if ``mode`` (from the opened file's
-    ``fstat``) is world- or group-readable on POSIX.
+_SYSTEM_SID = "S-1-5-18"
 
-    No-op on Windows — NTFS ACLs don't map cleanly to UNIX mode bits,
-    and the equivalent check belongs in a Windows-specific code path
-    once we have one. The risk profile is the same; we just can't
-    enforce it identically.
+
+class _Acl(ctypes.Structure):
+    _fields_ = [
+        ("AclRevision", ctypes.c_ubyte),
+        ("Sbz1", ctypes.c_ubyte),
+        ("AclSize", ctypes.c_ushort),
+        ("AceCount", ctypes.c_ushort),
+        ("Sbz2", ctypes.c_ushort),
+    ]
+
+
+class _AceHeader(ctypes.Structure):
+    _fields_ = [
+        ("AceType", ctypes.c_ubyte),
+        ("AceFlags", ctypes.c_ubyte),
+        ("AceSize", ctypes.c_ushort),
+    ]
+
+
+def _acl_is_private(owner_sid: str, allowed_sids: list[str]) -> bool:
+    """Whether ALLOW ACE principals are only the owner and SYSTEM, both present truthily."""
+    return (
+        bool(allowed_sids)
+        and owner_sid in allowed_sids
+        and all(sid in {owner_sid, _SYSTEM_SID} for sid in allowed_sids)
+    )
+
+
+def _sid_string(sid_ptr: int) -> str:
+    advapi32 = ctypes.windll.advapi32  # ty: ignore[missing-attribute]
+    text = ctypes.c_wchar_p()
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
+    advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
+    if not advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(text)):
+        raise OSError(ctypes.get_last_error(), "ConvertSidToStringSidW failed")  # ty: ignore[missing-attribute]
+    try:
+        return text.value or ""
+    finally:
+        advapi32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+
+
+def _dacl_principals(owner_ptr: int, dacl_ptr: int) -> tuple[str, list[str]]:
+    """(owner SID, ALLOW ACE SIDs) read from raw owner/DACL pointers."""
+    advapi32 = ctypes.windll.advapi32  # ty: ignore[missing-attribute]
+    advapi32.GetAce.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetAce.restype = ctypes.c_int
+    if not dacl_ptr:
+        # A NULL DACL grants everyone; report no allowed principals so the
+        # private check refuses instead of dereferencing a null ACL.
+        return _sid_string(owner_ptr), []
+    acl = ctypes.cast(dacl_ptr, ctypes.POINTER(_Acl)).contents
+    allowed: list[str] = []
+    for index in range(acl.AceCount):
+        ace_ptr = ctypes.c_void_p()
+        if not advapi32.GetAce(ctypes.c_void_p(dacl_ptr), index, ctypes.byref(ace_ptr)):
+            raise OSError(ctypes.get_last_error(), "GetAce failed")  # ty: ignore[missing-attribute]
+        header = ctypes.cast(ace_ptr.value, ctypes.POINTER(_AceHeader)).contents  # ty: ignore[invalid-argument-type]
+        if header.AceType != 0:  # ACCESS_ALLOWED_ACE_TYPE
+            continue
+        # ACCESS_ALLOWED_ACE is ACE_HEADER (4 bytes) + Mask (4 bytes) + SID.
+        allowed.append(_sid_string(ace_ptr.value + 8))  # ty: ignore[unsupported-operator]
+    return _sid_string(owner_ptr), allowed
+
+
+def _configure_advapi32() -> Any:
+    advapi32 = ctypes.windll.advapi32  # ty: ignore[missing-attribute]
+    advapi32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi32.LocalFree.restype = ctypes.c_void_p
+    return advapi32
+
+
+def _windows_acl_principals(path: Path) -> tuple[str, list[str]]:
+    """(owner SID, ALLOW ACE SIDs) for ``path`` via GetNamedSecurityInfoW."""
+    advapi32 = _configure_advapi32()
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = ctypes.c_uint32
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    # SE_FILE_OBJECT=1; OWNER_SECURITY_INFORMATION(1) | DACL_SECURITY_INFORMATION(4).
+    error = advapi32.GetNamedSecurityInfoW(
+        str(path),
+        1,
+        1 | 4,
+        ctypes.byref(owner),
+        None,
+        ctypes.byref(dacl),
+        None,
+        ctypes.byref(descriptor),
+    )
+    if error:
+        raise OSError(error, "GetNamedSecurityInfoW failed")
+    try:
+        return _dacl_principals(owner.value or 0, dacl.value or 0)
+    finally:
+        advapi32.LocalFree(descriptor)
+
+
+def _windows_acl_principals_for_fd(fd: int) -> tuple[str, list[str]]:
+    """(owner SID, ALLOW ACE SIDs) for the open file behind ``fd``."""
+    import msvcrt
+
+    advapi32 = _configure_advapi32()
+    advapi32.GetSecurityInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetSecurityInfo.restype = ctypes.c_uint32
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    error = advapi32.GetSecurityInfo(
+        ctypes.c_void_p(msvcrt.get_osfhandle(fd)),  # ty: ignore[missing-attribute]
+        1,
+        1 | 4,
+        ctypes.byref(owner),
+        None,
+        ctypes.byref(dacl),
+        None,
+        ctypes.byref(descriptor),
+    )
+    if error:
+        raise OSError(error, "GetSecurityInfo failed")
+    try:
+        return _dacl_principals(owner.value or 0, dacl.value or 0)
+    finally:
+        advapi32.LocalFree(descriptor)
+
+
+def _set_windows_dacl(path: Path, sddl: str) -> None:
+    """Replace ``path``'s DACL with the one described by ``sddl`` (SE_REVISION_1)."""
+    advapi32 = _configure_advapi32()
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
+    descriptor = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(descriptor), None
+    ):
+        raise OSError(
+            ctypes.get_last_error(),  # ty: ignore[missing-attribute]
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed",
+        )
+    try:
+        # SetNamedSecurityInfoW takes a DACL, not a security descriptor:
+        # extract the DACL the SDDL described before passing it.
+        advapi32.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.GetSecurityDescriptorDacl.restype = ctypes.c_int
+        present = ctypes.c_int()
+        dacl = ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorDacl(
+            descriptor, ctypes.byref(present), ctypes.byref(dacl)
+        ):
+            raise OSError(ctypes.get_last_error(), "GetSecurityDescriptorDacl failed")  # ty: ignore[missing-attribute]
+        if not present.value:
+            raise OSError("SDDL described no DACL")
+        # SE_FILE_OBJECT=1; DACL_SECURITY_INFORMATION=4.
+        error = advapi32.SetNamedSecurityInfoW(str(path), 1, 4, None, None, dacl, None)
+        if error:
+            raise OSError(error, "SetNamedSecurityInfoW failed")
+    finally:
+        advapi32.LocalFree(descriptor)
+
+
+def _require_private_windows_acl(path: Path, fd: int | None = None) -> None:
+    """Refuse unless the credentials DACL grants only the owner and SYSTEM.
+
+    Fails closed: any error reading the ACL, or any ALLOW principal beyond
+    the owner and SYSTEM, is a refusal with a recovery instruction.
+    """
+    try:
+        owner_sid, allowed = (
+            _windows_acl_principals_for_fd(fd) if fd is not None else _windows_acl_principals(path)
+        )
+    except Exception as exc:
+        raise CredentialsError(
+            f"Refusing to read {path}: could not verify its Windows access control "
+            f"list ({exc}). Run 'pepper login' again to recreate it with private permissions."
+        ) from exc
+    if not _acl_is_private(owner_sid, allowed):
+        raise CredentialsError(
+            f"Refusing to read {path}: its Windows access control list lets other "
+            "users read it. Run 'pepper login' again to recreate it with private "
+            "permissions."
+        )
+
+
+def _check_mode(mode: int, path: Path, fd: int | None = None) -> None:
+    """Raise :class:`CredentialsError` if the opened file is wider than owner-only.
+
+    POSIX: world/group bits in ``mode`` (from the opened file's ``fstat``).
+    Windows: the DACL must grant only the owner and SYSTEM, checked on the
+    opened handle when ``fd`` is given (see :func:`_require_private_windows_acl`).
     """
     if sys.platform.startswith("win"):
+        _require_private_windows_acl(path, fd)
         return
     mode &= 0o777
     # Anything with the group / world read or write bits set is too
@@ -347,7 +574,7 @@ def load() -> Credentials:
                 f"Refusing to read {path}: not a regular file. "
                 "Run 'pepper login' to recreate it as a regular file."
             )
-        _check_mode(opened.st_mode, path)
+        _check_mode(opened.st_mode, path, fd)
     except BaseException:
         os.close(fd)
         raise
@@ -418,7 +645,20 @@ def save(server_url: str, token: SecretStr) -> Path:
             fh.flush()
             os.fsync(fh.fileno())
         # Defense-in-depth: ``mkstemp`` already creates 0600, independent of the umask.
-        if not sys.platform.startswith("win"):
+        # On Windows modes say nothing, so set (and verify) a private DACL instead.
+        if sys.platform.startswith("win"):
+            try:
+                owner_sid, _allowed = _windows_acl_principals(tmp)
+                _set_windows_dacl(tmp, f"D:P(A;;FA;;;{owner_sid})(A;;FA;;;{_SYSTEM_SID})")
+                _require_private_windows_acl(tmp)
+            except CredentialsError:
+                raise
+            except OSError as exc:
+                raise CredentialsError(
+                    f"Refusing to write {path}: could not set private Windows "
+                    f"permissions ({exc.strerror or exc}). Run 'pepper login' again."
+                ) from exc
+        else:
             tmp.chmod(stat.S_IRUSR | stat.S_IWUSR)
         os.replace(tmp, path)
     except BaseException:
