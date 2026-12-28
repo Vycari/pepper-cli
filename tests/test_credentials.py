@@ -375,30 +375,35 @@ def test_load_missing_file_errors(tmp_home: Path) -> None:
         credentials.load()
 
 
-def test_load_malformed_toml_errors(tmp_home: Path) -> None:
+def _write_raw_creds(content: str | bytes) -> Path:
     path = credentials.credentials_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("this = is = not = toml\n")
-    path.chmod(0o600)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content)
+    if sys.platform.startswith("win"):
+        credentials._set_private_windows_acl(path)
+    else:
+        path.chmod(0o600)
+    return path
+
+
+def test_load_malformed_toml_errors(tmp_home: Path) -> None:
+    _write_raw_creds("this = is = not = toml\n")
     with pytest.raises(credentials.CredentialsError, match="not valid TOML"):
         credentials.load()
 
 
 def test_load_invalid_utf8_at_beginning_errors(tmp_home: Path) -> None:
-    path = credentials.credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\xff\xffserver_url = 'http://example.com'\n")
-    path.chmod(0o600)
+    _write_raw_creds(b"\xff\xffserver_url = 'http://example.com'\n")
     with pytest.raises(credentials.CredentialsError, match="not valid UTF-8") as exc_info:
         credentials.load()
     assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)
 
 
 def test_load_invalid_utf8_inside_toml_errors(tmp_home: Path) -> None:
-    path = credentials.credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b'server_url = "http://example.com"\ntoken = "secret_\xff_pat"\n')
-    path.chmod(0o600)
+    _write_raw_creds(b'server_url = "http://example.com"\ntoken = "secret_\xff_pat"\n')
     with pytest.raises(credentials.CredentialsError, match="not valid UTF-8") as exc_info:
         credentials.load()
     assert isinstance(exc_info.value.__cause__, UnicodeDecodeError)
@@ -406,10 +411,7 @@ def test_load_invalid_utf8_inside_toml_errors(tmp_home: Path) -> None:
 
 
 def test_load_missing_keys_errors(tmp_home: Path) -> None:
-    path = credentials.credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('server_url = "http://example.com"\n')
-    path.chmod(0o600)
+    _write_raw_creds('server_url = "http://example.com"\n')
     with pytest.raises(credentials.CredentialsError, match="missing 'server_url' and/or 'token'"):
         credentials.load()
 
@@ -690,10 +692,7 @@ def test_validate_server_url_plain_http_needs_the_opt_in(monkeypatch) -> None:
 
 
 def _write_creds_file(server_url: str) -> None:
-    path = credentials.credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'server_url = "{server_url}"\ntoken = "pep_pat_supersecret"\n')
-    path.chmod(0o600)
+    _write_raw_creds(f'server_url = "{server_url}"\ntoken = "pep_pat_supersecret"\n')
 
 
 @pytest.mark.parametrize(
@@ -995,7 +994,7 @@ def test_get_security_descriptor_dacl_takes_four_arguments(monkeypatch) -> None:
     args = dacl_calls[0][1]
     assert len(args) == 4, f"expected 4 args, got {len(args)}: {args}"
     # The fourth argument is a byref over a c_int (the defaulted out-flag).
-    assert getattr(getattr(args[3], "_obj", None), "_type_", None) == "i", args[3]
+    assert getattr(getattr(args[3], "_obj", None), "_type_", None) == ctypes.c_int._type_, args[3]
 
 
 def test_set_windows_dacl_passes_the_defaulted_out_parameter(monkeypatch) -> None:
@@ -1010,7 +1009,7 @@ def test_set_windows_dacl_passes_the_defaulted_out_parameter(monkeypatch) -> Non
     args = dacl_calls[0][1]
     assert len(args) == 4, f"expected 4 args, got {len(args)}: {args}"
     # The fourth argument is a writable pointer to the defaulted flag.
-    assert getattr(getattr(args[3], "_obj", None), "_type_", None) == "i", args[3]
+    assert getattr(getattr(args[3], "_obj", None), "_type_", None) == ctypes.c_int._type_, args[3]
 
 
 def test_set_windows_dacl_raises_cleanly_when_the_api_fails(monkeypatch) -> None:

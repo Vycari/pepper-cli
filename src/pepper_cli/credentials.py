@@ -499,6 +499,16 @@ def _set_windows_dacl(path: Path, sddl: str) -> None:
         _local_free(descriptor.value or 0)
 
 
+def _set_private_windows_acl(path: Path) -> None:
+    """Replace ``path``'s DACL with a protected owner+SYSTEM DACL and verify it."""
+    owner_sid, _allowed = _windows_acl_principals(path)
+    # DACL-only: replace the file's DACL with a protected one granting only its
+    # current owner and SYSTEM. The owner is left as it was, and the SDDL names
+    # that same owner in the DACL.
+    _set_windows_dacl(path, f"D:P(A;;FA;;;{owner_sid})(A;;FA;;;{_SYSTEM_SID})")
+    _require_private_windows_acl(path)
+
+
 def _require_private_windows_acl(path: Path, fd: int | None = None) -> None:
     """Refuse unless the credentials DACL grants only the owner and SYSTEM.
 
@@ -678,12 +688,7 @@ def save(server_url: str, token: SecretStr) -> Path:
         # On Windows modes say nothing, so set (and verify) a private DACL instead.
         if sys.platform.startswith("win"):
             try:
-                owner_sid, _allowed = _windows_acl_principals(tmp)
-                # DACL-only: replace the temp file's DACL with a protected one
-                # granting only its current owner and SYSTEM. The owner is left
-                # as it was, and the SDDL names that same owner in the DACL.
-                _set_windows_dacl(tmp, f"D:P(A;;FA;;;{owner_sid})(A;;FA;;;{_SYSTEM_SID})")
-                _require_private_windows_acl(tmp)
+                _set_private_windows_acl(tmp)
             except CredentialsError:
                 raise
             except OSError as exc:
