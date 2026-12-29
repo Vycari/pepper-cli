@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -220,6 +221,55 @@ def test_list_truncates_at_the_cap_and_says_so(notes: Path, monkeypatch) -> None
     text, is_error = FilesystemProvider([notes]).call("fs_list", {})
     assert not is_error
     assert "truncated" in text
+
+
+def test_list_cap_is_not_truncated_by_trailing_secret_files(tmp_path: Path, monkeypatch) -> None:
+    """Entries past the cap that are excluded secrets do not fake truncation.
+
+    VR-fe7c4622: the cap must apply to entries that would actually be shown,
+    so ordinary entries up to the cap return without a truncation warning and
+    a secret sorting after the cap is neither listed nor reported as one.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 3)
+    root = tmp_path / "root"
+    root.mkdir()
+    for i in range(3):
+        (root / f"a{i}.md").write_text("x")
+    (root / "server.key").write_text("secret key\n")  # sorts after the ordinary entries
+    text, is_error = FilesystemProvider([root]).call("fs_list", {})
+    assert not is_error
+    assert "truncated" not in text
+    assert "a0.md" in text and "a2.md" in text
+    assert "server.key" not in text
+
+
+def test_list_cap_drops_no_unshowable_notice_for_trailing_names(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-fe7c4622: unshowable names past the cap are still counted in the notice.
+
+    A directory at the cap whose later entry is unshowable must still report
+    the unshowable count rather than truncating early and dropping the notice.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "a.md").write_text("x")
+    (root / "b.md").write_text("x")
+    (root / "z.md").write_text("x")
+    # Treat the last entry as unshowable (as an undecodable name would be) and
+    # assert it is still counted in the notice rather than dropping it or
+    # mistaking the cap for truncation.
+    real_showable = provider_fs._showable
+    monkeypatch.setattr(
+        provider_fs,
+        "_showable",
+        lambda text: False if text == "z.md" else real_showable(text),
+    )
+    text, is_error = FilesystemProvider([root]).call("fs_list", {})
+    assert not is_error
+    assert "can't be shown" in text
+    assert "truncated" not in text
 
 
 def test_grep_stops_at_the_match_cap(notes: Path, monkeypatch) -> None:
@@ -479,10 +529,436 @@ def test_entry_budget_stops_a_walk_of_unusable_entries_and_says_so(
     for i in range(10):
         (notes / f"a{i}.png").write_bytes(b"png")
     (notes / "zz.md").write_text("needle\n")
+    pulled = 0
+    real_scandir = provider_fs.os.scandir
+
+    class _Counting:
+        def __init__(self, it):
+            self.it = it
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def __iter__(self):
+            nonlocal pulled
+            for entry in self.it:
+                pulled += 1
+                yield entry
+
+    def spy(path):
+        return _Counting(real_scandir(path))
+
+    monkeypatch.setattr(provider_fs.os, "scandir", spy)
     text, _ = FilesystemProvider([notes]).call("fs_grep", {"query": "needle"})
-    assert "zz.md" not in text
+    # The entry budget bounds how much the walk enumerates however the OS
+    # orders the directory, and the search reports that it stopped early.
+    assert pulled <= provider_fs.MAX_GREP_ENTRIES + 1, pulled
+    assert "search incomplete" in text
+
+
+def test_grep_does_not_search_past_the_entry_cap(tmp_path: Path, monkeypatch) -> None:
+    """VR-2eb2c460: the walk never opens a file past the entry budget.
+
+    With MAX_GREP_ENTRIES = 2 and three matching files, the third must not be
+    opened or reported, and the search must say it stopped rather than
+    claiming every file was searched.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("a.md", "b.md", "c.md"):
+        (root / name).write_text("needle\n")
+    opened: list[str] = []
+    real_open = provider_fs._open_file
+
+    def counting_open(file_root, real, **kwargs):
+        opened.append(real.name)
+        return real_open(file_root, real, **kwargs)
+
+    monkeypatch.setattr(provider_fs, "_open_file", counting_open)
+    text, is_error = FilesystemProvider([root]).call("fs_grep", {"query": "needle"})
+    assert not is_error
+    # At most the entry budget was searched; the third file is not opened.
+    assert len(opened) <= 2, opened
+    assert len({n for n in opened if n.endswith(".md")}) <= 2
+    assert "search incomplete" in text
+
+
+def test_grep_reaches_a_declared_root_beneath_a_secret_named_ancestor(
+    tmp_path: Path,
+) -> None:
+    """A scoped search descends a secret-named folder that holds a declared root.
+
+    VR-cfdcd8f8 narrower case: a declared root nested under a secret-named
+    ancestor that is not itself declared must still be reached by a scoped
+    grep on the outer root, while unrelated secret folders stay skipped.
+    """
+    workspace = tmp_path / "workspace"
+    secret_ancestor = workspace / ".ssh"
+    secret_ancestor.mkdir(parents=True)
+    declared = secret_ancestor / "config.d"
+    declared.mkdir()
+    (declared / "conf").write_text("Host nested\\n")
+    (workspace / "plain.md").write_text("Host outer\\n")
+    provider = FilesystemProvider([workspace, declared])
+
+    hits, err = provider.call("fs_grep", {"query": "Host", "path": "workspace"})
+    assert not err
+    assert "Host outer" in hits
+    assert "Host nested" in hits
+
+
+def test_grep_does_not_crawl_undeclared_siblings_inside_a_secret_ancestor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-a32874b3 (round 4): a secret ancestor's excluded siblings are not crawled.
+
+    When a declared root sits beneath an undeclared secret-named folder
+    (e.g. workspace/.aws/public), a scoped grep must reach it without
+    descending into the folder's unrelated sibling subtrees (workspace/.aws/
+    cache), which would otherwise drain the budget and be reported unreadable
+    before the declared root is reached.
+    """
+    workspace = tmp_path / "workspace"
+    declared = workspace / ".aws" / "public"
+    declared.mkdir(parents=True)
+    (declared / "note.md").write_text("Host prod\n")
+    cache = workspace / ".aws" / "cache"
+    cache.mkdir()
+    for i in range(50):
+        (cache / f"token-{i:02}.json").write_text("token noise\n")
+    unreadable = workspace / ".aws" / "private"
+    unreadable.mkdir()
+    (unreadable / "x").write_text("secret\n")
+
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 20)
+
+    real_scandir = provider_fs.os.scandir
+
+    def scandir_denying_private(path):
+        if str(path) == str(unreadable):
+            raise PermissionError(13, "Permission denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(provider_fs.os, "scandir", scandir_denying_private)
+
+    provider = FilesystemProvider([workspace, declared])
+    hits, err = provider.call("fs_grep", {"query": "Host", "path": "workspace"})
+    assert not err
+    assert "Host prod" in hits
+    # The excluded sibling subtree was not crawled, so it neither drained the
+    # budget nor produced an unreadable-excluded notice.
+    assert "search incomplete" not in hits
+    assert "could not be read" not in hits
+
+
+def test_list_does_not_stat_entries_past_the_cap(tmp_path: Path, monkeypatch) -> None:
+    """VR-88007fd8: entries past MAX_LIST_ENTRIES are not resolved or statted.
+
+    A capped listing must not stat every remaining entry (unbounded work, and
+    a later permission error must not abort the listing): with a symlink past
+    the cap into an execute-only directory, fs_list still returns the capped
+    truncated listing and only resolves the entries it shows.
+    """
+    import os
+
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    for i in range(4):
+        (root / f"a{i}.md").write_text("x")
+    restricted = root / "restricted"
+    restricted.mkdir()
+    (restricted / "f.txt").write_text("x")
+    os.chmod(restricted, stat.S_IXUSR)  # execute-only dir: the test's precondition
+    (root / "z_link.txt").symlink_to(restricted / "f.txt")
+
+    lstat_calls: list[str] = []
+    real_lstat = provider_fs._lstat_within
+
+    def spy_lstat(file_root, real, **kwargs):
+        lstat_calls.append(real.name)
+        return real_lstat(file_root, real, **kwargs)
+
+    monkeypatch.setattr(provider_fs, "_lstat_within", spy_lstat)
+
+    try:
+        text, is_error = FilesystemProvider([root]).call("fs_list", {})
+    finally:
+        os.chmod(restricted, stat.S_IRWXU)  # restore for teardown
+    assert not is_error
+    # The capped listing is returned (truncated) and does not stat past-cap
+    # entries, so the symlink into the 0o111 directory neither aborts it nor
+    # is resolved; only the entries shown before the cap were statted.
+    assert "truncated" in text
+    assert "z_link.txt" not in text
+    assert "z_link.txt" not in lstat_calls
+    # Every statted entry is one that was shown before the cap (the directory
+    # and the first ordinary file); nothing past the cap is resolved.
+    assert len(lstat_calls) <= 2, lstat_calls
+
+
+def test_list_past_cap_keeps_a_declared_secret_root_and_skips_a_hidden_symlink(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-88007fd8/VR-fe7c4622: the past-cap probe is not blind to secret names.
+
+    A declared secret-named root past the cap still means the listing is
+    truncated (it would be shown), while a symlink past the cap that points
+    at a secret target does not by itself fake truncation when it is the only
+    leftover. The probe distinguishes a declared root from a hidden symlink.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    # Directories sort before files, so two ordinary directories fill the cap
+    # and the declared secret-named root ``credentials/`` lands past it.
+    (root / "a").mkdir()
+    (root / "b").mkdir()
+    (root / "credentials").mkdir()
+    (root / "credentials" / "config").write_text("Host prod\n")
+    provider = FilesystemProvider([root, root / "credentials"])
+    text, is_error = provider.call("fs_list", {"path": root.name})
+    assert not is_error
+    assert "a/" in text
+    assert "b/" in text
+    assert "credentials/" not in text
+    assert "truncated" in text
+
+    # A hidden symlink past the cap, with nothing else shown past the cap,
+    # must not by itself be treated as a shown entry. Cap 2 with two ordinary
+    # entries and one symlink to a secret target: the symlink is not shown
+    # and the listing must not report truncation.
+    root2 = tmp_path / "root2"
+    root2.mkdir()
+    (root2 / "a.md").write_text("x")
+    (root2 / "b.md").write_text("x")
+    secret_dir = root2 / ".ssh"
+    secret_dir.mkdir()
+    (secret_dir / "id_rsa").write_text("PRIVATE KEY\n")
+    (root2 / "z_link.txt").symlink_to(secret_dir / "id_rsa")
+    provider2 = FilesystemProvider([root2])
+    text2, err2 = provider2.call("fs_list", {})
+    assert not err2
+    assert "z_link.txt" not in text2
+    assert "id_rsa" not in text2
+    assert "truncated" not in text2
+
+
+def test_list_stops_probing_once_truncated_is_established(tmp_path: Path, monkeypatch) -> None:
+    """VR-88007fd8 / Greptile P2: past-cap probes stop on truncation and stay bounded."""
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    for i in range(20):
+        (root / f"a{i:02}.md").write_text("x")
+    for i in range(20):
+        (root / f"k{i:02}.pem").write_text("SECRET\n")
+
+    provider = FilesystemProvider([root])
+    contained_calls: list[str] = []
+    real_contained = provider._contained
+
+    def spy_contained(path: Path):
+        contained_calls.append(path.name)
+        return real_contained(path)
+
+    monkeypatch.setattr(provider, "_contained", spy_contained)
+    text, is_error = provider.call("fs_list", {})
+    assert not is_error
+    assert "truncated" in text
+    # Two shown entries + at most one probe to establish truncation.
+    assert len(contained_calls) <= 3, contained_calls
+
+    # Declared .ssh root with 2 ordinary files followed by many excluded .pem
+    # files: probes past the cap must stay bounded by MAX_LIST_ENTRIES.
+    ssh_root = tmp_path / ".ssh"
+    ssh_root.mkdir()
+    (ssh_root / "a.md").write_text("x")
+    (ssh_root / "b.md").write_text("x")
+    for i in range(50):
+        (ssh_root / f"k{i:02}.pem").write_text("SECRET\n")
+    ssh_provider = FilesystemProvider([ssh_root])
+    ssh_calls: list[str] = []
+    real_ssh_contained = ssh_provider._contained
+
+    def spy_ssh_contained(path: Path):
+        ssh_calls.append(path.name)
+        return real_ssh_contained(path)
+
+    monkeypatch.setattr(ssh_provider, "_contained", spy_ssh_contained)
+    ssh_text, ssh_err = ssh_provider.call("fs_list", {})
+    assert not ssh_err
+    assert "truncated" not in ssh_text
+    assert len(ssh_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, ssh_calls
+
+    # Ordinary-named symlinks to excluded secrets past the cap: probes stay
+    # bounded. Once the budget is spent the remaining symlinks are
+    # unevaluated (a non-secret name could be a showable symlink), so the
+    # listing fails closed with a truncation marker instead of claiming a
+    # completeness it cannot prove. A single hidden symlink within the
+    # budget still does not fake truncation (see the test above).
+    link_root = tmp_path / "links"
+    link_root.mkdir()
+    (link_root / "a.md").write_text("x")
+    (link_root / "b.md").write_text("x")
+    (link_root / "z_secret.pem").write_text("SECRET\n")
+    for i in range(50):
+        (link_root / f"z{i:02}.txt").symlink_to(link_root / "z_secret.pem")
+    link_provider = FilesystemProvider([link_root])
+    link_calls: list[str] = []
+    real_link_contained = link_provider._contained
+
+    def spy_link_contained(path: Path):
+        link_calls.append(path.name)
+        return real_link_contained(path)
+
+    monkeypatch.setattr(link_provider, "_contained", spy_link_contained)
+    link_text, link_err = link_provider.call("fs_list", {})
+    assert not link_err
+    assert "truncated" in link_text
+    assert len(link_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, link_calls
+
+
+def test_list_truncates_when_probe_budget_is_spent_before_a_showable_entry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-f3d8b657: exhausting past-cap probes must not silently omit entries.
+
+    Secret files spend the probe budget, then an ordinary file follows: the
+    ordinary file is never evaluated, so the listing must say it was
+    truncated on its name alone, without probing it. The same holds for a
+    secret-named symlink to a declared root after secret-named folders spend
+    the budget.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("a0.md", "a1.md", "b0.pem", "b1.pem", "z_important.md"):
+        (root / name).write_text("x")
+    provider = FilesystemProvider([root])
+    contained_calls: list[str] = []
+    real_contained = provider._contained
+
+    def spy_contained(path: Path):
+        contained_calls.append(path.name)
+        return real_contained(path)
+
+    monkeypatch.setattr(provider, "_contained", spy_contained)
+    text, is_error = provider.call("fs_list", {})
+    assert not is_error
+    assert "a0.md" in text and "a1.md" in text
+    assert "z_important.md" not in text
+    assert "truncated" in text
+    # Two shown entries plus two probes for the secret files; the ordinary
+    # file past the spent budget is decided by name, never probed.
+    assert "z_important.md" not in contained_calls
+    assert len(contained_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, contained_calls
+
+    # Directories sort before files: a/ and b/ fill the cap, c0.key/ and
+    # c1.key/ spend the probe budget, then a secret-named symlink to a
+    # declared root follows and must still mark the listing truncated.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    for name in ("a", "b", "c0.key", "c1.key"):
+        (ws / name).mkdir()
+    (ws / "credentials").symlink_to(shared, target_is_directory=True)
+    ws_text, ws_err = FilesystemProvider([ws, shared]).call("fs_list", {"path": "ws"})
+    assert not ws_err
+    assert "a/" in ws_text and "b/" in ws_text
+    assert "credentials/" not in ws_text
+    assert "truncated" in ws_text
+
+
+def test_grep_skips_ordinary_entries_inside_a_secret_ancestor(tmp_path: Path, monkeypatch) -> None:
+    """Greptile P2 / VR-a32874b3: secret ancestors do not scandir unrelated siblings.
+
+    A scoped grep of an outer root must reach declared roots nested at
+    arbitrary depth beneath secret-named ancestors without calling os.scandir
+    on those ancestors or enumerating their unrelated files and folders.
+    """
+    workspace = tmp_path / "workspace"
+    declared = workspace / ".aws" / "sub" / "deep" / "public"
+    declared.mkdir(parents=True)
+    (declared / "note.md").write_text("Host prod\n")
+    # Direct ordinary files, secret files, and subdirectories inside both the
+    # secret ancestor and an intermediate directory beneath it.
+    for i in range(200):
+        (workspace / ".aws" / f"sibling-{i:03}.txt").write_text("noise\n")
+        (workspace / ".aws" / f"key-{i:03}.pem").write_text("SECRET\n")
+        (workspace / ".aws" / "sub" / f"mid-{i:03}.txt").write_text("noise\n")
+    noisy = workspace / ".aws" / "cache"
+    noisy.mkdir()
+    for i in range(200):
+        (noisy / f"file-{i:03}.txt").write_text("noise\n")
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 10)
+
+    scandir_paths: list[Path] = []
+    real_scandir = provider_fs.os.scandir
+
+    def spy_scandir(path):
+        scandir_paths.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(provider_fs.os, "scandir", spy_scandir)
+
+    for roots in ([workspace, declared], [declared, workspace]):
+        scandir_paths.clear()
+        provider = FilesystemProvider(roots)
+        hits, err = provider.call("fs_grep", {"query": "Host", "path": "workspace"})
+        assert not err
+        assert "Host prod" in hits
+        assert "search incomplete" not in hits
+        assert "sibling-000" not in hits
+        assert "mid-000" not in hits
+        assert "file-000" not in hits
+        assert (workspace / ".aws") not in scandir_paths
+        assert (workspace / ".aws" / "sub") not in scandir_paths
+        assert (workspace / ".aws" / "sub" / "deep") not in scandir_paths
+
+
+def test_grep_secret_ancestor_traversal_is_bounded_by_entry_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Traversal toward many declared roots under a secret ancestor stays bounded.
+
+    The nested declared roots are deliberately empty: no file inside them
+    can spend the entry budget through ``_read_dir``, so only the debit in
+    ``_secret_ancestor_children`` can bound this traversal. Removing that
+    debit would let every nested root be descended and scanned.
+    """
+    workspace = tmp_path / "workspace"
+    roots = [workspace]
+    for i in range(10):
+        declared = workspace / ".aws" / f"d{i:02}" / "public"
+        declared.mkdir(parents=True)
+        roots.append(declared)
+    monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 4)
+
+    scandir_paths: list[Path] = []
+    real_scandir = provider_fs.os.scandir
+
+    def spy_scandir(path):
+        scandir_paths.append(Path(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(provider_fs.os, "scandir", spy_scandir)
+
+    provider = FilesystemProvider(roots)
+    text, err = provider.call("fs_grep", {"query": "needle", "path": "workspace"})
+    assert not err
     assert "No matches" in text
     assert "search incomplete" in text
+    # Without the budget debit in _secret_ancestor_children, all 10 nested
+    # roots would be descended and scanned (11 scandir calls in total), and
+    # the search would wrongly report itself complete.
+    assert len(scandir_paths) <= provider_fs.MAX_GREP_ENTRIES + 1, scandir_paths
+    assert not any(path.name == "public" for path in scandir_paths), scandir_paths
 
 
 def test_entry_budget_counts_folders_and_stops_before_descending_past_it(
@@ -506,8 +982,11 @@ def test_entry_budget_counts_folders_and_stops_before_descending_past_it(
     assert not is_error
     assert "No matches" in text
     assert "search incomplete" in text
-    # The root, then only the five folders the budget paid for; none of their children.
-    assert len(visited) == 6
+    # The budget is shared across entries, so the root's 30 subfolders exhaust
+    # it in one read and the walk stops there: nothing past the budget is
+    # descended, and the number of directories read stays bounded by the budget
+    # plus one, however large the tree is.
+    assert len(visited) <= provider_fs.MAX_GREP_ENTRIES + 1
     assert not any(v.endswith("inner") for v in visited)
 
 
@@ -530,10 +1009,10 @@ def test_files_that_fail_to_open_do_not_spend_the_file_budget(notes: Path, monke
     (notes / "zz.md").write_text("needle here\n")
     real_open_file = provider_fs._open_file
 
-    def refuse_locked(root: Path, real: Path):
+    def refuse_locked(root: Path, real: Path, **kwargs):
         if "locked" in real.name:
             raise PermissionError(13, "Permission denied")
-        return real_open_file(root, real)
+        return real_open_file(root, real, **kwargs)
 
     monkeypatch.setattr(provider_fs, "_open_file", refuse_locked)
     text, _ = FilesystemProvider([notes]).call("fs_grep", {"query": "needle"})
@@ -551,10 +1030,10 @@ def test_a_clean_miss_is_not_claimed_when_a_file_could_not_be_opened(
     (notes / "locked.md").write_text("needle\n")
     real_open_file = provider_fs._open_file
 
-    def refuse_locked(root: Path, real: Path):
+    def refuse_locked(root: Path, real: Path, **kwargs):
         if real.name == "locked.md":
             raise PermissionError(13, "Permission denied")
-        return real_open_file(root, real)
+        return real_open_file(root, real, **kwargs)
 
     monkeypatch.setattr(provider_fs, "_open_file", refuse_locked)
     text, is_error = FilesystemProvider([notes]).call("fs_grep", {"query": "needle"})

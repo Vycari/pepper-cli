@@ -406,6 +406,9 @@ Notes:
   same. The server also has to have client tools turned on
   (`client_tools_enabled`); with the flag off your manifest is ignored and the
   turn runs exactly as it would have. `--tools-root` is an accepted alias.
+  Files that look like secrets (for example `.env` files, private keys and
+  credential folders) are excluded by default; pass `--allow-secret-files`
+  to include them.
 
 - **<a id="prompt-files-pepper-run"></a>Prompt files (`pepper run`).** A text file can be a
   script whose body is the prompt:

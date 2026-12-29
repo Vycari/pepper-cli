@@ -29,7 +29,7 @@ import re
 import stat
 import sys
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import IO, Any
@@ -96,6 +96,68 @@ IGNORED_NAMES = frozenset(
     }
 )
 
+#: Exact (lowercase) names that commonly hold secrets, excluded by default.
+#: This is a conservative safeguard on top of containment, not a substitute
+#: for it: a declared root is still the boundary, and files outside it are
+#: refused even when secret files are allowed. The list is deliberately
+#: bounded to well known credential files and folders. Template files such
+#: as ``.env.example`` are not secrets and stay readable (see
+#: :func:`_is_secret_name`). ``--allow-secret-files`` opts out of this
+#: exclusion for the whole invocation.
+SECRET_NAMES = frozenset(
+    {
+        ".env",
+        ".envrc",
+        ".git-credentials",
+        ".gnupg",
+        ".kube",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".aws",
+        ".ssh",
+        "credentials",
+        "credentials.json",
+    }
+)
+
+#: Suffixes (lowercase) that commonly mark private key or certificate
+#: material, excluded by default for the same reason as :data:`SECRET_NAMES`.
+SECRET_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx"})
+
+#: Final suffixes that mark a ``.env`` file as a template rather than a
+#: secret, so ``.env.example`` and friends stay readable by default.
+_ENV_TEMPLATE_SUFFIXES = frozenset({"example", "sample", "template", "dist"})
+
+#: Private key file name prefixes, excluding the public half (``.pub``).
+_PRIVATE_KEY_PREFIXES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
+
+
+def _is_secret_name(name: str) -> bool:
+    """Whether one path component looks like it holds a secret.
+
+    The comparison is lowercase, so ``.ENV`` and ``CERT.PEM`` are caught as
+    well as their usual spellings. ``.env`` and ``.env.*`` are secrets
+    unless the final suffix marks a template (``example``, ``sample``,
+    ``template`` or ``dist``). Public key halves (``id_rsa.pub``) are not
+    secrets.
+    """
+    lowered = name.lower()
+    if lowered in SECRET_NAMES:
+        return True
+    if lowered == ".env":
+        return True
+    if lowered.startswith(".env."):
+        final_suffix = lowered.rsplit(".", 1)[-1]
+        if final_suffix not in _ENV_TEMPLATE_SUFFIXES:
+            return True
+    if any(lowered.endswith(suffix) for suffix in SECRET_SUFFIXES):
+        return True
+    return any(
+        lowered.startswith(prefix) for prefix in _PRIVATE_KEY_PREFIXES
+    ) and not lowered.endswith(".pub")
+
+
 #: Suffixes treated as binary without reading them. The NUL-byte sniff below
 #: is the real test; this is the cheap one that avoids opening a 2 GB video
 #: to discover it is a video.
@@ -116,6 +178,10 @@ _SNIFF_BYTES = 8_000
 
 
 _OUTSIDE = "That path isn't inside the folder you shared, or doesn't exist."
+_SECRET_REFUSAL = (
+    "That path looks like it holds a secret, so it is excluded by default. "
+    "Pass --allow-secret-files to include secret files."
+)
 
 #: ``errno`` values an ``O_NOFOLLOW`` walk raises when a component that was a
 #: plain directory or file at check time is, by open time, a symlink, a
@@ -171,19 +237,25 @@ def _scan_fd(fd: int) -> list[tuple[str, bool]]:
         return [(e.name, e.is_dir()) for e in it]
 
 
-def _require_within(root: Path, fd: int) -> None:
+def _require_within(
+    root: Path, fd: int, *, secret_check: Callable[[Path], bool] | None = None
+) -> None:
     """Refuse unless the object open on ``fd`` lives inside ``root``.
 
     The check is on the handle, so swapping a name to point outside and back
     again around the open changes nothing: whatever was opened is what is
     judged. Where the handle cannot be located, refuse rather than fall back
-    to a pathname check that a swap can race.
+    to a pathname check that a swap can race. ``secret_check``, when given,
+    also refuses when the opened object's final path names a secret, so a
+    swap to an in-root secret file cannot slip past a pathname check.
     """
     where = _final_path(fd)
     if where is None:
         raise PathRefused(_NO_GUARANTEE)
     if not _is_within(where, root):
         raise PathRefused(_OUTSIDE)
+    if secret_check is not None and secret_check(where):
+        raise PathRefused(_SECRET_REFUSAL)
 
 
 def _read_capped_info(fh: IO[bytes]) -> tuple[str, bool]:
@@ -258,7 +330,9 @@ def _race_refusal(exc: OSError) -> PathRefused | None:
     return PathRefused(_OUTSIDE) if exc.errno in _RACE_ERRNOS else None
 
 
-def _open_file(root: Path, real: Path) -> IO[bytes]:
+def _open_file(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> IO[bytes]:
     """``real`` (resolved, inside ``root``) opened for reading, bound to what was opened.
 
     The file is opened ``O_NOFOLLOW | O_NONBLOCK`` relative to a descriptor for
@@ -270,7 +344,7 @@ def _open_file(root: Path, real: Path) -> IO[bytes]:
     """
     try:
         if not _HAS_DIRFD:
-            return _open_file_by_path(root, real)
+            return _open_file_by_path(root, real, secret_check=secret_check)
         parts = real.relative_to(root).parts
         parent = _open_dir_fd(root, parts[:-1])
         try:
@@ -299,25 +373,29 @@ def _wrap_regular(fd: int) -> IO[bytes]:
         raise
 
 
-def _open_file_by_path(root: Path, real: Path) -> IO[bytes]:
+def _open_file_by_path(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> IO[bytes]:
     # Opening a directory by path raises PermissionError on Windows, which
     # would read as "permission denied"; say "not a file" on every platform.
     if real.is_dir():
         raise PathRefused("That isn't a readable file.")
     fd = os.open(real, os.O_RDONLY | _O_BINARY | _O_NONBLOCK | _O_CLOEXEC)
     try:
-        _require_within(root, fd)
+        _require_within(root, fd, secret_check=secret_check)
     except BaseException:
         os.close(fd)
         raise
     return _wrap_regular(fd)
 
 
-def _lstat_within(root: Path, real: Path) -> os.stat_result:
+def _lstat_within(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> os.stat_result:
     """``lstat`` of ``real`` through its parent's descriptor; a symlink is a race."""
     try:
         if not _HAS_DIRFD:
-            return _stat_by_handle(root, real)
+            return _stat_by_handle(root, real, secret_check=secret_check)
         parts = real.relative_to(root).parts
         parent = _open_dir_fd(root, parts[:-1])
         try:
@@ -334,7 +412,9 @@ def _lstat_within(root: Path, real: Path) -> os.stat_result:
     return result
 
 
-def _stat_by_handle(root: Path, real: Path) -> os.stat_result:
+def _stat_by_handle(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> os.stat_result:
     """The no-``dir_fd`` stat: open ``real``, check where the handle lives, ``fstat`` it.
 
     The open follows links, so the stat describes what the name points at, and
@@ -342,13 +422,15 @@ def _stat_by_handle(root: Path, real: Path) -> os.stat_result:
     """
     fd = _open_for_check(real, directory=False)
     try:
-        _require_within(root, fd)
+        _require_within(root, fd, secret_check=secret_check)
         return os.fstat(fd)
     finally:
         os.close(fd)
 
 
-def _scan_dir(root: Path, real: Path) -> list[tuple[str, bool]]:
+def _scan_dir(
+    root: Path, real: Path, *, secret_check: Callable[[Path], bool] | None = None
+) -> list[tuple[str, bool]]:
     """``(name, is_dir)`` for ``real`` (resolved, inside ``root``), read through a descriptor.
 
     ``is_dir`` is read while the descriptor is open: a ``DirEntry`` from a
@@ -368,7 +450,7 @@ def _scan_dir(root: Path, real: Path) -> list[tuple[str, bool]]:
         raise
     try:
         if not _HAS_DIRFD:
-            _require_within(root, fd)
+            _require_within(root, fd, secret_check=secret_check)
         return _scan_fd(fd)
     finally:
         os.close(fd)
@@ -830,7 +912,10 @@ class _GrepBudget:
 class FilesystemProvider:
     """The three tools, bound to the roots one CLI invocation declared."""
 
-    def __init__(self, roots: Sequence[str | os.PathLike[str]]) -> None:
+    def __init__(
+        self, roots: Sequence[str | os.PathLike[str]], *, allow_secret_files: bool = False
+    ) -> None:
+        self._allow_secret_files = allow_secret_files
         resolved: list[_ResolvedRoot] = []
         seen: set[Path] = set()
         for raw in roots:
@@ -1161,6 +1246,71 @@ class FilesystemProvider:
                 return root.path
         raise PathRefused(_OUTSIDE)
 
+    def _has_secret_part(self, real: Path) -> bool:
+        """Whether any component of ``real`` below its root is a secret name.
+
+        Only parts below the declared root count, so a root that is itself
+        a folder named ``.ssh`` is not refused for its own name. The most
+        specific matching root wins: an inner declared root nested inside
+        an outer one is judged from the inner root, whatever their order.
+        Skipped entirely when secret files are allowed.
+        """
+        if self._allow_secret_files:
+            return False
+        matching = [r for r in self._roots if _is_within(real, r.path)]
+        if not matching:
+            raise PathRefused(_OUTSIDE)
+        root = max(matching, key=lambda r: len(r.path.parts))
+        rel = real.relative_to(root.path)
+        return any(_is_secret_name(part) for part in rel.parts)
+
+    def _is_declared_root(self, real: Path) -> bool:
+        """Whether ``real`` is itself one of the folders the user declared.
+
+        A folder with a secret-looking name (``.ssh``, ``.aws``) is still
+        listed when it is an explicitly declared root, because the user named
+        it on purpose: its contents are judged against the most specific root
+        by :meth:`_has_secret_part`, so ordinary files inside it stay readable
+        and only genuinely secret files inside it stay refused.
+        """
+        return any(_is_within(real, root.path) and real == root.path for root in self._roots)
+
+    def _contains_declared_root(self, real: Path) -> bool:
+        """Whether a declared root sits somewhere under ``real``.
+
+        A secret-named folder that is not itself declared can still hold an
+        explicitly declared root deeper down (for example ``.ssh`` containing
+        the declared ``.ssh/config.d``). The walk must descend through such a
+        folder to reach that root, while still never descending into a secret
+        folder that holds no declared root.
+        """
+        return any(_is_within(root.path, real) and root.path != real for root in self._roots)
+
+    def _inside_secret_ancestor(self, real: Path) -> bool:
+        """Whether ``real`` sits under a secret-named component below its root.
+
+        The most specific declared root wins, so a folder the user declared is
+        never an "ancestor secret" for its own contents. When this is true the
+        walk must not crawl the folder's unrelated siblings: only entries that
+        lead to a declared root may be descended, so an excluded secret subtree
+        cannot drain the grep budget or be reported unreadable.
+        """
+        matching = [r for r in self._roots if _is_within(real, r.path)]
+        if not matching:
+            return False
+        root = max(matching, key=lambda r: len(r.path.parts))
+        if real == root.path:
+            return False
+        rel = real.relative_to(root.path)
+        # The folder's own name counts when it is below the root: scanning the
+        # contents of a secret-named folder must not crawl its siblings.
+        return any(_is_secret_name(part) for part in rel.parts)
+
+    def _refuse_secret(self, real: Path) -> None:
+        """Refuse ``real`` if it names a secret file or sits under one."""
+        if self._has_secret_part(real):
+            raise PathRefused(_SECRET_REFUSAL)
+
     def _label_for(self, path: Path) -> str:
         """``root-name/relative/path`` — how a result names a file.
 
@@ -1187,22 +1337,69 @@ class FilesystemProvider:
             names = "\n".join(f"{_display_name(_label_text(r.label))}/" for r in self._roots)
             return f"Shared folders:\n{names}"
         target = self._resolve(relative) if relative else self._roots[0].path
+        self._refuse_secret(target)
         if not target.is_dir():
             raise PathRefused("That isn't a folder.")
         root = self._root_for(target)
         rows: list[str] = []
         truncated = False
         unshowable = 0
-        entries = sorted(_scan_dir(root, target), key=lambda e: (not e[1], e[0].lower()))
-        for name, _is_dir in entries:
+        probes = 0
+        entries = sorted(
+            _scan_dir(root, target, secret_check=self._has_secret_part),
+            key=lambda e: (not e[1], e[0].lower()),
+        )
+        for name, entry_is_dir in entries:
             if name in IGNORED_NAMES:
                 continue
             if not _showable(name):
                 unshowable += 1
                 continue
+            # Once the cap is reached the listing is truncated, but we still have to
+            # tell a genuinely hidden leftover (a secret file, a secret-named
+            # folder that is not a declared root, or a symlink to one) apart
+            # from a declared root that would still be shown: dropping the
+            # latter silently or truncating on the former would both be wrong.
+            # Each leftover is probed (within a bounded budget) to tell a
+            # genuinely hidden entry (a secret file, a symlink to a secret,
+            # or a broken link) from one that would still be shown, and a
+            # permission error on that probe skips it rather than aborting
+            # the listing.
             if len(rows) >= MAX_LIST_ENTRIES:
-                truncated = True
-                break
+                # Once truncation is established, only keep counting unshowable
+                # names; do not probe any further entries on disk.
+                if truncated:
+                    continue
+                if self._allow_secret_files:
+                    truncated = True
+                    continue
+                if probes >= MAX_LIST_ENTRIES:
+                    # The probe budget is spent, so this entry was never
+                    # evaluated. Decide from its name alone, with no further
+                    # filesystem probes: a non-secret name could be an
+                    # ordinary entry that would be shown, and a secret-named
+                    # folder could be a declared root (or a symlink to one),
+                    # so either sets truncated rather than silently omitting
+                    # a showable entry. A secret-named file can be neither
+                    # (roots are folders), and unshowable or ignored names
+                    # never reach here, so trailing excluded secrets alone
+                    # still do not fake truncation.
+                    if not _is_secret_name(name) or entry_is_dir:
+                        truncated = True
+                    continue
+                probes += 1
+                try:
+                    probe = self._contained(target / name)
+                except OSError:
+                    probe = None
+                if probe is None:
+                    continue
+                if _is_secret_name(name):
+                    if self._is_declared_root(probe):
+                        truncated = True
+                elif not self._has_secret_part(probe):
+                    truncated = True
+                continue
             # A listing names a symlink's target as if it were a file here,
             # and ``stat()`` follows the link — so an outward link would
             # publish an external file's existence and size. Same containment
@@ -1212,8 +1409,22 @@ class FilesystemProvider:
             real = self._contained(target / name)
             if real is None:
                 continue
+            # A secret name is hidden by default, but a folder the user
+            # declared explicitly stays: its own contents are judged by
+            # _has_secret_part below, so ordinary files are still shown and
+            # secret files inside it are still refused. An ordinary secret
+            # file is refused here, and a secret-named folder that is not a
+            # declared root is refused as a whole.
+            if (
+                not self._allow_secret_files
+                and _is_secret_name(name)
+                and not self._is_declared_root(real)
+            ):
+                continue
+            if self._has_secret_part(real):
+                continue
             try:
-                info = _lstat_within(self._root_for(real), real)
+                info = _lstat_within(self._root_for(real), real, secret_check=self._has_secret_part)
             except PathRefused:
                 # Replaced by a link between the check and the stat: not
                 # listed, like any other entry outside the grant.
@@ -1246,7 +1457,8 @@ class FilesystemProvider:
         if not relative:
             raise PathRefused("Which file? `path` is required.")
         target = self._resolve(relative)
-        with _open_file(self._root_for(target), target) as fh:
+        self._refuse_secret(target)
+        with _open_file(self._root_for(target), target, secret_check=self._has_secret_part) as fh:
             if _is_binary(fh, target):
                 raise PathRefused("That file is binary — there's no text to read.")
             text = _read_capped(fh)
@@ -1256,12 +1468,12 @@ class FilesystemProvider:
         """Yield candidate files under ``start``, ignoring the usual noise.
 
         Every yielded file and every subfolder spends one of ``budget``'s
-        entries; a subfolder is paid for before it is descended, and the ones
-        the budget cannot cover are not descended at all. When the budget is
-        spent with entries still unvisited, ``budget.exhausted`` is set before
-        the walk stops, so the caller can tell a search that ran out of walk
-        from one that finished. A folder that cannot be listed is counted in
-        ``budget.unreadable`` rather than skipped in silence.
+        entries; :meth:`_read_dir` debits each entry it reads, including the
+        ones it skips for secrecy, so a folder larger than the allowance is
+        cut and ``budget.exhausted`` is set before the walk stops, letting the
+        caller tell a search that ran out of walk from one that finished. A
+        folder that cannot be listed is counted in ``budget.unreadable`` rather
+        than skipped in silence.
 
         Order is depth-first, files before subfolders, each sorted by name —
         but only within the slice :meth:`_read_dir` read, which is at most the
@@ -1276,47 +1488,111 @@ class FilesystemProvider:
         """
         pending = [start]
         while pending:
+            if budget.exhausted:
+                return
             dirpath = pending.pop()
             listing = self._read_dir(dirpath, budget)
             files = sorted(name for name, kind in listing if kind == "file")
             for filename in files:
-                if budget.entries_left <= 0:
-                    budget.exhausted = True
-                    return
-                budget.entries_left -= 1
                 yield dirpath / filename
             subdirs = sorted(name for name, kind in listing if kind != "file")
-            if len(subdirs) > budget.entries_left:
-                del subdirs[budget.entries_left :]
-                budget.exhausted = True
-            budget.entries_left -= len(subdirs)
+            if budget.exhausted:
+                return
             descend = {name for name, kind in listing if kind == "dir"}
             pending.extend(dirpath / d for d in reversed(subdirs) if d in descend)
 
-    @staticmethod
-    def _read_dir(dirpath: Path, budget: _GrepBudget) -> list[tuple[str, str]]:
+    def _secret_ancestor_children(
+        self, dirpath: Path, budget: _GrepBudget
+    ) -> list[tuple[str, str]]:
+        """Direct child folders of ``dirpath`` that lead to a declared root.
+
+        When ``dirpath`` sits inside an undeclared secret-named ancestor,
+        every ordinary sibling inside it is excluded. Stepping straight to the
+        child names derived from ``self._roots`` avoids ``os.scandir`` over
+        unrelated siblings while keeping traversal toward nested declared roots
+        bounded by ``budget``.
+        """
+        child_names: list[str] = []
+        seen: set[str] = set()
+        for root in self._roots:
+            if _is_within(root.path, dirpath) and root.path != dirpath:
+                child_name = root.path.relative_to(dirpath).parts[0]
+                if child_name not in seen and child_name not in IGNORED_NAMES:
+                    seen.add(child_name)
+                    child_names.append(child_name)
+        listing: list[tuple[str, str]] = []
+        for child_name in child_names:
+            try:
+                st = (dirpath / child_name).lstat()
+            except OSError:
+                budget.unreadable += 1
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            budget.entries_left -= 1
+            if budget.entries_left < 0:
+                budget.exhausted = True
+                break
+            listing.append((child_name, "dir"))
+        return listing
+
+    def _read_dir(self, dirpath: Path, budget: _GrepBudget) -> list[tuple[str, str]]:
         """At most ``entries_left + 1`` ``(name, kind)`` pairs from ``dirpath``.
 
         ``kind`` is ``"dir"``, ``"link-dir"`` (a symlinked folder, never
         descended) or ``"file"``. Ignored names are dropped as they are read
         and cost nothing; there are only a handful of them, so they cannot
-        stretch the read. The extra entry past the allowance is what tells a
-        folder that fits from one that was cut. A listing that fails part way
-        keeps what it read and counts the folder as unreadable.
+        stretch the read. Every other entry, shown or skipped for being a
+        secret name, spends one entry of the shared budget: a secret name
+        matches unbounded patterns (every ``*.pem`` in a folder, say), so it
+        must not be free. Running out of budget stops the read, marks the
+        search exhausted, and lets the walk stop, unless secret files are
+        allowed. A listing that fails part way keeps what it read and counts
+        the folder as unreadable.
         """
+        if not self._allow_secret_files and self._inside_secret_ancestor(dirpath):
+            return self._secret_ancestor_children(dirpath, budget)
         listing: list[tuple[str, str]] = []
         try:
             with os.scandir(dirpath) as it:
                 for entry in it:
                     if entry.name in IGNORED_NAMES:
                         continue
+                    if not self._allow_secret_files and _is_secret_name(entry.name):
+                        # A secret name matches unbounded patterns (every
+                        # ``*.pem`` in a folder, say), so it must not be free:
+                        # it spends the same entry allowance as a shown entry.
+                        # But a folder the user declared explicitly is still
+                        # walked, so scoped searches reach ordinary files under
+                        # a secret-named nested root; only genuinely secret
+                        # files inside it stay refused by _has_secret_part.
+                        budget.entries_left -= 1
+                        if budget.entries_left < 0:
+                            budget.exhausted = True
+                            break
+                        if entry.is_dir() and not entry.is_symlink():
+                            candidate = (dirpath / entry.name).resolve(strict=False)
+                            # Keep a secret-named folder when it is a declared
+                            # root or holds one, so a scoped search reaches the
+                            # roots nested beneath a secret-named ancestor.
+                            if self._is_declared_root(candidate) or self._contains_declared_root(
+                                candidate
+                            ):
+                                listing.append((entry.name, "dir"))
+                            continue
+                        continue
                     if entry.is_dir():
                         kind = "link-dir" if entry.is_symlink() else "dir"
                     else:
                         kind = "file"
-                    listing.append((entry.name, kind))
-                    if len(listing) > budget.entries_left:
+                    # Debit before appending so the walk never yields past the
+                    # entry cap: the entry that would exceed the budget is not
+                    # listed (and not searched), and marks the search exhausted.
+                    budget.entries_left -= 1
+                    if budget.entries_left < 0:
+                        budget.exhausted = True
                         break
+                    listing.append((entry.name, kind))
         except OSError:
             budget.unreadable += 1
         return listing
@@ -1402,6 +1678,7 @@ class FilesystemProvider:
             raise PathRefused("What should I search for? `query` is required.")
         if relative:
             start = self._resolve(relative)
+            self._refuse_secret(start)
             if not start.is_dir():
                 raise PathRefused("That isn't a folder.")
             starts: tuple[Path, ...] = (start,)
@@ -1427,6 +1704,11 @@ class FilesystemProvider:
             real = self._contained(candidate)
             if real is None or real.suffix.lower() in BINARY_SUFFIXES:
                 continue
+            # A symlinked file with an innocent name can still resolve to a
+            # secret file inside the root, so the candidate is judged on its
+            # resolved parts below the root, not only on the name walked to.
+            if self._has_secret_part(real):
+                continue
             label = self._label_for(real)
             if not _showable(label):
                 # A hit here could not be named in the answer, so it is not
@@ -1437,7 +1719,7 @@ class FilesystemProvider:
                 budget.exhausted = True
                 break
             try:
-                fh = _open_file(self._root_for(real), real)
+                fh = _open_file(self._root_for(real), real, secret_check=self._has_secret_part)
             except (OSError, PathRefused):
                 # One unreadable, non-regular or just-replaced file does not
                 # fail a search over a folder, and costs nothing against the
@@ -1557,6 +1839,8 @@ __all__ = [
     "MAX_PATH_CHARS",
     "MAX_QUERY_CHARS",
     "MAX_READ_BYTES",
+    "SECRET_NAMES",
+    "SECRET_SUFFIXES",
     "FilesystemProvider",
     "PathRefused",
 ]
