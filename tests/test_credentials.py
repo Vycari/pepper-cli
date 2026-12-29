@@ -734,7 +734,11 @@ def test_acl_is_private_only_for_owner_and_system() -> None:
 def test_save_writes_private_windows_acl(tmp_home: Path) -> None:
     path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     owner_sid, allowed = credentials._windows_acl_principals(path)
-    assert credentials._acl_is_private(owner_sid, allowed)
+    current_user_sid = credentials._current_windows_user_sid()
+    # Owner must be the TokenUser SID, not TokenOwner: an elevated login must
+    # not stamp BUILTIN Administrators as owner and lock out normal terminals.
+    assert owner_sid == current_user_sid
+    assert credentials._acl_is_private(owner_sid, allowed, expected_owner_sid=current_user_sid)
     assert credentials.load().token.get_secret_value() == "pep_pat_abc"
 
 
@@ -764,8 +768,16 @@ class _FakeAdvapi32:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple]] = []
         self.dacl_defaulted_argcount: int | None = None
+        self.error_code = 5
+        self.last_error = 5
         self.fail_get_dacl = False
-        self.fail_set = False
+        self.fail_set_named = False
+        self.fail_get_security_info = False
+        self.fail_open_process_token = False
+        self.fail_get_ace = False
+        self.null_descriptor = False
+        self.null_dacl = False
+        self.null_ace = False
         # A readable ACL buffer with one allow ACE so _dacl_principals parses
         # one entry; the SID string comes from the mocked ConvertSidToStringSidW.
         import ctypes as _ct
@@ -828,6 +840,12 @@ class _FakeAdvapi32:
             return self._get_security_info
         if name == "ConvertSidToStringSidW":
             return self._sid_string
+        if name == "ConvertStringSidToSidW":
+            return self._string_to_sid
+        if name == "OpenProcessToken":
+            return self._open_process_token
+        if name == "GetTokenInformation":
+            return self._get_token_information
         if name == "GetAce":
             return self._get_ace
         raise AttributeError(name)
@@ -840,19 +858,20 @@ class _FakeAdvapi32:
             None if defaulted is None else getattr(getattr(defaulted, "_obj", None), "_type_", None)
         )
         if self.fail_get_dacl:
+            self.last_error = self.error_code
             return 0
-        # Only publish the DACL when the caller gave us somewhere to put it.
-        if dacl is not None and getattr(getattr(dacl, "_obj", None), "value", None) is not None:
+        # Only publish the DACL when the caller gave us a writable c_void_p.
+        # A byref over an initialized c_void_p has _obj.value None, so presence
+        # is checked with hasattr, never by testing the current value.
+        if (
+            not self.null_dacl
+            and dacl is not None
+            and hasattr(getattr(dacl, "_obj", None), "value")
+        ):
             dacl._obj.value = self._dacl_ptr
-        if (
-            present is not None
-            and getattr(getattr(present, "_obj", None), "value", None) is not None
-        ):
+        if present is not None and hasattr(getattr(present, "_obj", None), "value"):
             present._obj.value = 1
-        if (
-            defaulted is not None
-            and getattr(getattr(defaulted, "_obj", None), "value", None) is not None
-        ):
+        if defaulted is not None and hasattr(getattr(defaulted, "_obj", None), "value"):
             defaulted._obj.value = 0
         return 1
 
@@ -863,48 +882,93 @@ class _FakeAdvapi32:
                 (sddl, revision, descriptor, size),
             )
         )
-        if descriptor is not None and hasattr(descriptor, "value"):
-            descriptor.value = 0x2000
+        if (
+            not self.null_descriptor
+            and descriptor is not None
+            and hasattr(getattr(descriptor, "_obj", None), "value")
+        ):
+            descriptor._obj.value = 0x2000
         return 1
 
     def _set_named(self, *args):
         self.calls.append(("SetNamedSecurityInfoW", args))
+        if self.fail_set_named:
+            return self.error_code
         return 0
 
     def _get_named(self, *args):
         self.calls.append(("GetNamedSecurityInfoW", args))
         # (path, objectType, info, owner*, group*, dacl*, sacl*, sd*)
         owner, dacl, sd = args[3], args[5], args[7]
-        if owner is not None and getattr(owner, "_obj", None) is not None:
+        if owner is not None and hasattr(getattr(owner, "_obj", None), "value"):
             owner._obj.value = 0x4000
-        if dacl is not None and getattr(dacl, "_obj", None) is not None:
+        if (
+            not self.null_dacl
+            and dacl is not None
+            and hasattr(getattr(dacl, "_obj", None), "value")
+        ):
             dacl._obj.value = self._dacl_ptr
-        if sd is not None and getattr(sd, "_obj", None) is not None:
+        if sd is not None and hasattr(getattr(sd, "_obj", None), "value"):
             sd._obj.value = 0x2000
         return 0
 
     def _get_security_info(self, *args):
         self.calls.append(("GetSecurityInfo", args))
+        if self.fail_get_security_info:
+            return self.error_code
         # (handle, objectType, info, owner*, group*, dacl*, sacl*, sd*)
         owner, dacl, sd = args[3], args[5], args[7]
-        if owner is not None and getattr(owner, "_obj", None) is not None:
+        if owner is not None and hasattr(getattr(owner, "_obj", None), "value"):
             owner._obj.value = 0x4000
-        if dacl is not None and getattr(dacl, "_obj", None) is not None:
+        if (
+            not self.null_dacl
+            and dacl is not None
+            and hasattr(getattr(dacl, "_obj", None), "value")
+        ):
             dacl._obj.value = self._dacl_ptr
-        if sd is not None and getattr(sd, "_obj", None) is not None:
+        if sd is not None and hasattr(getattr(sd, "_obj", None), "value"):
             sd._obj.value = 0x2000
         return 0
 
     def _sid_string(self, sid_ptr, text):
         self.calls.append(("ConvertSidToStringSidW", (sid_ptr, text)))
-        if text is not None:
+        if text is not None and hasattr(getattr(text, "_obj", None), "value"):
             text._obj.value = "S-1-5-21-1-2-3-1001"
+        return 1
+
+    def _string_to_sid(self, sid_str, sid_ptr):
+        self.calls.append(("ConvertStringSidToSidW", (sid_str, sid_ptr)))
+        if sid_ptr is not None and hasattr(getattr(sid_ptr, "_obj", None), "value"):
+            sid_ptr._obj.value = 0x5000
+        return 1
+
+    def _open_process_token(self, process, access, token_handle):
+        self.calls.append(("OpenProcessToken", (process, access, token_handle)))
+        if self.fail_open_process_token:
+            self.last_error = self.error_code
+            return 0
+        if token_handle is not None and hasattr(getattr(token_handle, "_obj", None), "value"):
+            token_handle._obj.value = 0x6000
+        return 1
+
+    def _get_token_information(self, token, info_class, buf, buf_len, return_len):
+        self.calls.append(("GetTokenInformation", (token, info_class, buf, buf_len, return_len)))
+        needed = ctypes.sizeof(ctypes.c_void_p)
+        if return_len is not None and hasattr(getattr(return_len, "_obj", None), "value"):
+            return_len._obj.value = needed
+        if buf is None or buf_len < needed:
+            self.last_error = 122  # ERROR_INSUFFICIENT_BUFFER
+            return 0
+        ctypes.memmove(buf, ctypes.byref(ctypes.c_void_p(self._OWNER_SID_PTR)), needed)
         return 1
 
     def _get_ace(self, dacl, index, ace_ptr):
         self.calls.append(("GetAce", (dacl, index, ace_ptr)))
-        if ace_ptr is not None:
-            ace_ptr._obj.value = self._ace_ptr
+        if self.fail_get_ace:
+            self.last_error = self.error_code
+            return 0
+        if ace_ptr is not None and hasattr(getattr(ace_ptr, "_obj", None), "value"):
+            ace_ptr._obj.value = 0 if self.null_ace else self._ace_ptr
         return 1
 
 
@@ -914,66 +978,77 @@ class _FakeKernel32:
         self.local_free_calls: list[int] = []
 
     def LocalFree(self, pointer):
-        self.local_free_calls.append(pointer)
+        val = pointer.value if hasattr(pointer, "value") else pointer
+        self.local_free_calls.append(val)
+
+    def GetCurrentProcess(self):
+        return 0x1000
+
+    def CloseHandle(self, handle):
+        return 1
 
 
-def _local_free_function(kernel: _FakeKernel32):
-    def LocalFree(pointer):
-        kernel.LocalFree(pointer)
+def _make_fn(handler):
+    def call(*args, **kwargs):
+        return handler(*args, **kwargs)
 
-    LocalFree.argtypes = None  # type: ignore[attr-defined]
-    LocalFree.restype = None  # type: ignore[attr-defined]
-    return LocalFree
+    call.argtypes = None  # type: ignore[attr-defined]
+    call.restype = None  # type: ignore[attr-defined]
+    return call
 
 
 def _install_windows_mocks(
     monkeypatch, fake: _FakeAdvapi32 | None = None
 ) -> tuple[_FakeAdvapi32, _FakeKernel32]:
     fake = fake if fake is not None else _FakeAdvapi32()
+    fake.last_error = fake.error_code
     kernel = _FakeKernel32(fake)
-    # The real advapi32 exposes each API as a ctypes function that carries
-    # .argtypes/.restype; the code assigns those. Build plain functions so
-    # they accept attribute assignment, and map each name to its fake handler.
-    namespace: dict[str, Any] = {}
-    for name in (
-        "GetSecurityDescriptorDacl",
-        "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-        "SetNamedSecurityInfoW",
-        "GetNamedSecurityInfoW",
-        "GetSecurityInfo",
-        "ConvertSidToStringSidW",
-        "GetAce",
-    ):
-        handler = getattr(fake, name)
+    # The real advapi32/kernel32 expose each API as a ctypes function that
+    # carries .argtypes/.restype; the code assigns those.
+    advapi_ns = {
+        name: _make_fn(getattr(fake, name))
+        for name in (
+            "GetSecurityDescriptorDacl",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            "SetNamedSecurityInfoW",
+            "GetNamedSecurityInfoW",
+            "GetSecurityInfo",
+            "ConvertSidToStringSidW",
+            "ConvertStringSidToSidW",
+            "OpenProcessToken",
+            "GetTokenInformation",
+            "GetAce",
+        )
+    }
+    kernel_ns = {
+        name: _make_fn(getattr(kernel, name))
+        for name in ("LocalFree", "GetCurrentProcess", "CloseHandle")
+    }
+    fake_advapi = SimpleNamespace(**advapi_ns)
+    fake_kernel = SimpleNamespace(**kernel_ns)
+    win_dll_calls: list[tuple[str, bool]] = []
 
-        def make(h=handler):
-            def call(*args, **kwargs):
-                return h(*args, **kwargs)
+    def fake_win_dll(name: str, use_last_error: bool = False):
+        win_dll_calls.append((name, use_last_error))
+        if name == "advapi32":
+            return fake_advapi
+        if name == "kernel32":
+            return fake_kernel
+        raise ValueError(f"Unexpected DLL: {name}")
 
-            return call
-
-        fn = make()
-        fn.argtypes = None  # type: ignore[attr-defined]
-        fn.restype = None  # type: ignore[attr-defined]
-        namespace[name] = fn
-    fake_advapi = SimpleNamespace(**namespace)
+    fake.win_dll_calls = win_dll_calls
     monkeypatch.setattr(sys, "platform", "win32")
-    # The code reads ctypes.get_last_error() on failure; provide it so the
-    # mocked OSError path is exercisable off Windows.
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: fake.last_error, raising=False)
     # load() on Windows checks the opened handle via msvcrt.get_osfhandle;
     # provide it so the fd-based ACL read is exercisable off Windows.
     if "msvcrt" not in sys.modules:
         monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
-    monkeypatch.setattr(
-        ctypes,
-        "windll",
-        SimpleNamespace(
-            advapi32=fake_advapi,
-            kernel32=SimpleNamespace(LocalFree=_local_free_function(kernel)),
-        ),
-        raising=False,
-    )
+    monkeypatch.setattr(ctypes, "WinDLL", fake_win_dll, raising=False)
+    # Production must reach advapi32/kernel32 only through the WinDLL
+    # accessors with use_last_error=True. Nulling ctypes.windll makes any
+    # leftover ctypes.windll call site fail here, even on a Windows host
+    # where the attribute exists for real.
+    monkeypatch.setattr(ctypes, "windll", None, raising=False)
     return fake, kernel
 
 
@@ -985,7 +1060,7 @@ def test_get_security_descriptor_dacl_takes_four_arguments(monkeypatch) -> None:
     target.write_text("server_url = 'http://example.com'\ntoken = 'x'\n")
     credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
     # The production code sets argtypes on the mocked callable before calling.
-    argtypes = ctypes.windll.advapi32.GetSecurityDescriptorDacl.argtypes
+    argtypes = ctypes.WinDLL("advapi32", use_last_error=True).GetSecurityDescriptorDacl.argtypes
     assert len(argtypes) == 4, argtypes
     # The fourth parameter must be a pointer to the defaulted flag.
     assert argtypes[3] == ctypes.POINTER(ctypes.c_int), argtypes
@@ -1038,18 +1113,43 @@ def test_save_on_windows_uses_the_fixed_four_argument_path(monkeypatch, tmp_home
 def test_save_sets_a_protected_owner_and_system_dacl_on_the_temp_file(
     monkeypatch, tmp_home: Path
 ) -> None:
-    """save() applies a protected DACL granting only the owner and SYSTEM.
+    """save() locks down the empty temp file with owner+DACL before writing the token.
 
-    Trace of the temp file: save() writes credentials.toml.tmp, reads its
-    current owner, replaces the DACL with ``D:P(A;;FA;;;owner)(A;;FA;;;SYSTEM)``
-    using DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION so
-    inherited parent ACEs are blocked, verifies it, then atomically replaces
-    the temp file.
+    Mock-order proof: the temp file is still size 0 when SetNamedSecurityInfoW
+    runs, the first ACL verification also sees size 0, and a second
+    verification runs after the token bytes are written and before replace.
     """
     fake = _FakeAdvapi32()
-    _install_windows_mocks(monkeypatch, fake)
+    _fake, kernel = _install_windows_mocks(monkeypatch, fake)
+    tmp_sizes_at_acl_set: list[int] = []
+    tmp_sizes_at_verify: list[int] = []
+    orig_set_named = fake._set_named
+    orig_get_named = fake._get_named
+
+    def check_empty_then_set(*args):
+        tmp_sizes_at_acl_set.append(Path(args[0]).stat().st_size)
+        return orig_set_named(*args)
+
+    def record_verify_size(*args):
+        if str(args[0]).endswith(".tmp"):
+            tmp_sizes_at_verify.append(Path(args[0]).stat().st_size)
+        return orig_get_named(*args)
+
+    monkeypatch.setattr(
+        ctypes.WinDLL("advapi32", use_last_error=True),
+        "SetNamedSecurityInfoW",
+        check_empty_then_set,
+    )
+    monkeypatch.setattr(
+        ctypes.WinDLL("advapi32", use_last_error=True),
+        "GetNamedSecurityInfoW",
+        record_verify_size,
+    )
     path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     assert path.exists()
+    assert tmp_sizes_at_acl_set == [0]
+    assert tmp_sizes_at_verify[0] == 0, tmp_sizes_at_verify
+    assert tmp_sizes_at_verify[-1] > 0, tmp_sizes_at_verify
     sddl_calls = [
         c for c in fake.calls if c[0] == "ConvertStringSecurityDescriptorToSecurityDescriptorW"
     ]
@@ -1069,15 +1169,25 @@ def test_save_sets_a_protected_owner_and_system_dacl_on_the_temp_file(
     set_args = fake.calls[set_indices[0]][1]
     assert set_args[0].endswith(".tmp"), set_args[0]
     assert set_args[1] == 1, set_args  # SE_FILE_OBJECT
-    # DACL_SECURITY_INFORMATION (0x4) | PROTECTED_DACL_SECURITY_INFORMATION (0x80000000)
-    assert set_args[2] == 0x80000004, set_args
-    # Verification must read the temp file ACL after SetNamedSecurityInfoW.
+    # OWNER (0x1) | DACL (0x4) | PROTECTED_DACL (0x80000000)
+    assert set_args[2] == 0x80000005, set_args
+    assert set_args[3].value == 0x5000, set_args[3]
+    assert set_args[5].value == fake._dacl_ptr, set_args[5]
+    # Descriptor (0x2000) and owner SID (0x5000) must be freed.
+    assert 0x2000 in kernel.local_free_calls
+    assert 0x5000 in kernel.local_free_calls
+    # Verification must read the temp file ACL after SetNamedSecurityInfoW,
+    # once before the token write and again before the atomic replace.
     verify_indices = [
         i
         for i, c in enumerate(fake.calls)
         if c[0] == "GetNamedSecurityInfoW" and c[1][0] == set_args[0]
     ]
-    assert verify_indices and verify_indices[-1] > set_indices[0], fake.calls
+    assert len(verify_indices) >= 2, fake.calls
+    assert verify_indices[0] > set_indices[0], fake.calls
+    assert set_args[5].value, "SetNamedSecurityInfoW must not receive a null DACL"
+    # Every WinDLL load must enable use_last_error=True.
+    assert all(use_err for _name, use_err in fake.win_dll_calls), fake.win_dll_calls
     # The final file must round-trip and load.
     assert credentials.load().token.get_secret_value() == "pep_pat_abc"
 
@@ -1094,7 +1204,11 @@ def test_save_blocks_inherited_aces_via_protected_dacl_flag(monkeypatch, tmp_hom
         protected = bool(args[2] & 0x80000000)
         return orig_set_named(*args)
 
-    monkeypatch.setattr(ctypes.windll.advapi32, "SetNamedSecurityInfoW", track_set_named)
+    monkeypatch.setattr(
+        ctypes.WinDLL("advapi32", use_last_error=True),
+        "SetNamedSecurityInfoW",
+        track_set_named,
+    )
     monkeypatch.setattr(
         credentials,
         "_dacl_principals",
@@ -1108,6 +1222,194 @@ def test_save_blocks_inherited_aces_via_protected_dacl_flag(monkeypatch, tmp_hom
     path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     assert path.exists()
     assert protected is True
+
+
+def _set_fake_ace_type(fake: _FakeAdvapi32, ace_type: int) -> None:
+    """Rewrite the fake ACE header returned by GetAce to ``ace_type``."""
+    ctypes.memmove(
+        fake._ace_buf,
+        ctypes.byref(credentials._AceHeader(AceType=ace_type, AceFlags=0, AceSize=20)),
+        ctypes.sizeof(credentials._AceHeader),
+    )
+
+
+def test_dacl_principals_rejects_non_zero_allow_ace_and_handles_null_dacl(monkeypatch) -> None:
+    """_dacl_principals fails closed on every non-zero allow ACE type and on null inputs.
+
+    Allow variants 4 (compound), 5 (object), 9 (callback conditional) and
+    11 (callback object) grant access like type 0 and must never be skipped.
+    Unknown types also refuse. Deny types may be ignored because they grant
+    nothing, but a deny-only DACL still fails the private check downstream
+    because no allow principal is recorded.
+    """
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    assert credentials._dacl_principals(0x4000, 0) == ("S-1-5-21-1-2-3-1001", [])
+    with pytest.raises(credentials.CredentialsError, match="no owner SID"):
+        credentials._dacl_principals(0, fake._dacl_ptr)
+
+    for ace_type in (4, 5, 9, 11, 2, 3, 7, 13):
+        _set_fake_ace_type(fake, ace_type)
+        with pytest.raises(
+            credentials.CredentialsError, match=f"Unsupported Windows ACE type {ace_type}"
+        ):
+            credentials._dacl_principals(0x4000, fake._dacl_ptr)
+
+    for ace_type in (1, 6, 10, 12):
+        _set_fake_ace_type(fake, ace_type)
+        assert credentials._dacl_principals(0x4000, fake._dacl_ptr) == (
+            "S-1-5-21-1-2-3-1001",
+            [],
+        )
+
+    _set_fake_ace_type(fake, 0)
+    fake.null_ace = True
+    with pytest.raises(credentials.CredentialsError, match="null ACE"):
+        credentials._dacl_principals(0x4000, fake._dacl_ptr)
+
+
+def test_save_refuses_when_dacl_contains_a_conditional_allow_ace(
+    monkeypatch, tmp_home: Path
+) -> None:
+    """End to end: a type 9 ACE in the verified DACL stops save() before replace."""
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    _set_fake_ace_type(fake, 9)
+    with pytest.raises(credentials.CredentialsError, match="Unsupported Windows ACE type 9"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert not credentials.credentials_path().exists()
+    assert not list(credentials.credentials_path().parent.glob("*.tmp"))
+
+
+def test_require_private_windows_acl_rejects_group_owner(monkeypatch, tmp_home: Path) -> None:
+    """_require_private_windows_acl refuses files owned by a group SID instead of TokenUser.
+
+    The mock TokenUser is S-1-5-21-1-2-3-1001. BUILTIN Administrators,
+    BUILTIN Users and Everyone as file owner must all refuse, even when the
+    DACL grants only that group owner and SYSTEM.
+    """
+    _install_windows_mocks(monkeypatch)
+    for group_sid in ("S-1-5-32-544", "S-1-5-32-545", "S-1-1-0"):
+        monkeypatch.setattr(
+            credentials,
+            "_windows_acl_principals",
+            lambda _path, group_sid=group_sid: (group_sid, [group_sid, "S-1-5-18"]),
+        )
+        with pytest.raises(credentials.CredentialsError, match="lets other users read it"):
+            credentials._require_private_windows_acl(credentials.credentials_path())
+
+
+def test_acl_is_private_requires_the_expected_current_user_owner() -> None:
+    """expected_owner_sid pins the owner to TokenUser, not to whatever owns the file."""
+    user = "S-1-5-21-1-2-3-1001"
+    system = credentials._SYSTEM_SID
+    assert credentials._acl_is_private(user, [user, system], expected_owner_sid=user)
+    for group_sid in ("S-1-5-32-544", "S-1-5-32-545", "S-1-1-0"):
+        assert not credentials._acl_is_private(
+            group_sid, [group_sid, system], expected_owner_sid=user
+        )
+    # A user-owned file still refuses when the caller expects someone else.
+    assert not credentials._acl_is_private(
+        user, [user, system], expected_owner_sid="S-1-5-21-9-9-9-2002"
+    )
+
+
+def test_windows_save_and_load_error_cleanup_paths(monkeypatch, tmp_home: Path) -> None:
+    """Windows ACL failures during save() clean up the temp file, and load() fails closed."""
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    fake.fail_get_dacl = True
+    with pytest.raises(credentials.CredentialsError, match="could not set private Windows"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    # No leftover .tmp files, and no token bytes left anywhere in the config dir.
+    config_dir = credentials.credentials_path().parent
+    assert not list(config_dir.glob("*.tmp"))
+    assert not credentials.credentials_path().exists()
+    for leftover in config_dir.iterdir():
+        assert "pep_pat_abc" not in leftover.read_text()
+
+    fake.fail_get_dacl = False
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    fake.fail_get_security_info = True
+    with pytest.raises(credentials.CredentialsError, match="GetSecurityInfo failed"):
+        credentials.load()
+
+
+def test_windows_save_refuses_when_set_named_security_info_fails(
+    monkeypatch, tmp_home: Path
+) -> None:
+    """A SetNamedSecurityInfoW error aborts save() with cleanup and no destination file."""
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    fake.fail_set_named = True
+    with pytest.raises(credentials.CredentialsError, match="could not set private Windows"):
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    assert not credentials.credentials_path().exists()
+    assert not list(credentials.credentials_path().parent.glob("*.tmp"))
+
+
+def test_windows_load_refuses_a_null_dacl(monkeypatch, tmp_home: Path) -> None:
+    """A NULL DACL grants everyone in Windows, so load() must refuse it."""
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    fake.null_dacl = True
+    with pytest.raises(credentials.CredentialsError, match="access control"):
+        credentials.load()
+
+
+def test_set_windows_dacl_never_passes_a_null_dacl_or_descriptor(monkeypatch) -> None:
+    """Null descriptor and null DACL from the SDDL conversion refuse before SetNamed call."""
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    target = credentials.credentials_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("server_url = 'http://example.com'\ntoken = 'x'\n")
+
+    fake.null_descriptor = True
+    with pytest.raises(OSError, match="returned no descriptor"):
+        credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
+    assert not [c for c in fake.calls if c[0] == "SetNamedSecurityInfoW"]
+
+    fake.null_descriptor = False
+    fake.null_dacl = True
+    fake.calls.clear()
+    with pytest.raises(OSError, match="SDDL described no DACL"):
+        credentials._set_windows_dacl(target, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
+    assert not [c for c in fake.calls if c[0] == "SetNamedSecurityInfoW"]
+
+
+def test_windows_load_refuses_when_the_current_user_token_cannot_be_read(
+    monkeypatch, tmp_home: Path
+) -> None:
+    """TokenUser lookup failure fails load() closed instead of trusting the file owner."""
+    fake = _FakeAdvapi32()
+    _install_windows_mocks(monkeypatch, fake)
+    credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    fake.fail_open_process_token = True
+    with pytest.raises(credentials.CredentialsError, match="could not verify") as excinfo:
+        credentials.load()
+    assert "OpenProcessToken failed" in str(excinfo.value)
+
+
+def test_windows_acl_error_codes_propagate_through_use_last_error(
+    monkeypatch, tmp_home: Path
+) -> None:
+    """Every WinDLL load uses use_last_error=True and the real error code reaches the caller."""
+    fake = _FakeAdvapi32()
+    fake.error_code = 1314
+    _install_windows_mocks(monkeypatch, fake)
+    fake.fail_get_dacl = True
+    with pytest.raises(
+        credentials.CredentialsError, match="could not set private Windows"
+    ) as excinfo:
+        credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, OSError)
+    assert cause.errno == 1314
+    assert fake.win_dll_calls, "no WinDLL load was recorded"
+    assert all(use_err for _name, use_err in fake.win_dll_calls), fake.win_dll_calls
+    assert {name for name, _use_err in fake.win_dll_calls} == {"advapi32", "kernel32"}
 
 
 def test_acl_is_private_refuses_an_extra_principal() -> None:
