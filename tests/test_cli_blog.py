@@ -1669,11 +1669,23 @@ def test_publish_sends_no_picture_idea_without_one_saved(tmp_home, patch_api) ->
     assert _api().sent("publish")[0][3]["picture_idea"] is None
 
 
-def test_publish_a_page_sends_no_picture_idea(tmp_home, patch_api) -> None:
+def test_publish_a_page_sends_and_shows_no_picture_idea(tmp_home, patch_api, capsys) -> None:
     _login(tmp_home)
     patch_api(check=_check(kind="page"), stage=_stage(picture_idea="A lighthouse"))
     assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes"]) == 0
     assert _api().sent("publish")[0][3]["picture_idea"] is None
+    assert "Picture idea" not in capsys.readouterr().err
+
+
+def test_publish_an_empty_picture_idea_is_sent_as_a_clear(tmp_home, patch_api) -> None:
+    # VR-85672c08: a stage that answers the cleared idea as null still clears a republished
+    # post's own, since "" goes with the publish rather than nothing.
+    _login(tmp_home)
+    patch_api(check=_check(republish=True), updated={**_stage(), "check": _check(republish=True)})
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--picture-idea", ""]) == 0
+    api = _api()
+    assert api.sent("update_stage")[0][3] == {"picture_idea": ""}
+    assert api.sent("publish")[0][3]["picture_idea"] == ""
 
 
 def test_stage_picture_idea_saves_and_clears(tmp_home, patch_api) -> None:

@@ -10865,11 +10865,12 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
         shown_summary = (
             saved_summary if isinstance(saved_summary, str) else str(check.get("summary") or "")
         )
-        # The picture idea shown goes with it too, for a post (a page takes none).
+        # The picture idea shown goes with it too, for a post (a page takes none). A cleared
+        # idea is sent as "" so a republish clears the post's own, not keeps it (VR-85672c08).
         saved_idea = stage.get("picture_idea")
-        shown_idea = (
-            saved_idea if isinstance(saved_idea, str) and check.get("kind") != "page" else None
-        )
+        if not isinstance(saved_idea, str):
+            saved_idea = "" if args.picture_idea is not None else None
+        shown_idea = saved_idea if check.get("kind") != "page" else None
         result = api.publish_blog_note(
             *target,
             source=source,
