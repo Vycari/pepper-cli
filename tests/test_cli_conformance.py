@@ -193,6 +193,14 @@ VERBS = frozenset(
         # section: a page by id, of meetings, which `graph show` (attendee cards) is not.
         "labels",
         "meeting",
+        # `graph label-create/update/delete` manage the label objects themselves, and
+        # `graph person-labels` / `graph birthday` change one person: the write half of
+        # the People page reads above (#479), deferred from that PR to keep it reads-only.
+        "label-create",
+        "label-update",
+        "label-delete",
+        "person-labels",
+        "birthday",
         # `graph entity` and `graph catalog` read one page by id: the entity page and the shared
         # catalog entry, which are the graph's two kinds of object (not a `show` of a list row).
         "entity",
@@ -307,6 +315,11 @@ ROOM_NA = {
             "me",
             "person",
             "activity",
+            "label-create",
+            "label-update",
+            "label-delete",
+            "person-labels",
+            "birthday",
         )
     },
     "brief": "your own morning brief; the server exposes no room's brief to a PAT here",
@@ -677,6 +690,8 @@ def test_pending_lists_name_real_leaves() -> None:
 # Behaviour checks: run main() against a fake server
 
 _G = "00000000-0000-0000-0000-0000000000a1"
+_ID = "0b0a0000-0000-4000-8000-000000000001"
+_LABEL = "1abe1000-0000-4000-8000-000000000001"
 _T = "00000000-0000-0000-0000-0000000000b1"
 _M = "00000000-0000-0000-0000-0000000000c1"
 _P = "00000000-0000-0000-0000-0000000000d1"
@@ -1393,6 +1408,28 @@ def _room_twins(routes: dict[str, object]) -> None:
 _room_twins(ROUTES)
 _room_twins(POST_ROUTES)
 
+#: People writes (#479), keyed by (method, path); a None body is a bare-status reply.
+WRITE_ROUTES: dict[tuple[str, str], tuple[int, object]] = {
+    ("POST", "/api/v1/graph/labels"): (
+        201,
+        {"id": _LABEL, "name": "Family", "colour": "rose"},
+    ),
+    ("PATCH", f"/api/v1/graph/labels/{_LABEL}"): (
+        200,
+        {"id": _LABEL, "name": "Family", "colour": "blue"},
+    ),
+    ("DELETE", f"/api/v1/graph/labels/{_LABEL}"): (204, None),
+    ("PUT", f"/api/v1/graph/people/{_ID}/labels"): (
+        200,
+        {"labels": [{"id": _LABEL, "name": "Family", "colour": "rose"}]},
+    ),
+    ("PUT", f"/api/v1/graph/people/{_ID}/birthday"): (
+        200,
+        {"birthday": {"month": 3, "day": 5, "year": 1990, "source": "user"}},
+    ),
+    ("DELETE", f"/api/v1/graph/people/{_ID}/birthday"): (200, {"birthday": None}),
+}
+
 
 @dataclass
 class _Server:
@@ -1404,6 +1441,28 @@ class _Server:
         self.seen.append(key)
         if request.url.path == "/api/v1/takeout":
             return httpx.Response(200, content=_TAKEOUT_ZIP_BYTES)
+        if request.method in ("PUT", "PATCH", "DELETE"):
+            # People writes (#479): keyed by (method, path) so a create on a path
+            # cannot answer its update, and a 204 delete carries no body. Any
+            # other write route falls through to POST_ROUTES, as every write did
+            # before this table existed.
+            hit = WRITE_ROUTES.get(key)
+            if hit is not None:
+                status, body = hit
+                return (
+                    httpx.Response(status, json=body)
+                    if body is not None
+                    else httpx.Response(status)
+                )
+        if request.method == "POST":
+            hit = WRITE_ROUTES.get(key)
+            if hit is not None:
+                status, body = hit
+                return (
+                    httpx.Response(status, json=body)
+                    if body is not None
+                    else httpx.Response(status)
+                )
         table = ROUTES if request.method == "GET" else POST_ROUTES
         if request.url.path in table:
             return httpx.Response(200, json=table[request.url.path])
@@ -1522,6 +1581,11 @@ JSON_CASES: dict[str, list[str]] = {
     "graph person": ["graph", "person", "p1"],
     "graph activity": ["graph", "activity", "p1"],
     "graph labels": ["graph", "labels"],
+    "graph label-create": ["graph", "label-create", "Family", "--colour", "rose"],
+    "graph label-update": ["graph", "label-update", _LABEL, "--colour", "blue"],
+    "graph label-delete": ["graph", "label-delete", _LABEL, "--yes"],
+    "graph person-labels": ["graph", "person-labels", _ID, "--label", _LABEL],
+    "graph birthday": ["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990"],
     "graph meeting": ["graph", "meeting", "e1"],
     "todos list": ["todos", "list"],
     "rooms list": ["rooms", "list"],
