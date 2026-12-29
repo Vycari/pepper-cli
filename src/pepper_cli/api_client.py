@@ -5935,7 +5935,8 @@ class ApiClient:
         self, group_id: str, note_id: str, fields: dict[str, Any]
     ) -> dict[str, Any]:
         """``PATCH .../blog/notes/{note_id}/stage`` — change only the keys in ``fields``
-        (``slug``, ``summary``, ``publish_at``, ``acknowledge``); an explicit ``None`` clears.
+        (``slug``, ``summary``, ``picture_idea``, ``publish_at``, ``acknowledge``); an explicit
+        ``None`` clears.
         ``publish_at`` is sent exactly as given: the server parses it. 409 on a refusal or when
         findings need ``acknowledge``; 422 for an unparseable or past time. Returns the stage.
         """
@@ -5961,6 +5962,7 @@ class ApiClient:
         summary: str | None = None,
         published_at: str | None = None,
         kind: str | None = None,
+        picture_idea: str | None = None,
     ) -> dict[str, Any]:
         """``POST /api/v1/groups/{group_id}/blog/notes/{note_id}/publish`` — publish (or
         republish) the note as the check (``GET .../stage``, under ``check``) that returned
@@ -5974,6 +5976,8 @@ class ApiClient:
         note changed since the check, or the check had findings and ``acknowledge`` is not true.
         ``kind`` (``post`` or ``page``) is fixed at first publish; a page's ``slug`` is its whole
         address. Left out when ``None``: the server takes the stage's, else a post.
+        ``picture_idea`` (at most 300 characters) is what the post's first drawing shows; left
+        out when ``None`` (the server takes the stage's), ``""`` clears it, and a page refuses one.
         """
         payload: dict[str, Any] = {"source": source}
         if acknowledge:
@@ -5986,6 +5990,8 @@ class ApiClient:
             payload["published_at"] = published_at
         if kind is not None:
             payload["kind"] = kind
+        if picture_idea is not None:
+            payload["picture_idea"] = picture_idea
         body = self._request(
             "POST", f"/api/v1/groups/{group_id}/blog/notes/{note_id}/publish", json=payload
         ).json()

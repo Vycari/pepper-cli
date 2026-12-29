@@ -3152,6 +3152,15 @@ def _build_parser(
     p_blog_stage.add_argument(
         "--summary", metavar="TEXT", help="Save the post's summary (--summary '' clears it)."
     )
+    p_blog_stage.add_argument(
+        "--picture-idea",
+        metavar="TEXT",
+        help=(
+            "Save what the post's picture should show, at most 300 characters, e.g. "
+            "--picture-idea 'two friends planning a trip'. Pepper uses it for the first drawing "
+            "(--picture-idea '' clears it). A page has no picture, so it takes none."
+        ),
+    )
     _add_blog_kind_flags(p_blog_stage)
     p_blog_stage.add_argument(
         "--at",
@@ -3208,6 +3217,15 @@ def _build_parser(
             "before the preview. Omitted, the saved "
             "stage's summary, else the post keeps its own; --summary '' publishes with none, so "
             "readers get an excerpt."
+        ),
+    )
+    p_blog_publish.add_argument(
+        "--picture-idea",
+        metavar="TEXT",
+        help=(
+            "What the post's picture should show, at most 300 characters, saved to the stage "
+            "before the preview; Pepper uses it for the post's first drawing. Omitted, the saved "
+            "stage's idea, else Pepper works from the summary. A page takes none."
         ),
     )
     p_blog_publish.add_argument(
@@ -10633,6 +10651,8 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
         changes["slug"] = args.slug
     if args.summary is not None:
         changes["summary"] = args.summary
+    if args.picture_idea is not None:
+        changes["picture_idea"] = args.picture_idea
     if args.kind is not None:
         changes["kind"] = args.kind
     if args.at is not None:
@@ -10664,7 +10684,10 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
         if args.at is not None:
             # Slug, summary and kind first, then the stage read at that time, so the address and
             # summary shown before the question are the server's for what is being scheduled.
-            if words := {k: v for k, v in changes.items() if k in ("slug", "summary", "kind")}:
+            words = {
+                k: v for k, v in changes.items() if k in ("slug", "summary", "picture_idea", "kind")
+            }
+            if words:
                 api.update_blog_stage(*target, words)
             stage = api.get_blog_stage(*target, publish_at=args.at)
             check = stage.get("check")
@@ -10777,7 +10800,12 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
         kind = None if check.get("republish") else args.kind
         changes = {
             key: value
-            for key, value in (("slug", args.slug), ("summary", args.summary), ("kind", kind))
+            for key, value in (
+                ("slug", args.slug),
+                ("summary", args.summary),
+                ("picture_idea", args.picture_idea),
+                ("kind", kind),
+            )
             if value is not None
         }
         if changes:
@@ -10837,12 +10865,18 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
         shown_summary = (
             saved_summary if isinstance(saved_summary, str) else str(check.get("summary") or "")
         )
+        # The picture idea shown goes with it too, for a post (a page takes none).
+        saved_idea = stage.get("picture_idea")
+        shown_idea = (
+            saved_idea if isinstance(saved_idea, str) and check.get("kind") != "page" else None
+        )
         result = api.publish_blog_note(
             *target,
             source=source,
             acknowledge=True,
             slug=shown_slug,
             summary=shown_summary,
+            picture_idea=shown_idea,
             published_at=args.published_at,
             kind=None if check.get("republish") else shown_kind,
         )

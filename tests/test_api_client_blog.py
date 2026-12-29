@@ -82,6 +82,19 @@ def test_publish_sends_acknowledge_slug_and_summary_when_given() -> None:
     }
 
 
+def test_publish_sends_a_picture_idea_when_given() -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["json"] = json.loads(request.content)
+        return httpx.Response(200, json={})
+
+    with _client(handler) as api:
+        api.publish_blog_note(_GID, _NID, source="s", picture_idea="A red barn")
+
+    assert seen["json"] == {"source": "s", "picture_idea": "A red barn"}
+
+
 @pytest.mark.parametrize("status", [401, 403, 404, 409, 422])
 def test_error_statuses_raise_api_error_with_the_detail(status: int) -> None:
     def handler(request: httpx.Request) -> httpx.Response:

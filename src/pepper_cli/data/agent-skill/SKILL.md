@@ -634,7 +634,9 @@ is changed. That covers:
   `--use-first` or `--use-drawn`) and `pepper --profile <name> blog pages` (list the blog's pages
   in navigation order; `--order PAGE...`, `--show PAGE`, `--hide PAGE`): a room's
   blog, for a room owner on their own token. Each takes `--room <room>`; stage saves a post's
-  `--slug` and `--summary` and schedules it with `--at`, stage and publish take `--page` (an
+  `--slug` and `--summary` and schedules it with `--at`, stage and publish take `--picture-idea`
+  (what the post's first drawing should show, up to 300 characters; `''` clears; not on a page)
+  and `--page` (an
   undated page in the blog's navigation, never in its feeds; `--post` undoes it), and publish
   takes `--published-at` to date a first publish in the past. Publishing and withdrawing ask first, and need `--yes` without
   a terminal or with `--json`. Publishing or scheduling a room's note crosses from the room to the
