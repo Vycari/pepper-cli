@@ -1349,7 +1349,7 @@ class FilesystemProvider:
             _scan_dir(root, target, secret_check=self._has_secret_part),
             key=lambda e: (not e[1], e[0].lower()),
         )
-        for name, _entry_is_dir in entries:
+        for name, entry_is_dir in entries:
             if name in IGNORED_NAMES:
                 continue
             if not _showable(name):
@@ -1360,19 +1360,32 @@ class FilesystemProvider:
             # folder that is not a declared root, or a symlink to one) apart
             # from a declared root that would still be shown: dropping the
             # latter silently or truncating on the former would both be wrong.
-            # Non-secret, showable leftovers need no stat to know they would be
-            # shown, so they set the truncation immediately. For a secret-named
-            # leftover we resolve it just enough to tell a declared root (shown,
-            # so truncated) from a plain secret (not shown), and a permission
-            # error on that probe skips it rather than aborting the listing.
+            # Each leftover is probed (within a bounded budget) to tell a
+            # genuinely hidden entry (a secret file, a symlink to a secret,
+            # or a broken link) from one that would still be shown, and a
+            # permission error on that probe skips it rather than aborting
+            # the listing.
             if len(rows) >= MAX_LIST_ENTRIES:
-                # Once truncation is established or the past-cap probe budget is
-                # spent, only keep counting unshowable names; do not probe any
-                # further entries on disk.
-                if truncated or probes >= MAX_LIST_ENTRIES:
+                # Once truncation is established, only keep counting unshowable
+                # names; do not probe any further entries on disk.
+                if truncated:
                     continue
                 if self._allow_secret_files:
                     truncated = True
+                    continue
+                if probes >= MAX_LIST_ENTRIES:
+                    # The probe budget is spent, so this entry was never
+                    # evaluated. Decide from its name alone, with no further
+                    # filesystem probes: a non-secret name could be an
+                    # ordinary entry that would be shown, and a secret-named
+                    # folder could be a declared root (or a symlink to one),
+                    # so either sets truncated rather than silently omitting
+                    # a showable entry. A secret-named file can be neither
+                    # (roots are folders), and unshowable or ignored names
+                    # never reach here, so trailing excluded secrets alone
+                    # still do not fake truncation.
+                    if not _is_secret_name(name) or entry_is_dir:
+                        truncated = True
                     continue
                 probes += 1
                 try:

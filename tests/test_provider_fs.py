@@ -795,7 +795,12 @@ def test_list_stops_probing_once_truncated_is_established(tmp_path: Path, monkey
     assert "truncated" not in ssh_text
     assert len(ssh_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, ssh_calls
 
-    # Ordinary-named symlinks to excluded secrets past the cap: also bounded.
+    # Ordinary-named symlinks to excluded secrets past the cap: probes stay
+    # bounded. Once the budget is spent the remaining symlinks are
+    # unevaluated (a non-secret name could be a showable symlink), so the
+    # listing fails closed with a truncation marker instead of claiming a
+    # completeness it cannot prove. A single hidden symlink within the
+    # budget still does not fake truncation (see the test above).
     link_root = tmp_path / "links"
     link_root.mkdir()
     (link_root / "a.md").write_text("x")
@@ -814,8 +819,60 @@ def test_list_stops_probing_once_truncated_is_established(tmp_path: Path, monkey
     monkeypatch.setattr(link_provider, "_contained", spy_link_contained)
     link_text, link_err = link_provider.call("fs_list", {})
     assert not link_err
-    assert "truncated" not in link_text
+    assert "truncated" in link_text
     assert len(link_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, link_calls
+
+
+def test_list_truncates_when_probe_budget_is_spent_before_a_showable_entry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """VR-f3d8b657: exhausting past-cap probes must not silently omit entries.
+
+    Secret files spend the probe budget, then an ordinary file follows: the
+    ordinary file is never evaluated, so the listing must say it was
+    truncated on its name alone, without probing it. The same holds for a
+    secret-named symlink to a declared root after secret-named folders spend
+    the budget.
+    """
+    monkeypatch.setattr(provider_fs, "MAX_LIST_ENTRIES", 2)
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("a0.md", "a1.md", "b0.pem", "b1.pem", "z_important.md"):
+        (root / name).write_text("x")
+    provider = FilesystemProvider([root])
+    contained_calls: list[str] = []
+    real_contained = provider._contained
+
+    def spy_contained(path: Path):
+        contained_calls.append(path.name)
+        return real_contained(path)
+
+    monkeypatch.setattr(provider, "_contained", spy_contained)
+    text, is_error = provider.call("fs_list", {})
+    assert not is_error
+    assert "a0.md" in text and "a1.md" in text
+    assert "z_important.md" not in text
+    assert "truncated" in text
+    # Two shown entries plus two probes for the secret files; the ordinary
+    # file past the spent budget is decided by name, never probed.
+    assert "z_important.md" not in contained_calls
+    assert len(contained_calls) <= 2 * provider_fs.MAX_LIST_ENTRIES, contained_calls
+
+    # Directories sort before files: a/ and b/ fill the cap, c0.key/ and
+    # c1.key/ spend the probe budget, then a secret-named symlink to a
+    # declared root follows and must still mark the listing truncated.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    for name in ("a", "b", "c0.key", "c1.key"):
+        (ws / name).mkdir()
+    (ws / "credentials").symlink_to(shared, target_is_directory=True)
+    ws_text, ws_err = FilesystemProvider([ws, shared]).call("fs_list", {"path": "ws"})
+    assert not ws_err
+    assert "a/" in ws_text and "b/" in ws_text
+    assert "credentials/" not in ws_text
+    assert "truncated" in ws_text
 
 
 def test_grep_skips_ordinary_entries_inside_a_secret_ancestor(tmp_path: Path, monkeypatch) -> None:
@@ -868,13 +925,18 @@ def test_grep_skips_ordinary_entries_inside_a_secret_ancestor(tmp_path: Path, mo
 def test_grep_secret_ancestor_traversal_is_bounded_by_entry_budget(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Traversal toward many declared roots under a secret ancestor stays bounded."""
+    """Traversal toward many declared roots under a secret ancestor stays bounded.
+
+    The nested declared roots are deliberately empty: no file inside them
+    can spend the entry budget through ``_read_dir``, so only the debit in
+    ``_secret_ancestor_children`` can bound this traversal. Removing that
+    debit would let every nested root be descended and scanned.
+    """
     workspace = tmp_path / "workspace"
     roots = [workspace]
     for i in range(10):
         declared = workspace / ".aws" / f"d{i:02}" / "public"
         declared.mkdir(parents=True)
-        (declared / "note.md").write_text("ordinary\n")
         roots.append(declared)
     monkeypatch.setattr(provider_fs, "MAX_GREP_ENTRIES", 4)
 
@@ -893,8 +955,10 @@ def test_grep_secret_ancestor_traversal_is_bounded_by_entry_budget(
     assert "No matches" in text
     assert "search incomplete" in text
     # Without the budget debit in _secret_ancestor_children, all 10 nested
-    # roots would be descended and scandir'd.
+    # roots would be descended and scanned (11 scandir calls in total), and
+    # the search would wrongly report itself complete.
     assert len(scandir_paths) <= provider_fs.MAX_GREP_ENTRIES + 1, scandir_paths
+    assert not any(path.name == "public" for path in scandir_paths), scandir_paths
 
 
 def test_entry_budget_counts_folders_and_stops_before_descending_past_it(
