@@ -649,3 +649,463 @@ def test_stop_does_not_harm_another_request_after_the_stream_ends() -> None:
         server.shutdown()
         server.server_close()
         api.close()
+
+
+def test_short_lived_live_connections_keep_backing_off(sse) -> None:
+    """#556: a live frame then immediate disconnect must not reset backoff."""
+    fake, api = sse
+    # Each connection becomes live (cursor + event) then the server closes it.
+    fake.scripts = [Connection([ts.CURSOR_HEAD, advanced(1)])] + [
+        Connection([advanced(i)]) for i in range(2, 9)
+    ]
+    delays: list[int] = []
+    holder: dict[str, stream.PersonStream] = {}
+
+    def delay(failures: int) -> float:
+        delays.append(failures)
+        if len(delays) >= 7:
+            holder["person"].stop()
+        return 0.0
+
+    rec = Recorder()
+    person = stream.PersonStream(api, rec.handler(), delay=delay)
+    holder["person"] = person
+    person.start()
+    person.join(timeout=10)
+    # Every reconnect followed a short-lived live connection, so failures grew.
+    assert delays[:7] == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_a_stable_live_connection_resets_backoff() -> None:
+    """#556: backoff resets only after healthy activity spans the stable window."""
+    scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(1)]),
+        Connection([advanced(2)]),
+        Connection([advanced(3)]),
+        Connection([advanced(4)]),
+    ]
+    opens = 0
+    hold_second = threading.Event()
+    release_second = threading.Event()
+    second_closed = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            nonlocal opens
+            opens += 1
+            index = opens
+            script = scripts.pop(0) if scripts else Connection()
+            self.send_response(script.status)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for frame in script.frames:
+                self.wfile.write(frame)
+                self.wfile.flush()
+            if index == 2:
+                hold_second.set()
+                while not release_second.is_set():
+                    self.wfile.write(ts.HEARTBEAT)
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                second_closed.set()
+            self.close_connection = True
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    api = api_client.ApiClient(
+        server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        token=SecretStr("pep_pat_test"),
+    )
+
+    delays: list[int] = []
+    now = [0.0]
+    watch_calls = 0
+
+    def clock() -> float:
+        return now[0]
+
+    holder: dict[str, stream.PersonStream] = {}
+
+    def delay(failures: int) -> float:
+        delays.append(failures)
+        if len(delays) >= 4:
+            holder["person"].stop()
+            release_second.set()
+        return 0.0
+
+    rec = Recorder()
+    real_watch = api.watch_person_events
+
+    def watch_person_events(*, since=None, last_event_id=None, **kwargs):
+        nonlocal watch_calls
+        watch_calls += 1
+        index = watch_calls
+        for frame in real_watch(since=since, last_event_id=last_event_id, **kwargs):
+            # The second connection stays open and live while healthy activity spans
+            # the full stable window; only then do we let it disconnect.
+            if index == 2 and frame.kind == "heartbeat" and not release_second.is_set():
+                now[0] += 15.0
+                if now[0] >= stream.STABLE_CONNECTION_SECONDS:
+                    assert hold_second.wait(timeout=10)
+                    assert not second_closed.is_set()
+                    release_second.set()
+            yield frame
+
+    api.watch_person_events = watch_person_events  # type: ignore[method-assign]
+    person = stream.PersonStream(api, rec.handler(), delay=delay, clock=clock)
+    holder["person"] = person
+    try:
+        person.start()
+        person.join(timeout=10)
+        # Conn1 short-lived (1). Conn2 stable: reset counter but keep min delay (1).
+        # Conn3 short-lived after reset (1). Conn4 proves count restarted (2).
+        assert delays[:4] == [1, 1, 1, 2]
+        assert second_closed.is_set()
+    finally:
+        release_second.set()
+        person.stop()
+        person.join(timeout=10)
+        server.shutdown()
+        server.server_close()
+        api.close()
+
+
+def test_slow_setup_then_immediate_disconnect_does_not_reset_backoff(sse) -> None:
+    """#556: setup time before the first live frame must not count as stable."""
+    fake, api = sse
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(1)]),
+        Connection([advanced(2)]),
+    ]
+    delays: list[int] = []
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    holder: dict[str, stream.PersonStream] = {}
+
+    def delay(failures: int) -> float:
+        delays.append(failures)
+        if len(delays) >= 2:
+            holder["person"].stop()
+        return 0.0
+
+    real_watch = api.watch_person_events
+
+    def watch_person_events(*, since=None, last_event_id=None, **kwargs):
+        # Slow setup/connect: time passes before any frame is read.
+        now[0] += stream.STABLE_CONNECTION_SECONDS + 1
+        return real_watch(since=since, last_event_id=last_event_id, **kwargs)
+
+    api.watch_person_events = watch_person_events  # type: ignore[method-assign]
+    rec = Recorder()
+    person = stream.PersonStream(api, rec.handler(), delay=delay, clock=clock)
+    holder["person"] = person
+    person.start()
+    person.join(timeout=10)
+    # Both connections went live only briefly; setup time must not reset backoff.
+    assert delays[:2] == [1, 2]
+
+
+def test_read_timeout_after_silence_does_not_reset_backoff(monkeypatch) -> None:
+    """#556: a read timeout after silence is not proof of a stable connection."""
+    monkeypatch.setattr(api_client, "FEED_STREAM_READ_TIMEOUT", 0.2)
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(ts.CURSOR_HEAD)
+            self.wfile.flush()
+            release.wait(timeout=10)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    api = api_client.ApiClient(
+        server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        token=SecretStr("pep_pat_test"),
+    )
+
+    delays: list[int] = []
+    now = [0.0]
+    holder: dict[str, stream.PersonStream] = {}
+
+    def clock() -> float:
+        return now[0]
+
+    def delay(failures: int) -> float:
+        delays.append(failures)
+        if len(delays) >= 2:
+            holder["person"].stop()
+            release.set()
+        return 0.0
+
+    rec = Recorder()
+    base_handler = rec.handler()
+
+    def on_live(value: bool) -> None:
+        base_handler.on_live(value)
+        if value:
+            # Time passes while the server hangs with no activity.
+            now[0] += stream.STABLE_CONNECTION_SECONDS + 30
+
+    handler = stream.StreamHandler(
+        on_frame=base_handler.on_frame,
+        on_live=on_live,
+        on_resync=base_handler.on_resync,
+        on_skipped=base_handler.on_skipped,
+    )
+    person = stream.PersonStream(api, handler, delay=delay, clock=clock)
+    holder["person"] = person
+    try:
+        person.start()
+        person.join(timeout=10)
+        assert delays[:2] == [1, 2]
+    finally:
+        release.set()
+        person.stop()
+        person.join(timeout=10)
+        server.shutdown()
+        server.server_close()
+        api.close()
+
+
+def test_stalled_stream_without_activity_does_not_reset_backoff() -> None:
+    """#556: a silent stalled connection must not reset backoff."""
+    scripts = [
+        Connection([ts.CURSOR_HEAD]),
+        Connection([ts.CURSOR_HEAD]),
+    ]
+    opens = 0
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            nonlocal opens
+            opens += 1
+            script = scripts.pop(0) if scripts else Connection()
+            self.send_response(script.status)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for frame in script.frames:
+                self.wfile.write(frame)
+                self.wfile.flush()
+            # Hold open with no further activity, then disconnect cleanly.
+            release.wait(timeout=10)
+            self.close_connection = True
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    api = api_client.ApiClient(
+        server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        token=SecretStr("pep_pat_test"),
+    )
+
+    delays: list[int] = []
+    now = [0.0]
+    holder: dict[str, stream.PersonStream] = {}
+
+    def clock() -> float:
+        return now[0]
+
+    def delay(failures: int) -> float:
+        delays.append(failures)
+        if len(delays) >= 2:
+            holder["person"].stop()
+            release.set()
+        return 0.0
+
+    rec = Recorder()
+    base_handler = rec.handler()
+    saw_live = threading.Event()
+
+    def on_live(value: bool) -> None:
+        nonlocal opens
+        base_handler.on_live(value)
+        if value:
+            # The stream is live but silent; time passes without healthy activity.
+            now[0] += stream.STABLE_CONNECTION_SECONDS + 5
+            if opens == 1:
+                saw_live.set()
+
+    handler = stream.StreamHandler(
+        on_frame=base_handler.on_frame,
+        on_live=on_live,
+        on_resync=base_handler.on_resync,
+        on_skipped=base_handler.on_skipped,
+    )
+    person = stream.PersonStream(api, handler, delay=delay, clock=clock)
+    holder["person"] = person
+    try:
+        person.start()
+        assert saw_live.wait(timeout=10)
+        # Let the stream observe the silent gap, then disconnect cleanly.
+        time.sleep(0.1)
+        release.set()
+        person.join(timeout=10)
+        assert delays[:2] == [1, 2]
+    finally:
+        release.set()
+        person.stop()
+        person.join(timeout=10)
+        server.shutdown()
+        server.server_close()
+        api.close()
+
+
+def test_healthy_activity_then_read_timeout_resets_backoff(monkeypatch) -> None:
+    """#556: a healthy long-running stream can reset backoff before a timeout."""
+    monkeypatch.setattr(api_client, "FEED_STREAM_READ_TIMEOUT", 0.2)
+    release = threading.Event()
+    hold = threading.Event()
+    opens = 0
+    scripts = [
+        Connection([ts.CURSOR_HEAD, advanced(1)]),
+        Connection([advanced(2)]),
+        Connection([advanced(3)]),
+        Connection([advanced(4)]),
+    ]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            nonlocal opens
+            opens += 1
+            index = opens
+            script = scripts.pop(0) if scripts else Connection()
+            self.send_response(script.status)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for frame in script.frames:
+                self.wfile.write(frame)
+                self.wfile.flush()
+            if index == 2:
+                while not release.is_set():
+                    self.wfile.write(ts.HEARTBEAT)
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                # Stop sending activity; the client should hit a read timeout.
+                hold.wait(timeout=10)
+            self.close_connection = True
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    api = api_client.ApiClient(
+        server_url=f"http://127.0.0.1:{server.server_address[1]}",
+        token=SecretStr("pep_pat_test"),
+    )
+
+    delays: list[int] = []
+    now = [0.0]
+    watch_calls = 0
+    holder: dict[str, stream.PersonStream] = {}
+
+    def clock() -> float:
+        return now[0]
+
+    def delay(failures: int) -> float:
+        delays.append(failures)
+        if len(delays) >= 4:
+            holder["person"].stop()
+            release.set()
+            hold.set()
+        return 0.0
+
+    rec = Recorder()
+    real_watch = api.watch_person_events
+
+    def watch_person_events(*, since=None, last_event_id=None, **kwargs):
+        nonlocal watch_calls
+        watch_calls += 1
+        index = watch_calls
+        for frame in real_watch(since=since, last_event_id=last_event_id, **kwargs):
+            if index == 2 and frame.kind == "heartbeat" and not release.is_set():
+                now[0] += 15.0
+                if now[0] >= stream.STABLE_CONNECTION_SECONDS:
+                    release.set()
+            yield frame
+
+    api.watch_person_events = watch_person_events  # type: ignore[method-assign]
+    person = stream.PersonStream(api, rec.handler(), delay=delay, clock=clock)
+    holder["person"] = person
+    try:
+        person.start()
+        person.join(timeout=10)
+        # Conn1 short-lived (1). Conn2 healthy past window then read timeout: reset but
+        # keep min delay (1). Conn3/4 prove counter restarted (1,2).
+        assert delays[:4] == [1, 1, 1, 2]
+    finally:
+        release.set()
+        hold.set()
+        person.stop()
+        person.join(timeout=10)
+        server.shutdown()
+        server.server_close()
+        api.close()
+
+
+def test_retryable_error_after_silence_does_not_reset_backoff(sse) -> None:
+    """#556: a retryable error frame is not healthy activity."""
+    fake, api = sse
+    retryable_error = b'event: error\ndata: {"error":"busy","retry":true}\n\n'
+    fake.scripts = [
+        Connection([ts.CURSOR_HEAD, retryable_error]),
+        Connection([ts.CURSOR_HEAD, advanced(1)]),
+    ]
+    delays: list[int] = []
+    now = [0.0]
+    watch_calls = 0
+
+    def clock() -> float:
+        return now[0]
+
+    holder: dict[str, stream.PersonStream] = {}
+
+    def delay(failures: int) -> float:
+        delays.append(failures)
+        if len(delays) >= 2:
+            holder["person"].stop()
+        return 0.0
+
+    rec = Recorder()
+    real_watch = api.watch_person_events
+
+    def watch_person_events(*, since=None, last_event_id=None, **kwargs):
+        nonlocal watch_calls
+        watch_calls += 1
+        index = watch_calls
+        for frame in real_watch(since=since, last_event_id=last_event_id, **kwargs):
+            yield frame
+            # Silence after cursor on the first connection, then the retryable error arrives.
+            if index == 1 and frame.kind == "cursor":
+                now[0] += 45.0
+
+    api.watch_person_events = watch_person_events  # type: ignore[method-assign]
+    person = stream.PersonStream(api, rec.handler(), delay=delay, clock=clock)
+    holder["person"] = person
+    person.start()
+    person.join(timeout=10)
+    # First connection was silent then errored: no reset. Second was short-lived.
+    assert delays[:2] == [1, 2]

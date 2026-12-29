@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,8 @@ RECONNECT_FIRST = 1.0
 RECONNECT_MAX = 60.0
 #: Doublings past which the delay is the cap whatever the base (``2 ** 16`` seconds is a day).
 _MAX_DOUBLINGS = 16
+#: Healthy frame/heartbeat activity must span this long before backoff resets.
+STABLE_CONNECTION_SECONDS = 30.0
 #: Client errors that mean the stream will not come back by retrying: 401 (the app's own
 #: polls report that), 403 (feature or token kind), 404/405/501 (an older server).
 _GIVE_UP_STATUSES = frozenset({401, 403, 404, 405, 501})
@@ -86,10 +89,12 @@ class PersonStream:
         handler: StreamHandler,
         *,
         delay: Callable[[int], float] = reconnect_delay,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._api = api
         self._handler = handler
         self._delay = delay
+        self._clock = clock
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         #: The last event or cursor id seen: the ``Last-Event-ID`` of the next connection.
@@ -151,6 +156,8 @@ class PersonStream:
         while not self._stop.is_set():
             live = False
             retry = True
+            live_at: float | None = None
+            last_activity_at: float | None = None
             # A connection that names no position starts at the feed's head.
             self._from_head = self.last_id is None and self._since is None
             try:
@@ -161,12 +168,16 @@ class PersonStream:
                 ):
                     if self._stop.is_set():
                         return
+                    now = self._clock()
                     if not live and frame.kind not in ("error", "comment"):
                         # Opening proves little (the server may still send a retryable error),
                         # and a bare ``: connected`` comment says nothing of the feed: only a
                         # frame from the feed itself counts as live.
                         live = True
+                        live_at = now
                         self._handler.on_live(True)
+                    if frame.kind not in ("error", "comment") and frame.malformed is None:
+                        last_activity_at = now
                     verdict = self._frame(frame)
                     if verdict is not None:
                         retry = verdict
@@ -185,8 +196,13 @@ class PersonStream:
             if not retry:
                 self.gave_up = True
                 return
-            failures = 1 if live else failures + 1
-            if self._stop.wait(self._delay(failures)):
+            stable = (
+                live_at is not None
+                and last_activity_at is not None
+                and (last_activity_at - live_at) >= STABLE_CONNECTION_SECONDS
+            )
+            failures = 0 if stable else failures + 1
+            if self._stop.wait(self._delay(max(failures, 1))):
                 return
 
     def _frame(self, frame: FeedFrame) -> bool | None:
