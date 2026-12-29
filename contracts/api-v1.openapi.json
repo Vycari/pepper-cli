@@ -8560,6 +8560,16 @@
               }
             ]
           },
+          "picture_idea": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "published_at": {
             "anyOf": [
               {
@@ -12859,6 +12869,16 @@
                 },
                 "maxItems": 200,
                 "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "picture_idea": {
+            "anyOf": [
+              {
+                "type": "string"
               },
               {
                 "type": "null"
