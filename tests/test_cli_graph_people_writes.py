@@ -480,3 +480,33 @@ def test_person_note_malformed_success_body_is_a_server_error(server, capsys) ->
     server.reply_raw("POST", _PERSON_NOTE, b"not json")
     assert cli.main(["graph", "person-note", _ID]) == 1
     assert "not valid JSON" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"created": True},
+        {"note": None, "created": True},
+        {"note": "bad", "created": True},
+        {"note": [], "created": True},
+        {"note": {}, "created": True},
+        {"note": {"id": "  ", "title": "Ada", "url": "/artifacts/1"}, "created": True},
+        {"note": {"id": "n1", "title": "", "url": "/artifacts/1"}, "created": True},
+        {"note": {"id": "n1", "title": "Ada", "url": ""}, "created": True},
+        {"note": {"id": "n1", "title": "Ada", "url": "/artifacts/1"}},
+        {"note": {"id": "n1", "title": "Ada", "url": "/artifacts/1"}, "created": "true"},
+        {"note": {"id": "n1", "title": "Ada", "url": "/artifacts/1"}, "created": 1},
+    ],
+)
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_person_note_rejects_incomplete_or_invalid_note_created_payload(
+    server, capsys, payload, json_mode: bool
+) -> None:
+    server.reply("POST", _PERSON_NOTE, payload)
+    argv = ["graph", "person-note", _ID, *(["--json"] if json_mode else [])]
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "None" not in captured.err
+    assert "malformed response" in captured.err

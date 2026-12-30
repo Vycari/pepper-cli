@@ -3755,7 +3755,17 @@ class ApiClient:
         that same note (``created: false``). 404 for an id that is not one of
         the caller's people or the rollout being off, 422 for a rejected id."""
         resp = self._request("POST", f"/api/v1/graph/people/{quote(entity_id, safe='')}/note")
-        return _wire_row(resp.json(), "person note response")
+        data = _wire_row(resp.json(), "person note response")
+        note = data.get("note")
+        if not isinstance(note, dict):
+            raise _malformed("person note response missing 'note' object")
+        for key in ("id", "title", "url"):
+            val = note.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise _malformed(f"person note response missing '{key}'")
+        if not isinstance(data.get("created"), bool):
+            raise _malformed("person note response missing 'created' boolean")
+        return data
 
     def graph_meeting_people(self, event_id: str) -> dict[str, Any]:
         """``GET /api/v1/graph/meetings/people``: the People section of one meeting: each attendee
