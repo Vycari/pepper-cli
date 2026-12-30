@@ -842,6 +842,27 @@ def test_list_group_topics_parses_the_default_flag() -> None:
     assert [t.is_default for t in topics] == [True, False]
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"topics": [], "group": {"group_id": _GID, "default_topic_id": "t-1"}}, "t-1"),
+        ({"topics": [], "group": {"group_id": _GID, "default_topic_id": "  t-2  "}}, "t-2"),
+        ({"topics": [], "group": {"group_id": _GID, "default_topic_id": None}}, None),
+        ({"topics": [], "group": {"group_id": _GID, "default_topic_id": "   "}}, None),
+        ({"topics": [], "group": {"group_id": _GID, "default_topic_id": 123}}, None),
+        ({"topics": [], "group": {"group_id": _GID}}, None),
+        ({"topics": [], "group": None}, None),
+        ({"topics": []}, None),
+    ],
+)
+def test_get_group_default_topic_id(body: dict, expected: str | None) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    with _client(handler) as api:
+        assert api.get_group_default_topic_id(_GID) == expected
+
+
 def test_a_non_member_room_raises_api_error() -> None:
     """The server's uniform 404 reaches the caller as an :class:`ApiError`
     carrying the status, not as a ``None`` the caller has to guess about."""

@@ -4951,6 +4951,18 @@ class ApiClient:
             _optional_list(body, "topics", what), "group topic", _group_topic_from_dict
         )
 
+    def get_group_default_topic_id(self, group_id: str) -> str | None:
+        """``GET /api/v1/groups/{gid}/topics``: return ``group.default_topic_id`` if present."""
+        what = "group topics response"
+        body = _wire_row(self._request("GET", f"/api/v1/groups/{group_id}/topics").json(), what)
+        group = body.get("group")
+        if not isinstance(group, dict):
+            return None
+        raw_tid = group.get("default_topic_id")
+        if not isinstance(raw_tid, str):
+            return None
+        return raw_tid.strip() or None
+
     def list_group_messages(
         self,
         group_id: str,

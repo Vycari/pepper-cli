@@ -9,7 +9,7 @@ transport instead of a running app.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -385,7 +385,21 @@ def create_room(api: ApiClient, *, name: str, tokens: list[str]) -> CreateRoomRe
             ),
         )
     if parsed.topic_id is None:
-        return CreateRoomResult(kind="created_no_topic", response=parsed)
+        try:
+            fallback_tid = api.get_group_default_topic_id(parsed.group_id)
+        except UpgradeRequiredError:
+            raise
+        except ApiError as exc:
+            if exc.status == 401:
+                raise
+            fallback_tid = None
+        except (httpx.RequestError, ValueError):
+            fallback_tid = None
+        cleaned_tid = sanitize_line(fallback_tid).strip() if fallback_tid else ""
+        if cleaned_tid:
+            parsed = replace(parsed, topic_id=cleaned_tid)
+        else:
+            return CreateRoomResult(kind="created_no_topic", response=parsed)
     return CreateRoomResult(kind="created", response=parsed)
 
 

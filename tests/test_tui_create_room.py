@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import httpx
@@ -10,6 +11,8 @@ import pytest
 from rich.text import Text
 from textual.widgets import Button, Input, Static
 
+from pepper_cli import api_client
+from pepper_cli.secret import SecretStr
 from pepper_cli.tui import app as tui_app
 from pepper_cli.tui import poller, state
 from pepper_cli.tui.screens import ConfirmScreen, InfoScreen, NewRoomScreen, PickerScreen
@@ -936,3 +939,353 @@ async def test_on_screen_resume_skips_dismiss_while_covered_by_another_modal() -
         await pilot.press("escape")
         await until(pilot, lambda: not isinstance(app.screen, PickerScreen))
         await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+
+
+async def test_null_topic_id_falls_back_to_topics_default_topic_id() -> None:
+    server = ts.standard_server()
+    server.create_group_handler = lambda body: (
+        server.rooms.insert(
+            0,
+            ts.room(
+                "fallback-gid",
+                body["name"],
+                [ts.topic("fallback-tid", "general", "2026-09-16T19:00:00Z")],
+            ),
+        )
+        or server.bump()
+        or {
+            "group_id": "fallback-gid",
+            "topic_id": None,
+            "display_name": body["name"],
+            "created": True,
+        }
+    )
+    server.topic_groups["fallback-gid"] = {
+        "group_id": "fallback-gid",
+        "default_topic_id": "fallback-tid",
+    }
+    app = tui_app.PepperApp(server.client())
+    seen = notices(app)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await until(pilot, lambda: "newroom" in app.sidebar._by_key)
+        app.sidebar.focus()
+        await pilot.press("N")
+        await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+        app.screen.query_one("#room-name-input", Input).value = "Fallback"
+        await pilot.click("#room-create")
+        await until(
+            pilot, lambda: app.current == state.Conversation("fallback-gid", "fallback-tid")
+        )
+        await until(pilot, lambda: app.focused is app.composer)
+        post_indices = [
+            i
+            for i, (m, p, _q) in enumerate(server.requests)
+            if m == "POST" and p == "/api/v1/groups"
+        ]
+        assert len(post_indices) == 1
+        assert any(
+            m == "GET" and p == "/api/v1/groups/fallback-gid/topics"
+            for m, p, _q in server.requests[post_indices[0] + 1 :]
+        )
+        assert not any("no topic id was returned" in m for m in seen)
+
+
+def _api_for(handler: Callable[[httpx.Request], httpx.Response]) -> api_client.ApiClient:
+    return api_client.ApiClient(
+        server_url="http://pepper.test",
+        token=SecretStr("pep_pat_test"),
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("post_body", "topics_response"),
+    [
+        (
+            {"group_id": "g-1", "topic_id": None, "display_name": "NullTid", "created": True},
+            lambda: httpx.Response(
+                200,
+                json={
+                    "topics": [],
+                    "group": {"group_id": "g-1", "default_topic_id": "  t-fb\x1b[31m  "},
+                },
+            ),
+        ),
+        (
+            {"group_id": "g-2", "display_name": "MissingTid", "created": True},
+            lambda: httpx.Response(
+                200, json={"topics": [], "group": {"group_id": "g-2", "default_topic_id": "t-2"}}
+            ),
+        ),
+    ],
+)
+def test_create_room_uses_fallback_default_topic_id(
+    post_body: dict, topics_response: Callable[[], httpx.Response]
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/api/v1/groups":
+            return httpx.Response(201, json=post_body)
+        if (
+            request.method == "GET"
+            and request.url.path == f"/api/v1/groups/{post_body['group_id']}/topics"
+        ):
+            return topics_response()
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    with _api_for(handler) as api:
+        res = poller.create_room(api, name=post_body["display_name"], tokens=[])
+
+    assert res.kind == "created"
+    assert res.response is not None
+    expected_tid = "t-fb" if post_body["group_id"] == "g-1" else "t-2"
+    assert res.response.topic_id == expected_tid
+    assert calls == [
+        ("POST", "/api/v1/groups"),
+        ("GET", f"/api/v1/groups/{post_body['group_id']}/topics"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "topics_outcome",
+    [
+        "null_default",
+        "missing_group",
+        "http_500",
+        "http_404",
+        "read_timeout",
+        "malformed_json",
+    ],
+)
+def test_create_room_fallback_failure_returns_created_no_topic_without_retrying_post(
+    topics_outcome: str,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/api/v1/groups":
+            return httpx.Response(
+                201,
+                json={
+                    "group_id": "g-fb",
+                    "topic_id": None,
+                    "display_name": "NoTopic",
+                    "created": True,
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/groups/g-fb/topics":
+            if topics_outcome == "null_default":
+                return httpx.Response(
+                    200,
+                    json={"topics": [], "group": {"group_id": "g-fb", "default_topic_id": None}},
+                )
+            if topics_outcome == "missing_group":
+                return httpx.Response(200, json={"topics": []})
+            if topics_outcome == "http_500":
+                return httpx.Response(500, json={"detail": "boom"})
+            if topics_outcome == "http_404":
+                return httpx.Response(404, json={"detail": "missing"})
+            if topics_outcome == "read_timeout":
+                raise httpx.ReadTimeout("timeout")
+            return httpx.Response(200, json=["not", "an", "object"])
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    with _api_for(handler) as api:
+        res = poller.create_room(api, name="NoTopic", tokens=[])
+
+    assert res.kind == "created_no_topic"
+    assert res.response is not None
+    assert res.response.group_id == "g-fb"
+    assert res.response.topic_id is None
+    assert calls == [
+        ("POST", "/api/v1/groups"),
+        ("GET", "/api/v1/groups/g-fb/topics"),
+    ]
+
+
+@pytest.mark.parametrize("status", [401, 426])
+def test_create_room_fallback_propagates_fatal_statuses(status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/v1/groups":
+            return httpx.Response(
+                201,
+                json={
+                    "group_id": "g-fatal",
+                    "topic_id": None,
+                    "display_name": "Fatal",
+                    "created": True,
+                },
+            )
+        return httpx.Response(status, json={"detail": "fatal"})
+
+    with _api_for(handler) as api:
+        if status == 401:
+            with pytest.raises(api_client.ApiError) as exc_info:
+                poller.create_room(api, name="Fatal", tokens=[])
+            assert exc_info.value.status == 401
+        else:
+            with pytest.raises(api_client.UpgradeRequiredError):
+                poller.create_room(api, name="Fatal", tokens=[])
+
+
+@pytest.mark.parametrize("present_during_busy_poll", [True, False])
+async def test_failed_second_create_replays_deferred_reconciliation(
+    present_during_busy_poll: bool,
+) -> None:
+    server = ts.standard_server()
+    server.create_group_handler = lambda _body: (_ for _ in ()).throw(httpx.ReadTimeout("lost"))
+    app = tui_app.PepperApp(server.client())
+    seen = notices(app)
+    rail_gate = threading.Event()
+    contact_gate = threading.Event()
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            await until(pilot, lambda: len(app.rooms) == 2 and not app._loops["rail"].busy)
+            server.gates["GET /api/v1/groups"] = rail_gate
+            server.gates["GET /api/v1/people/contacts/search"] = contact_gate
+
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            app.screen.query_one("#room-name-input", Input).value = "Trip"
+            await pilot.click("#room-create")
+
+            await until(
+                pilot,
+                lambda: (
+                    not isinstance(app.screen, NewRoomScreen)
+                    and app._pending_create_check is not None
+                    and app._pending_create_check[2] > 0
+                ),
+            )
+
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            app.screen.query_one("#room-contacts-input", Input).value = "unknown_person"
+            app.screen.query_one("#room-name-input", Input).value = "Budget"
+            await pilot.click("#room-create")
+            await until(pilot, lambda: app._loops["newroom"].busy)
+
+            if present_during_busy_poll:
+                server.rooms.append(
+                    ts.room(
+                        "trip-1",
+                        "Trip",
+                        [ts.topic("trip-1-tid", "General", "2026-09-16T18:00:00+00:00")],
+                    )
+                )
+                server.bump()
+            rail_gate.set()
+            server.gates.pop("GET /api/v1/groups", None)
+            await until(pilot, lambda: not app._loops["rail"].busy)
+            if present_during_busy_poll:
+                await until(pilot, lambda: any(r.group_id == "trip-1" for r in app.rooms))
+            assert app._pending_create_check is not None
+
+            contact_gate.set()
+            await until(
+                pilot,
+                lambda: (
+                    not app._loops["newroom"].busy
+                    and isinstance(app.screen, NewRoomScreen)
+                    and not app.screen.query_one("#room-create", Button).disabled
+                ),
+            )
+
+            if present_during_busy_poll:
+                await until(pilot, lambda: app._pending_create_check is None)
+                assert any("A new room named 'Trip' appeared in the sidebar." in m for m in seen)
+                assert isinstance(app.screen, NewRoomScreen)
+            else:
+                assert app._pending_create_check is not None
+                assert app._pending_create_check[2] == 0
+                await pilot.press("escape")
+                await until(pilot, lambda: not isinstance(app.screen, NewRoomScreen))
+                server.rooms.append(
+                    ts.room(
+                        "trip-1",
+                        "Trip",
+                        [ts.topic("trip-1-tid", "General", "2026-09-16T18:00:00+00:00")],
+                    )
+                )
+                server.bump()
+                app._run("rail")
+                await until(pilot, lambda: not app._loops["rail"].busy)
+                await until(pilot, lambda: isinstance(app.screen, ConfirmScreen))
+                assert app._pending_create_check is None
+        finally:
+            rail_gate.set()
+            contact_gate.set()
+            server.gates.pop("GET /api/v1/groups", None)
+            server.gates.pop("GET /api/v1/people/contacts/search", None)
+
+
+async def test_unexpected_error_in_second_create_replays_deferred_reconciliation() -> None:
+    server = ts.standard_server()
+    calls = [0]
+    error_gate = threading.Event()
+
+    def _timeout_then_error(_body: dict[str, object]) -> dict[str, object]:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise httpx.ReadTimeout("lost")
+        assert error_gate.wait(timeout=10.0)
+        raise TypeError("boom")
+
+    server.create_group_handler = _timeout_then_error
+    app = tui_app.PepperApp(server.client())
+    seen = notices(app)
+    rail_gate = threading.Event()
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            await until(pilot, lambda: len(app.rooms) == 2 and not app._loops["rail"].busy)
+            server.gates["GET /api/v1/groups"] = rail_gate
+
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            app.screen.query_one("#room-name-input", Input).value = "Trip"
+            await pilot.click("#room-create")
+
+            await until(
+                pilot,
+                lambda: (
+                    not isinstance(app.screen, NewRoomScreen)
+                    and app._pending_create_check is not None
+                    and app._pending_create_check[2] > 0
+                ),
+            )
+
+            app.sidebar.focus()
+            await pilot.press("N")
+            await until(pilot, lambda: isinstance(app.screen, NewRoomScreen))
+            app.screen.query_one("#room-name-input", Input).value = "Budget"
+            await pilot.click("#room-create")
+            await until(pilot, lambda: app._loops["newroom"].busy and calls[0] == 2)
+
+            server.rooms.append(
+                ts.room(
+                    "trip-1",
+                    "Trip",
+                    [ts.topic("trip-1-tid", "General", "2026-09-16T18:00:00+00:00")],
+                )
+            )
+            server.bump()
+            rail_gate.set()
+            server.gates.pop("GET /api/v1/groups", None)
+            await until(pilot, lambda: any(r.group_id == "trip-1" for r in app.rooms))
+            await until(pilot, lambda: not app._loops["rail"].busy)
+            assert app._pending_create_check is not None
+
+            error_gate.set()
+            await until(pilot, lambda: not app._loops["newroom"].busy)
+            await until(pilot, lambda: app._pending_create_check is None)
+            assert any("A new room named 'Trip' appeared in the sidebar." in m for m in seen)
+        finally:
+            rail_gate.set()
+            error_gate.set()
+            server.gates.pop("GET /api/v1/groups", None)

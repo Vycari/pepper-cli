@@ -308,6 +308,8 @@ class FakeServer:
     page_size: int | None = None
     #: ``group_id -> GET /groups/{id}`` answer (a default is built from the rooms list).
     infos: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: ``group_id -> "group"`` object included in ``GET /groups/{id}/topics`` answers.
+    topic_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: JSON bodies of the mutating message calls, in arrival order.
     edits: list[dict[str, Any]] = field(default_factory=list)
     reactions_sent: list[tuple[str, str, str]] = field(default_factory=list)
@@ -833,7 +835,10 @@ class FakeServer:
                 room_row = next((r for r in self.rooms if r["group_id"] == parts[3]), None)
                 if room_row is None:
                     return httpx.Response(404, json={"detail": "no such room"})
-                return httpx.Response(200, json={"topics": room_row["topics"]})
+                payload: dict[str, Any] = {"topics": room_row["topics"]}
+                if parts[3] in self.topic_groups:
+                    payload["group"] = self.topic_groups[parts[3]]
+                return httpx.Response(200, json=payload)
             if len(parts) == 7 and parts[6] == "messages" and request.method == "POST":
                 return self._post_message(request, parts[5])
             if len(parts) == 7 and parts[6] == "messages":

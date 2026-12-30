@@ -294,6 +294,8 @@ class PepperApp(App[None]):
         #: Pending unconfirmed ``POST /api/v1/groups`` check:
         #: ``(snapshot_group_ids, name, target_full, deadline_monotonic)``.
         self._pending_create_check: tuple[set[str], str, int, float] | None = None
+        #: Last healthy committed rail poll so a deferred pending-create check can replay.
+        self._last_rail_update: tuple[GroupList, poller.RailUpdate] | None = None
         #: ``created: false`` responses waiting for a full rail poll to confirm active presence.
         self._pending_created_existing: dict[str, int] = {}
         #: Display names for newly created rooms until the rail lists them (or confirms absence).
@@ -956,6 +958,8 @@ class PepperApp(App[None]):
         self.groups_degraded = groups.degraded
         if groups.enabled and not groups.degraded:
             self._apply_groups(groups, update)
+        else:
+            self._last_rail_update = None
 
     def _apply_groups(self, groups: GroupList, update: poller.RailUpdate) -> None:
         had = self.marks.mentioned_topics(self.rooms) if self._bell else set()
@@ -994,6 +998,7 @@ class PepperApp(App[None]):
                             "(it may be archived).",
                             markup=False,
                         )
+        self._last_rail_update = (groups, update)
         self._reconcile_pending_create(groups, update)
 
     def _reconcile_pending_create(self, groups: GroupList, update: poller.RailUpdate) -> None:
@@ -1051,6 +1056,20 @@ class PepperApp(App[None]):
             PickerScreen(f"Multiple rooms named {safe_name!r}", choices),
             lambda gid: self._open_matched_room(by_id[gid]) if gid and gid in by_id else None,
         )
+
+    def _reconcile_pending_create_after_settle(self) -> None:
+        """Replay a deferred pending-create check once a non-creating room attempt settles."""
+        if self._pending_create_check is None:
+            return
+        last = self._last_rail_update
+        if last is not None:
+            groups, update = last
+            self._reconcile_pending_create(groups, update)
+        if self._pending_create_check is None:
+            return
+        target_full = self._pending_create_check[2]
+        if last is None or last[1].full == 0 or target_full > 0:
+            self._force_rail_refresh()
 
     def _open_matched_room(self, room: GroupSummary) -> None:
         self.manual[room.group_id] = True
@@ -3077,6 +3096,7 @@ class PepperApp(App[None]):
             screen.set_error(message)
         if self.screen is not screen:
             self.notify(message, severity="error", markup=False)
+        self._reconcile_pending_create_after_settle()
         return True
 
     def _on_new_room_result(
@@ -3094,6 +3114,7 @@ class PepperApp(App[None]):
                 screen.set_error(result.message)
             if self.screen is not screen:
                 self.notify(result.message, severity="error", markup=False)
+            self._reconcile_pending_create_after_settle()
             return
         if result.kind == "unconfirmed":
             if screen in self.screen_stack:
