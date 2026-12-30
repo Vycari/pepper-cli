@@ -36,6 +36,7 @@ import errno
 import ipaddress
 import os
 import re
+import secrets
 import stat
 import sys
 import tempfile
@@ -276,6 +277,20 @@ _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
 _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_CREATE_NEW = 1
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_ERROR_FILE_EXISTS = 80
+_ERROR_ALREADY_EXISTS = 183
+
+
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = [
+        ("nLength", ctypes.c_uint32),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", ctypes.c_int),
+    ]
 
 
 class _Acl(ctypes.Structure):
@@ -500,8 +515,8 @@ def _windows_acl_principals_for_fd(fd: int) -> tuple[str, list[str]]:
         _local_free(descriptor.value or 0)
 
 
-def _set_windows_dacl(path: Path, sddl: str, owner_sid: str | None = None) -> None:
-    """Replace ``path``'s DACL with ``sddl`` (SE_REVISION_1) and optionally its owner."""
+def _build_windows_security_descriptor(sddl: str) -> tuple[ctypes.c_void_p, ctypes.c_void_p]:
+    """Convert ``sddl`` (SE_REVISION_1) to ``(descriptor, dacl)`` and verify a non-null DACL."""
     advapi32 = _configure_advapi32()
     advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         ctypes.c_wchar_p,
@@ -510,18 +525,6 @@ def _set_windows_dacl(path: Path, sddl: str, owner_sid: str | None = None) -> No
         ctypes.c_void_p,
     ]
     advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
-    advapi32.ConvertStringSidToSidW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
-    advapi32.ConvertStringSidToSidW.restype = ctypes.c_int
-    advapi32.SetNamedSecurityInfoW.argtypes = [
-        ctypes.c_wchar_p,
-        ctypes.c_uint32,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
     # GetSecurityDescriptorDacl takes (securityDescriptor, daclPresent, dacl,
     # daclDefaulted): the defaulted flag is an out parameter and must be present
     # or the call reads past the end of the argument list.
@@ -540,7 +543,6 @@ def _set_windows_dacl(path: Path, sddl: str, owner_sid: str | None = None) -> No
             _last_windows_error(),
             "ConvertStringSecurityDescriptorToSecurityDescriptorW failed",
         )
-    owner_ptr = ctypes.c_void_p()
     try:
         if not descriptor.value:
             raise OSError(
@@ -557,8 +559,33 @@ def _set_windows_dacl(path: Path, sddl: str, owner_sid: str | None = None) -> No
         ):
             raise OSError(_last_windows_error(), "GetSecurityDescriptorDacl failed")
         if not present.value or not dacl.value:
-            # A null DACL passed to SetNamedSecurityInfoW would grant everyone.
+            # A null DACL would grant everyone.
             raise OSError("SDDL described no DACL")
+        return descriptor, dacl
+    except BaseException:
+        if descriptor.value:
+            _local_free(descriptor.value)
+        raise
+
+
+def _set_windows_dacl(path: Path, sddl: str, owner_sid: str | None = None) -> None:
+    """Replace ``path``'s DACL with ``sddl`` (SE_REVISION_1) and optionally its owner."""
+    advapi32 = _configure_advapi32()
+    advapi32.ConvertStringSidToSidW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertStringSidToSidW.restype = ctypes.c_int
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
+    descriptor, dacl = _build_windows_security_descriptor(sddl)
+    owner_ptr = ctypes.c_void_p()
+    try:
         info = _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION
         if owner_sid is not None:
             if not advapi32.ConvertStringSidToSidW(owner_sid, ctypes.byref(owner_ptr)):
@@ -583,6 +610,74 @@ def _set_windows_dacl(path: Path, sddl: str, owner_sid: str | None = None) -> No
         if owner_ptr.value:
             _local_free(owner_ptr.value)
         _local_free(descriptor.value or 0)
+
+
+def _open_osfhandle(handle: int) -> int:
+    """Wrap a Win32 file ``HANDLE`` in a C runtime file descriptor."""
+    import msvcrt
+
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+    return msvcrt.open_osfhandle(handle, flags)  # ty: ignore[missing-attribute]
+
+
+def _create_private_windows_temp(parent: Path, *, prefix: str, suffix: str) -> tuple[int, Path]:
+    """Create a unique temp file in ``parent`` with a private owner+SYSTEM DACL from birth.
+
+    Passing the protected security descriptor in ``CreateFileW``'s ``SECURITY_ATTRIBUTES``
+    with ``dwShareMode=0`` prevents any window where another user can open the file under
+    inherited parent permissions and retain read access across a later DACL change.
+    """
+    user_sid = _current_windows_user_sid()
+    sddl = f"O:{user_sid}D:P(A;;FA;;;{user_sid})(A;;FA;;;{_SYSTEM_SID})"
+    descriptor, _dacl = _build_windows_security_descriptor(sddl)
+    kernel32 = _configure_kernel32()
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    invalid_handle = ctypes.c_void_p(-1).value
+    sa = _SecurityAttributes(
+        nLength=ctypes.sizeof(_SecurityAttributes),
+        lpSecurityDescriptor=descriptor.value,
+        bInheritHandle=0,
+    )
+    try:
+        for _ in range(100):
+            candidate = parent / f"{prefix}{secrets.token_hex(8)}{suffix}"
+            handle = kernel32.CreateFileW(
+                str(candidate),
+                _GENERIC_READ | _GENERIC_WRITE,
+                0,
+                ctypes.byref(sa),
+                _CREATE_NEW,
+                _FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if not handle or handle == invalid_handle:
+                err = _last_windows_error()
+                if err in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
+                    continue
+                raise OSError(err, f"CreateFileW failed for {candidate}")
+            try:
+                fd = _open_osfhandle(handle)
+            except BaseException:
+                kernel32.CloseHandle(handle)
+                with contextlib.suppress(OSError):
+                    candidate.unlink(missing_ok=True)
+                raise
+            return fd, candidate
+        raise FileExistsError("Could not create a unique temporary credentials file")
+    finally:
+        if descriptor.value:
+            _local_free(descriptor.value)
 
 
 def _set_private_windows_acl(path: Path) -> None:
@@ -766,24 +861,26 @@ def save(server_url: str, token: SecretStr) -> Path:
     with contextlib.suppress(OSError):
         path.parent.chmod(0o700)
 
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".credentials.", suffix=".tmp")
-    tmp = Path(tmp_name)
+    if sys.platform.startswith("win"):
+        try:
+            fd, tmp = _create_private_windows_temp(
+                path.parent, prefix=".credentials.", suffix=".tmp"
+            )
+        except CredentialsError:
+            raise
+        except OSError as exc:
+            raise CredentialsError(
+                f"Refusing to write {path}: could not create temporary file with private "
+                f"Windows permissions ({exc.strerror or exc}). Run 'pepper login' again."
+            ) from exc
+    else:
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".credentials.", suffix=".tmp")
+        tmp = Path(tmp_name)
     try:
-        # On Windows, lock down the empty temp file before writing any token bytes.
+        # On Windows, verify the opened handle's private ACL before writing any token bytes.
         if sys.platform.startswith("win"):
             try:
-                _set_private_windows_acl(tmp)
-            except CredentialsError:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                raise
-            except OSError as exc:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                raise CredentialsError(
-                    f"Refusing to write {path}: could not set private Windows "
-                    f"permissions ({exc.strerror or exc}). Run 'pepper login' again."
-                ) from exc
+                _require_private_windows_acl(tmp, fd)
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.close(fd)

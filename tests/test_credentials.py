@@ -6,6 +6,7 @@ The Windows skip path is exercised by an explicit guard test.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import stat
@@ -976,6 +977,10 @@ class _FakeKernel32:
     def __init__(self, fake: _FakeAdvapi32) -> None:
         self.fake = fake
         self.local_free_calls: list[int] = []
+        self.create_file_calls: list[tuple[Any, ...]] = []
+        self.close_handle_calls: list[Any] = []
+        self.open_file_handles: set[int] = set()
+        self.fail_create_file = False
 
     def LocalFree(self, pointer):
         val = pointer.value if hasattr(pointer, "value") else pointer
@@ -984,7 +989,27 @@ class _FakeKernel32:
     def GetCurrentProcess(self):
         return 0x1000
 
+    def CreateFileW(self, path, access, share_mode, security_attrs, creation_disp, flags, template):
+        self.create_file_calls.append(
+            (path, access, share_mode, security_attrs, creation_disp, flags, template)
+        )
+        if self.fail_create_file:
+            self.fake.last_error = self.fake.error_code
+            return ctypes.c_void_p(-1).value
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            self.fake.last_error = 80
+            return ctypes.c_void_p(-1).value
+        self.open_file_handles.add(fd)
+        return fd
+
     def CloseHandle(self, handle):
+        self.close_handle_calls.append(handle)
+        if isinstance(handle, int) and handle in self.open_file_handles:
+            self.open_file_handles.discard(handle)
+            with contextlib.suppress(OSError):
+                os.close(handle)
         return 1
 
 
@@ -1022,7 +1047,7 @@ def _install_windows_mocks(
     }
     kernel_ns = {
         name: _make_fn(getattr(kernel, name))
-        for name in ("LocalFree", "GetCurrentProcess", "CloseHandle")
+        for name in ("LocalFree", "GetCurrentProcess", "CreateFileW", "CloseHandle")
     }
     fake_advapi = SimpleNamespace(**advapi_ns)
     fake_kernel = SimpleNamespace(**kernel_ns)
@@ -1043,6 +1068,7 @@ def _install_windows_mocks(
     # provide it so the fd-based ACL read is exercisable off Windows.
     if "msvcrt" not in sys.modules:
         monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
+    monkeypatch.setattr(credentials, "_open_osfhandle", lambda handle: handle)
     monkeypatch.setattr(ctypes, "WinDLL", fake_win_dll, raising=False)
     # Production must reach advapi32/kernel32 only through the WinDLL
     # accessors with use_last_error=True. Nulling ctypes.windll makes any
@@ -1113,41 +1139,43 @@ def test_save_on_windows_uses_the_fixed_four_argument_path(monkeypatch, tmp_home
 def test_save_sets_a_protected_owner_and_system_dacl_on_the_temp_file(
     monkeypatch, tmp_home: Path
 ) -> None:
-    """save() locks down the empty temp file with owner+DACL before writing the token.
+    """save() creates the temp file with a private owner+SYSTEM DACL from birth.
 
-    Mock-order proof: the temp file is still size 0 when SetNamedSecurityInfoW
-    runs, the first ACL verification also sees size 0, and a second
+    Mock-order proof: CreateFileW receives a non-null protected security descriptor
+    for owner+SYSTEM with exclusive share mode (0) and CREATE_NEW (1), the opened
+    handle's ACL is verified while size is 0 before writing the token, and a second
     verification runs after the token bytes are written and before replace.
     """
     fake = _FakeAdvapi32()
     _fake, kernel = _install_windows_mocks(monkeypatch, fake)
-    tmp_sizes_at_acl_set: list[int] = []
     tmp_sizes_at_verify: list[int] = []
-    orig_set_named = fake._set_named
+    orig_get_info = fake._get_security_info
     orig_get_named = fake._get_named
 
-    def check_empty_then_set(*args):
-        tmp_sizes_at_acl_set.append(Path(args[0]).stat().st_size)
-        return orig_set_named(*args)
+    def record_handle_verify_size(*args):
+        if kernel.create_file_calls:
+            tmp_path = Path(kernel.create_file_calls[0][0])
+            if tmp_path.exists():
+                tmp_sizes_at_verify.append(tmp_path.stat().st_size)
+        return orig_get_info(*args)
 
-    def record_verify_size(*args):
+    def record_named_verify_size(*args):
         if str(args[0]).endswith(".tmp"):
             tmp_sizes_at_verify.append(Path(args[0]).stat().st_size)
         return orig_get_named(*args)
 
     monkeypatch.setattr(
         ctypes.WinDLL("advapi32", use_last_error=True),
-        "SetNamedSecurityInfoW",
-        check_empty_then_set,
+        "GetSecurityInfo",
+        record_handle_verify_size,
     )
     monkeypatch.setattr(
         ctypes.WinDLL("advapi32", use_last_error=True),
         "GetNamedSecurityInfoW",
-        record_verify_size,
+        record_named_verify_size,
     )
     path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     assert path.exists()
-    assert tmp_sizes_at_acl_set == [0]
     assert tmp_sizes_at_verify[0] == 0, tmp_sizes_at_verify
     assert tmp_sizes_at_verify[-1] > 0, tmp_sizes_at_verify
     sddl_calls = [
@@ -1157,35 +1185,23 @@ def test_save_sets_a_protected_owner_and_system_dacl_on_the_temp_file(
         (
             "ConvertStringSecurityDescriptorToSecurityDescriptorW",
             (
-                "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FA;;;S-1-5-18)",
+                "O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FA;;;S-1-5-18)",
                 1,
                 sddl_calls[0][1][2],
                 None,
             ),
         )
     ]
-    set_indices = [i for i, c in enumerate(fake.calls) if c[0] == "SetNamedSecurityInfoW"]
-    assert len(set_indices) == 1, fake.calls
-    set_args = fake.calls[set_indices[0]][1]
-    assert set_args[0].endswith(".tmp"), set_args[0]
-    assert set_args[1] == 1, set_args  # SE_FILE_OBJECT
-    # OWNER (0x1) | DACL (0x4) | PROTECTED_DACL (0x80000000)
-    assert set_args[2] == 0x80000005, set_args
-    assert set_args[3].value == 0x5000, set_args[3]
-    assert set_args[5].value == fake._dacl_ptr, set_args[5]
-    # Descriptor (0x2000) and owner SID (0x5000) must be freed.
+    assert len(kernel.create_file_calls) == 1, kernel.create_file_calls
+    cf_args = kernel.create_file_calls[0]
+    assert str(cf_args[0]).endswith(".tmp"), cf_args[0]
+    assert cf_args[2] == 0, cf_args  # dwShareMode=0 (exclusive)
+    assert cf_args[3] is not None, cf_args  # lpSecurityAttributes
+    sa = cf_args[3]._obj
+    assert sa.lpSecurityDescriptor == 0x2000, sa.lpSecurityDescriptor
+    assert cf_args[4] == 1, cf_args  # CREATE_NEW
+    # Descriptor (0x2000) must be freed.
     assert 0x2000 in kernel.local_free_calls
-    assert 0x5000 in kernel.local_free_calls
-    # Verification must read the temp file ACL after SetNamedSecurityInfoW,
-    # once before the token write and again before the atomic replace.
-    verify_indices = [
-        i
-        for i, c in enumerate(fake.calls)
-        if c[0] == "GetNamedSecurityInfoW" and c[1][0] == set_args[0]
-    ]
-    assert len(verify_indices) >= 2, fake.calls
-    assert verify_indices[0] > set_indices[0], fake.calls
-    assert set_args[5].value, "SetNamedSecurityInfoW must not receive a null DACL"
     # Every WinDLL load must enable use_last_error=True.
     assert all(use_err for _name, use_err in fake.win_dll_calls), fake.win_dll_calls
     # The final file must round-trip and load.
@@ -1193,7 +1209,7 @@ def test_save_sets_a_protected_owner_and_system_dacl_on_the_temp_file(
 
 
 def test_save_blocks_inherited_aces_via_protected_dacl_flag(monkeypatch, tmp_home: Path) -> None:
-    """save() fails closed unless PROTECTED_DACL_SECURITY_INFORMATION is set."""
+    """save() includes D:P in the SDDL at CreateFileW and _set_windows_dacl sets 0x80000000."""
     fake = _FakeAdvapi32()
     _install_windows_mocks(monkeypatch, fake)
     protected = False
@@ -1209,18 +1225,13 @@ def test_save_blocks_inherited_aces_via_protected_dacl_flag(monkeypatch, tmp_hom
         "SetNamedSecurityInfoW",
         track_set_named,
     )
-    monkeypatch.setattr(
-        credentials,
-        "_dacl_principals",
-        lambda _owner, _dacl: (
-            "S-1-5-21-1-2-3-1001",
-            ["S-1-5-21-1-2-3-1001", "S-1-5-18"]
-            if protected
-            else ["S-1-5-21-1-2-3-1001", "S-1-5-18", "S-1-5-32-545"],
-        ),
-    )
     path = credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     assert path.exists()
+    sddl_calls = [
+        c for c in fake.calls if c[0] == "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    ]
+    assert "D:P(" in sddl_calls[0][1][0]
+    credentials._set_private_windows_acl(path)
     assert protected is True
 
 
@@ -1319,7 +1330,9 @@ def test_windows_save_and_load_error_cleanup_paths(monkeypatch, tmp_home: Path) 
     fake = _FakeAdvapi32()
     _install_windows_mocks(monkeypatch, fake)
     fake.fail_get_dacl = True
-    with pytest.raises(credentials.CredentialsError, match="could not set private Windows"):
+    with pytest.raises(
+        credentials.CredentialsError, match="could not create temporary file with private Windows"
+    ):
         credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     # No leftover .tmp files, and no token bytes left anywhere in the config dir.
     config_dir = credentials.credentials_path().parent
@@ -1335,17 +1348,44 @@ def test_windows_save_and_load_error_cleanup_paths(monkeypatch, tmp_home: Path) 
         credentials.load()
 
 
-def test_windows_save_refuses_when_set_named_security_info_fails(
+def test_windows_save_refuses_when_create_file_or_set_named_fails(
     monkeypatch, tmp_home: Path
 ) -> None:
-    """A SetNamedSecurityInfoW error aborts save() with cleanup and no destination file."""
+    """CreateFileW failure in save() and SetNamedSecurityInfoW failure both abort cleanly."""
     fake = _FakeAdvapi32()
-    _install_windows_mocks(monkeypatch, fake)
-    fake.fail_set_named = True
-    with pytest.raises(credentials.CredentialsError, match="could not set private Windows"):
+    _fake, kernel = _install_windows_mocks(monkeypatch, fake)
+    kernel.fail_create_file = True
+    with pytest.raises(
+        credentials.CredentialsError, match="could not create temporary file with private Windows"
+    ):
         credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     assert not credentials.credentials_path().exists()
     assert not list(credentials.credentials_path().parent.glob("*.tmp"))
+
+    kernel.fail_create_file = False
+    fake.fail_set_named = True
+    with pytest.raises(OSError, match="SetNamedSecurityInfoW failed"):
+        credentials._set_private_windows_acl(credentials.credentials_path())
+
+
+def test_windows_create_temp_closes_handle_if_open_osfhandle_fails(
+    monkeypatch, tmp_home: Path
+) -> None:
+    """If _open_osfhandle raises, the Win32 HANDLE is closed and descriptor freed."""
+    fake = _FakeAdvapi32()
+    _fake, kernel = _install_windows_mocks(monkeypatch, fake)
+    monkeypatch.setattr(
+        credentials,
+        "_open_osfhandle",
+        lambda _handle: (_ for _ in ()).throw(OSError("open_osfhandle failed")),
+    )
+    parent = credentials.credentials_path().parent
+    parent.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(OSError, match="open_osfhandle failed"):
+        credentials._create_private_windows_temp(parent, prefix=".credentials.", suffix=".tmp")
+    assert not kernel.open_file_handles
+    assert not list(parent.glob("*.tmp"))
+    assert 0x2000 in kernel.local_free_calls
 
 
 def test_windows_load_refuses_a_null_dacl(monkeypatch, tmp_home: Path) -> None:
@@ -1401,7 +1441,7 @@ def test_windows_acl_error_codes_propagate_through_use_last_error(
     _install_windows_mocks(monkeypatch, fake)
     fake.fail_get_dacl = True
     with pytest.raises(
-        credentials.CredentialsError, match="could not set private Windows"
+        credentials.CredentialsError, match="could not create temporary file with private Windows"
     ) as excinfo:
         credentials.save(server_url="http://example.com", token=SecretStr("pep_pat_abc"))
     cause = excinfo.value.__cause__
