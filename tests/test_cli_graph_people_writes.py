@@ -1,4 +1,4 @@
-"""People page writes (#479): label create/update/delete, a person's labels, their birthday."""
+"""People page writes (#479): label create/update/delete, a person's labels, birthday, and note."""
 
 from __future__ import annotations
 
@@ -17,6 +17,15 @@ _LABEL_ONE = f"/api/v1/graph/labels/{_LABEL}"
 _PERSON = f"/api/v1/graph/people/{_ID}"
 _PERSON_LABELS = f"{_PERSON}/labels"
 _PERSON_BIRTHDAY = f"{_PERSON}/birthday"
+_PERSON_NOTE = f"{_PERSON}/note"
+_NOTE_OUT = {
+    "note": {
+        "id": "n07e0000-0000-4000-8000-000000000001",
+        "title": "Ada Lovelace",
+        "url": "/artifacts/n07e0000-0000-4000-8000-000000000001",
+    },
+    "created": True,
+}
 _LABEL_OUT = {"id": _LABEL, "name": "Family", "colour": "rose"}
 
 
@@ -415,4 +424,59 @@ def test_birthday_empty_object_response_stays_cleared_in_both_modes(server, caps
 def test_birthday_malformed_success_body_is_a_server_error(server, capsys) -> None:
     server.reply_raw("PUT", _PERSON_BIRTHDAY, b"not json")
     assert cli.main(["graph", "birthday", _ID, "--month", "3", "--day", "5"]) == 1
+    assert "not valid JSON" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# person-note
+
+
+def test_person_note_sends_empty_post_and_renders_created(server, capsys) -> None:
+    server.reply("POST", _PERSON_NOTE, _NOTE_OUT)
+    assert cli.main(["graph", "person-note", _ID]) == 0
+    request = _only(server)
+    assert request.method == "POST"
+    assert request.url.path == _PERSON_NOTE
+    assert request.content == b""
+    out = capsys.readouterr().out
+    assert "Created note Ada Lovelace" in out
+    assert "n07e0000-0000-4000-8000-000000000001" in out
+
+
+def test_person_note_existing_shows_note_without_created_prefix(server, capsys) -> None:
+    server.reply("POST", _PERSON_NOTE, {**_NOTE_OUT, "created": False})
+    assert cli.main(["graph", "person-note", _ID]) == 0
+    out = capsys.readouterr().out
+    assert "Note Ada Lovelace" in out
+    assert "Created note" not in out
+
+
+def test_person_note_json_passes_through_server_payload(server, capsys) -> None:
+    server.reply("POST", _PERSON_NOTE, _NOTE_OUT)
+    assert cli.main(["graph", "person-note", _ID, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == _NOTE_OUT
+
+
+def test_person_note_404_names_the_people_page(server, capsys) -> None:
+    server.reply("POST", _PERSON_NOTE, {"detail": "Not Found"}, status=404)
+    assert cli.main(["graph", "person-note", _ID, "--json"]) == 1
+    assert _json_error(capsys)["code"] == "not_found"
+
+
+def test_person_note_server_422_is_usage(server, capsys) -> None:
+    server.reply(
+        "POST",
+        _PERSON_NOTE,
+        {"detail": [{"loc": ["path", "entity_id"], "msg": "Input should be a valid UUID"}]},
+        status=422,
+    )
+    assert cli.main(["graph", "person-note", _ID, "--json"]) == 2
+    err = _json_error(capsys)
+    assert err["code"] == "usage"
+    assert "Input should be a valid UUID" in err["message"]
+
+
+def test_person_note_malformed_success_body_is_a_server_error(server, capsys) -> None:
+    server.reply_raw("POST", _PERSON_NOTE, b"not json")
+    assert cli.main(["graph", "person-note", _ID]) == 1
     assert "not valid JSON" in capsys.readouterr().err

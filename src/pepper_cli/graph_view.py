@@ -530,6 +530,17 @@ def birthday_saved(body: dict[str, Any], *, year: int | None = None) -> None:
     _line(f"Birthday: {_s(when)}{suffix}")
 
 
+def person_note(body: dict[str, Any]) -> None:
+    """The result of getting or creating a person's note."""
+    note = body.get("note")
+    if not isinstance(note, dict):
+        return
+    verb = "Created note" if body.get("created") else "Note"
+    title = _s(note.get("title") or "Untitled")
+    note_id = _s(note.get("id"))
+    _line(f"{verb} {title}  [dim]{note_id}[/dim]")
+
+
 def me_unmarked(body: dict[str, Any]) -> None:
     """The result of unmarking an address."""
     if body.get("unmarked"):

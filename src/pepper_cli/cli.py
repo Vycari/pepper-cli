@@ -1627,6 +1627,19 @@ def _build_parser(
     p.set_defaults(handler=cmd_graph_birthday)
     p = add_graph_verb(
         sub_graph,
+        "person-note",
+        help="Get or create your note about a person.",
+        description=(
+            "Creates your note about one of your people (titled with their name) on the first "
+            "call and returns that same note on later calls. Read or edit it afterwards with "
+            "'pepper notes'. Needs the people-page rollout."
+        ),
+        parents=[_json_parent],
+    )
+    p.add_argument("entity_id", metavar="ID", help="A person id (see 'graph list' or 'search').")
+    p.set_defaults(handler=cmd_graph_person_note)
+    p = add_graph_verb(
+        sub_graph,
         "meeting",
         help="The People section of one meeting: who is coming and what is open with them.",
         description=(
@@ -13065,6 +13078,19 @@ def cmd_graph_birthday(args: argparse.Namespace) -> int:
         # declares no year); the submitted year is echoed only in the human
         # confirmation below, never injected into the wire object.
         _emit(body, args, lambda: graph_view.birthday_saved(body, year=args.year))
+        return 0
+
+    return _run_personal(args, run, _report_people_write_error)
+
+
+def cmd_graph_person_note(args: argparse.Namespace) -> int:
+    """``pepper graph person-note ID [--json]``: ``POST /api/v1/graph/people/{id}/note``."""
+    if (ids := _graph_ids(args, "entity_id")) is None:
+        return 2
+
+    def run(api: api_client.ApiClient) -> int:
+        body = api.graph_person_note_create(ids[0])
+        _emit(body, args, lambda: graph_view.person_note(body))
         return 0
 
     return _run_personal(args, run, _report_people_write_error)

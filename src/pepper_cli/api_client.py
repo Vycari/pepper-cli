@@ -3747,6 +3747,16 @@ class ApiClient:
         resp = self._request("DELETE", f"/api/v1/graph/people/{quote(entity_id, safe='')}/birthday")
         return _wire_row(resp.json(), "birthday response")
 
+    def graph_person_note_create(self, entity_id: str) -> dict[str, Any]:
+        """``POST /api/v1/graph/people/{id}/note``: get or create a person's note (200).
+
+        Sends an empty POST (no request body). The first call creates the note
+        titled with the person's name (``created: true``); later calls return
+        that same note (``created: false``). 404 for an id that is not one of
+        the caller's people or the rollout being off, 422 for a rejected id."""
+        resp = self._request("POST", f"/api/v1/graph/people/{quote(entity_id, safe='')}/note")
+        return _wire_row(resp.json(), "person note response")
+
     def graph_meeting_people(self, event_id: str) -> dict[str, Any]:
         """``GET /api/v1/graph/meetings/people``: the People section of one meeting: each attendee
         with what is open with them, when this group last met, and the notes that name them.
