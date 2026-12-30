@@ -88,6 +88,11 @@ def stage_lines(stage: dict[str, Any], *, with_schedule: bool = True) -> list[st
     summary = sanitize_line(str(saved if saved is not None else check.get("summary") or ""))
     excerpt = "(none; readers get an excerpt)"
     lines = [f"Address: {address}", f"Summary: {summary or excerpt}"]
+    idea = stage.get("picture_idea")
+    # A page takes no picture idea: a staged one is dropped when it publishes (VR-9ce6c69e).
+    is_page = (check.get("kind") or stage.get("kind")) == "page"
+    if isinstance(idea, str) and idea and not is_page:
+        lines.append(f"Picture idea: {sanitize_line(idea)}")
     if not with_schedule:
         return lines
     when = stage.get("publish_at_display")

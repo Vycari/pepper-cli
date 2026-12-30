@@ -470,6 +470,13 @@ ever want to look back at a specific conversation in detail.
   drawing is in the Blog app. These need your own login, not an agent's.
 <!-- /rollout -->
 <!-- rollout: blog-hero-images -->
+- **Saying what a post's picture should show:** add `--picture-idea "two
+  friends planning a trip"` to `pepper blog publish` or `pepper blog stage` to
+  tell Pepper what to draw for the post, in up to 300 characters. Pepper uses
+  it for the post's first drawing instead of working from the summary;
+  `--picture-idea ""` clears it. A page has no picture, so it takes none.
+<!-- /rollout -->
+<!-- rollout: blog-hero-images -->
 - **Post pictures:** on a public blog, `pepper blog list` also shows the
   address of each post's picture, the one a link to the post shows when it's
   shared. `--json` has it as `hero_url`.

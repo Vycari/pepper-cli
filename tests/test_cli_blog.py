@@ -577,6 +577,7 @@ def test_publish_yes_checks_then_publishes_with_the_source(tmp_home, patch_api, 
         "acknowledge": True,
         "slug": None,
         "summary": "",  # what was shown: none, so readers get an excerpt
+        "picture_idea": None,
         "published_at": None,
         "kind": None,
     }
@@ -1643,3 +1644,63 @@ def test_withdraw_matches_a_slash_only_title(tmp_home, patch_api) -> None:
     patch_api(posts={"posts": [{**_POSTS["posts"][0], "title": "/", "slug": "root"}]})
     assert cli.main(["blog", "withdraw", "--room", _GID, "/", "--yes"]) == 0
     assert _api().sent("withdraw") == [("withdraw", _GID, _PID)]
+
+
+def test_publish_picture_idea_is_staged_shown_and_sent(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(updated={**_stage(picture_idea="Two friends planning a trip"), "check": _check()})
+    rc = cli.main(
+        [
+            "blog", "publish", "--room", _GID, _NID, "--yes",
+            "--picture-idea", "Two friends planning a trip",
+        ]
+    )  # fmt: skip
+    assert rc == 0
+    api = _api()
+    assert api.sent("update_stage")[0][3] == {"picture_idea": "Two friends planning a trip"}
+    assert "Picture idea: Two friends planning a trip" in capsys.readouterr().err
+    assert api.sent("publish")[0][3]["picture_idea"] == "Two friends planning a trip"
+
+
+def test_publish_sends_no_picture_idea_without_one_saved(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes"]) == 0
+    assert _api().sent("publish")[0][3]["picture_idea"] is None
+
+
+def test_publish_a_page_sends_and_shows_no_picture_idea(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(kind="page"), stage=_stage(picture_idea="A lighthouse"))
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes"]) == 0
+    assert _api().sent("publish")[0][3]["picture_idea"] is None
+    assert "Picture idea" not in capsys.readouterr().err
+
+
+def test_publish_an_empty_picture_idea_is_sent_as_a_clear(tmp_home, patch_api) -> None:
+    # VR-85672c08: a stage that answers the cleared idea as null still clears a republished
+    # post's own, since "" goes with the publish rather than nothing.
+    _login(tmp_home)
+    patch_api(check=_check(republish=True), updated={**_stage(), "check": _check(republish=True)})
+    assert cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--picture-idea", ""]) == 0
+    api = _api()
+    assert api.sent("update_stage")[0][3] == {"picture_idea": ""}
+    assert api.sent("publish")[0][3]["picture_idea"] == ""
+
+
+def test_stage_picture_idea_saves_and_clears(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api()
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--picture-idea", "A barn"]) == 0
+    assert cli.main(["blog", "stage", "--room", _GID, _NID, "--picture-idea", ""]) == 0
+    sent = [c[3] for api in _FakeBlogApi.instances for c in api.sent("update_stage")]
+    assert sent == [{"picture_idea": "A barn"}, {"picture_idea": ""}]
+
+
+def test_publish_a_picture_idea_lost_to_an_unstage_clears_nothing(tmp_home, patch_api) -> None:
+    # VR-ab94f97d: another owner's unstage between the save and the read-back is not a clear.
+    _login(tmp_home)
+    patch_api(check=_check(republish=True), updated={**_stage(), "check": _check(republish=True)})
+    rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--picture-idea", "A barn"])
+    assert rc == 0
+    assert _api().sent("publish")[0][3]["picture_idea"] is None
