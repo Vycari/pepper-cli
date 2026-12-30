@@ -3759,9 +3759,11 @@ class ApiClient:
         note = data.get("note")
         if not isinstance(note, dict):
             raise _malformed("person note response missing 'note' object")
-        for key in ("id", "title", "url"):
-            val = note.get(key)
-            if not isinstance(val, str) or not val.strip():
+        note_id = note.get("id")
+        if not isinstance(note_id, str) or not note_id.strip():
+            raise _malformed("person note response missing 'id'")
+        for key in ("title", "url"):
+            if not isinstance(note.get(key), str):
                 raise _malformed(f"person note response missing '{key}'")
         if not isinstance(data.get("created"), bool):
             raise _malformed("person note response missing 'created' boolean")

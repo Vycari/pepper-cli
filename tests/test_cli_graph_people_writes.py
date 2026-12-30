@@ -492,8 +492,12 @@ def test_person_note_malformed_success_body_is_a_server_error(server, capsys) ->
         {"note": [], "created": True},
         {"note": {}, "created": True},
         {"note": {"id": "  ", "title": "Ada", "url": "/artifacts/1"}, "created": True},
-        {"note": {"id": "n1", "title": "", "url": "/artifacts/1"}, "created": True},
-        {"note": {"id": "n1", "title": "Ada", "url": ""}, "created": True},
+        {"note": {"id": None, "title": "Ada", "url": "/artifacts/1"}, "created": True},
+        {"note": {"id": 7, "title": "Ada", "url": "/artifacts/1"}, "created": True},
+        {"note": {"id": "n1", "url": "/artifacts/1"}, "created": True},
+        {"note": {"id": "n1", "title": "Ada"}, "created": True},
+        {"note": {"id": "n1", "title": None, "url": "/artifacts/1"}, "created": True},
+        {"note": {"id": "n1", "title": "Ada", "url": None}, "created": True},
         {"note": {"id": "n1", "title": "Ada", "url": "/artifacts/1"}},
         {"note": {"id": "n1", "title": "Ada", "url": "/artifacts/1"}, "created": "true"},
         {"note": {"id": "n1", "title": "Ada", "url": "/artifacts/1"}, "created": 1},
@@ -510,3 +514,27 @@ def test_person_note_rejects_incomplete_or_invalid_note_created_payload(
     assert captured.out == ""
     assert "None" not in captured.err
     assert "malformed response" in captured.err
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"note": {"id": "n1", "title": "", "url": "/artifacts/1"}, "created": False},
+        {"note": {"id": "n1", "title": "Ada", "url": ""}, "created": True},
+        {"note": {"id": "n1", "title": "  ", "url": "  "}, "created": True},
+    ],
+)
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_person_note_accepts_empty_title_and_url(server, capsys, payload, json_mode: bool) -> None:
+    server.reply("POST", _PERSON_NOTE, payload)
+    argv = ["graph", "person-note", _ID, *(["--json"] if json_mode else [])]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    if json_mode:
+        assert json.loads(out) == payload
+    else:
+        assert "n1" in out
+        if payload["note"]["title"] == "":
+            assert "Untitled" in out
+        elif payload["note"]["title"].strip():
+            assert "Ada" in out
