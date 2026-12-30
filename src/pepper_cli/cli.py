@@ -10869,7 +10869,10 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
         # idea is sent as "" so a republish clears the post's own, not keeps it (VR-85672c08).
         saved_idea = stage.get("picture_idea")
         if not isinstance(saved_idea, str):
-            saved_idea = "" if args.picture_idea is not None else None
+            # Only a blank --picture-idea is a clear; a stage gone missing meanwhile (another
+            # owner's unstage) clears nothing (VR-ab94f97d).
+            asked_clear = args.picture_idea is not None and not args.picture_idea.strip()
+            saved_idea = "" if asked_clear else None
         shown_idea = saved_idea if check.get("kind") != "page" else None
         result = api.publish_blog_note(
             *target,

@@ -1695,3 +1695,12 @@ def test_stage_picture_idea_saves_and_clears(tmp_home, patch_api) -> None:
     assert cli.main(["blog", "stage", "--room", _GID, _NID, "--picture-idea", ""]) == 0
     sent = [c[3] for api in _FakeBlogApi.instances for c in api.sent("update_stage")]
     assert sent == [{"picture_idea": "A barn"}, {"picture_idea": ""}]
+
+
+def test_publish_a_picture_idea_lost_to_an_unstage_clears_nothing(tmp_home, patch_api) -> None:
+    # VR-ab94f97d: another owner's unstage between the save and the read-back is not a clear.
+    _login(tmp_home)
+    patch_api(check=_check(republish=True), updated={**_stage(), "check": _check(republish=True)})
+    rc = cli.main(["blog", "publish", "--room", _GID, _NID, "--yes", "--picture-idea", "A barn"])
+    assert rc == 0
+    assert _api().sent("publish")[0][3]["picture_idea"] is None
