@@ -6,19 +6,81 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ## Unreleased
 
+## 0.13.0 — 2026-12-29
+
+More of the blog comes to the terminal: pages (`pepper blog publish --page`, `pepper blog pages`),
+choosing a post's picture (`pepper blog picture`) and saying what it should show (`--picture-idea`).
+`pepper usage` shows your allowance in days, `pepper graph` can edit labels and birthdays, and
+`pepper rooms create` works with just a name. The filesystem tools leave secret files out by default,
+and login, takeout, feeds and streams are stricter about bad data. Every PR merged since 0.12.0 is
+listed below.
+
+Upgrade notes:
+
+- The filesystem tools in `chat`, `tui` and `run` no longer show files that look like secrets (`.env`
+  files, private keys, credential folders). Pass `--allow-secret-files` to include them (#568, closes
+  #557).
+- One `pepper notes create` or `notes edit` command can attach at most 20 pictures and 100 MiB in total;
+  a larger set is refused before anything uploads (#560, fixes #554, #555).
+- Commands that need a server rollout: `pepper usage` needs `allowance-view`, the blog pages commands
+  `blog-pages`, `pepper blog picture` and `--picture-idea` `blog-hero-images`, and the new `pepper graph`
+  writes `people-page`.
+
 ### Added
 
+- `--picture-idea TEXT` on `pepper blog publish` and `pepper blog stage` says what a post's first drawing
+  should show, in up to 300 characters; `''` clears it, and a page takes none (#576, fixes #574, server
+  Vycari/pepper#8249).
 - Blog pages: `pepper blog publish --page` (and `blog stage --page`) publishes a note as a page,
   an address with no date (`--slug about` is `/about`) in the blog's navigation and never in its
   feeds; `--post` turns a saved page back into a post, and a published note keeps its kind.
   `pepper blog pages --room ROOM` lists the pages in navigation order; `--order PAGE...`,
-  `--show PAGE` and `--hide PAGE` arrange it. Needs the room's `blog-pages` rollout and the
-  `/api/v1` pages routes (Vycari/pepper#8030).
+  `--show PAGE` and `--hide PAGE` arrange it (#520, server Vycari/pepper#8030).
 - `pepper blog picture --room ROOM POST` shows a post's picture and numbers the post's images that
   can be it (SVG and outside images are left out and counted); `--use-image N`, `--use-first` and
   `--use-drawn` choose one, the image the post opens with, or Pepper's drawing again. `POST` is an
-  id or a title (a unique prefix is enough). Needs the server's `blog-hero-images` rollout and the
-  new `/api/v1` picture routes (Vycari/pepper#8034); an older server says it does not support it.
+  id or a title (a unique prefix is enough). An older server says it does not support it (#515, server
+  Vycari/pepper#8034).
+- `pepper usage` shows your allowance in days: how many you have saved, when it refills, what is paused
+  if you have used it up, and what used it over the last week (#546, refs Vycari/pepper#8111).
+- `pepper graph label-create`, `label-update` and `label-delete` manage your people labels,
+  `pepper graph person-labels` sets the labels a person wears, and `pepper graph birthday` sets or clears
+  a birthday (#548, refs #479).
+- Filesystem tools: `grep` returns context around each match and keeps the matched text visible on very
+  long lines (#559, refs #549, #550, #551, #552).
+
+### Changed
+
+- `pepper rooms create --name NAME` makes a room with just you and Pepper; people to invite are optional.
+  If no answer comes back, it says the room may exist and to check `pepper rooms list` first (#516, fixes
+  #486).
+- Filesystem tools: shared folders with the same name get unique labels, and control characters in file
+  names are escaped (#559).
+
+### Fixed
+
+- `pepper feed show N --read` connects only to the public addresses it checked, and name lookup counts
+  toward the 45 second deadline (#522, fixes #387, #416).
+- Malformed feed entries no longer crash the feed, shift times by the computer's timezone, misreport
+  status flags or produce unsafe links (#538, fixes #526, #527, #528, #532).
+- Takeout downloads are checked as a readable ZIP before they replace an earlier backup (#540, fixes #534,
+  #535).
+- Device login rejects a malformed poll response instead of carrying on, and no token is saved (#536,
+  fixes #533).
+- The TUI closes a person's event stream as soon as it stops (#565, closes #558), and short-lived
+  connections no longer reset the reconnect backoff (#566, closes #556).
+- Claude channel: `messages_post` refuses a mention that is not a person id and an idempotency key that
+  cannot be sent as a header, before posting (#523, fixes #423, #424), and a long replay no longer keeps a
+  timestamp for every skipped message (#539, fixes #529).
+- Checking a malformed `NO_PROXY` entry can no longer change the proxy another client picks up (#521,
+  fixes #419).
+
+### Maintenance
+
+- Dependency bumps: mcp 2.4.1, pyyaml 6.0.5, ty 1.5.0, ruff 0.17.8, actions/create-github-app-token 3.5.0
+  (#542, #543, #544, #573).
+- Ten vendored `/api/v1` contract syncs from Vycari/pepper.
+- Test timing fixes (#511, #570), DeepWiki badge (#524), review settings (#512, #514, #547).
 
 ## 0.12.0 — 2026-12-17
 
