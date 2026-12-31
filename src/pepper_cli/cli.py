@@ -10661,6 +10661,15 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
         changes["publish_at"] = args.at
 
     def run(api: api_client.ApiClient) -> int:
+        if api.is_agent_token and (args.at is not None or args.kind is not None):
+            # The server refuses these to an agent, but only after --at has saved the words below.
+            _emit_error(
+                args,
+                "usage",
+                "an agent cannot use --at, --page or --post: a room owner schedules a post and "
+                "chooses its kind. Nothing was saved.",
+            )
+            return 2
         target = _blog_note(api, args)
         if target is None:
             return 2

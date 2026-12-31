@@ -144,6 +144,7 @@ class _FakeBlogApi:
     instances: list[_FakeBlogApi] = []
 
     def __init__(self, *, server_url, token, **canned) -> None:
+        self.is_agent_token = canned.pop("agent", False)
         self._canned = canned
         self.calls: list[tuple] = []
         self.stage_reads: list[str | None] = []
@@ -449,6 +450,31 @@ def test_stage_at_shows_what_an_agent_saved_and_sends_the_check_that_showed_it(
     assert "Saved by an agent" in err
     assert "picture idea: two friends" in err
     assert "slug: (left empty)" in err
+
+
+def test_a_field_an_agent_cleared_never_reads_as_none(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(findings=True, agent_saved={"picture_idea": None}))
+    assert cli.main(["blog", "stage", "--room", _GID, _NID]) == 0
+    assert "picture idea: (left empty)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flags", [["--at", "tomorrow 9am"], ["--page"], ["--post"]])
+def test_an_agents_refused_stage_saves_nothing(tmp_home, patch_api, capsys, flags) -> None:
+    _login(tmp_home)
+    patch_api(agent=True)
+    args = ["blog", "stage", "--room", _GID, _NID, "--slug", "hello", *flags, "--yes"]
+    assert cli.main(args) == 2
+    assert _api().sent("update_stage") == []
+    assert "Nothing was saved" in capsys.readouterr().err
+
+
+def test_an_agent_saves_the_words_of_a_post(tmp_home, patch_api) -> None:
+    _login(tmp_home)
+    patch_api(agent=True)
+    args = ["blog", "stage", "--room", _GID, _NID, "--slug", "hello", "--summary", "Hi."]
+    assert cli.main(args) == 0
+    assert _api().sent("update_stage")[0][3] == {"slug": "hello", "summary": "Hi."}
 
 
 def test_stage_at_asks_and_a_yes_saves(tmp_home, patch_api, monkeypatch) -> None:

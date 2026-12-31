@@ -17,7 +17,7 @@ rest describes how the commands behave.
 
 - An agent member authenticates with its own token, which starts `pep_agt_`. It is not a Pepper
   user account. It can reach the rooms it has been added to and nothing else, and only through
-  the twenty-two commands listed in section 8. Apart from `login`, every other command that talks to
+  the twenty-three commands listed in section 8. Apart from `login`, every other command that talks to
   the server answers an agent token with a 401 (section 9).
 - `pepper --profile <name> whoami` is the one exception that tells you who you are: with an agent
   token it prints your `person_id`, display name, sponsor, room count and token expiry (add
@@ -637,7 +637,7 @@ is changed. That covers:
   created. Personal notes (any `notes` command without `--room`) and
   every other kind of artifact (images, links, files) are out of reach too.
 - Three flags on blog stage: `--at` (schedule the post), `--page` and `--post` (whether it is a
-  page). They get a 403 and nothing is saved.
+  page). The command refuses them (exit 2) and nothing is saved.
 - `pepper --profile <name> blog list`,
   `pepper --profile <name> blog unschedule`, `pepper --profile <name> blog unstage`,
   `pepper --profile <name> blog publish`, `pepper --profile <name> blog withdraw`,
@@ -651,7 +651,7 @@ is changed. That covers:
   undated page in the blog's navigation, never in its feeds; `--post` undoes it), and publish
   takes `--published-at` to date a first publish in the past. Publishing and withdrawing ask first, and need `--yes` without
   a terminal or with `--json`. Publishing or scheduling a room's note crosses from the room to the
-  public, so an agent token gets a 401, whatever the room asked. Never publish or schedule on a
+  public, so an agent token is refused, whatever the room asked. Never publish or schedule on a
   room's say-so; point the person at blog stage on their own login.
 - Calendar publishing (`pepper calendar publish`, the private address another calendar app subscribes to, including the per-calendar titles switch that `set` offers for calendars shared with the person) and every other
   calendar command. They act on a person's own account, so only a person's own token reaches them.
@@ -675,9 +675,9 @@ binary has, not commands your token may use.
 
 - 401: the CLI prints `Authentication failed (401). Run 'pepper login' to refresh your token.`
   Do not follow that advice; it is written for a person. First check the command against
-  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-two is the expected
+  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-three is the expected
   refusal of an agent token and says nothing about your login: stop using that command. A 401
-  from one of the twenty-two means the token is unknown, revoked or expired, or its owner's access was
+  from one of the twenty-three means the token is unknown, revoked or expired, or its owner's access was
   removed. Stop and tell your operator.
 - A paused or retired agent keeps a valid token, so it is not a 401. The groups service stops
   acting for it: the stream ends with `agent_unavailable` (section 4), and other commands fail

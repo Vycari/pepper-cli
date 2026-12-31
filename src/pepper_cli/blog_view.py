@@ -72,7 +72,7 @@ def check_lines(check: dict[str, Any], *, with_address: bool = True) -> list[str
         lines.append("Saved by an agent, and used unless you give your own:")
         lines.extend(
             f"  {sanitize_line(str(name)).replace('_', ' ')}: "
-            f"{sanitize_line(str(value)) or '(left empty)'}"
+            f"{sanitize_line(str(value or '')) or '(left empty)'}"
             for name, value in saved.items()
         )
     if check.get("findings"):
