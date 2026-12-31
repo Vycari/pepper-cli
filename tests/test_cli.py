@@ -895,7 +895,10 @@ def test_chat_with_invalid_utf8_credentials_errors_without_traceback(
     path = credentials.credentials_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b'server_url = "http://example.com"\ntoken = "\xff"\n')
-    path.chmod(0o600)
+    if sys.platform.startswith("win"):
+        credentials._set_private_windows_acl(path)
+    else:
+        path.chmod(0o600)
 
     rc = cli.main(["chat", "hi"])
     assert rc == 1
