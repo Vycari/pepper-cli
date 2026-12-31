@@ -459,23 +459,54 @@ def test_a_field_an_agent_cleared_never_reads_as_none(tmp_home, patch_api, capsy
     assert "picture idea: (left empty)" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("flags", [["--at", "tomorrow 9am"], ["--page"], ["--post"]])
-def test_an_agents_refused_stage_saves_nothing(tmp_home, patch_api, capsys, flags) -> None:
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["stage", "--page"],
+        ["stage", "--at", "tomorrow 9am", "--post"],
+        ["publish", "--page"],
+        ["publish", "--published-at", "2019-04-02T09:30:00Z"],
+    ],
+)
+def test_an_agent_cannot_use_an_owners_flags(tmp_home, patch_api, capsys, command) -> None:
     _login(tmp_home)
     patch_api(agent=True)
-    args = ["blog", "stage", "--room", _GID, _NID, "--slug", "hello", *flags, "--yes"]
+    args = ["blog", *command, "--room", _GID, _NID, "--slug", "hello", "--yes"]
     assert cli.main(args) == 2
-    assert _api().sent("update_stage") == []
+    assert _api().calls == []
     assert "Nothing was saved" in capsys.readouterr().err
 
 
-def test_an_agents_refused_publish_saves_nothing(tmp_home, patch_api, capsys) -> None:
+@pytest.mark.parametrize("command", [["publish"], ["stage", "--at", "tomorrow 9am"]])
+@pytest.mark.parametrize("status", [401, 403])
+def test_an_agent_not_allowed_to_publish_saves_nothing(
+    tmp_home, patch_api, capsys, command, status
+) -> None:
+    _login(tmp_home)
+    patch_api(agent=True, posts=_err(status, "This agent isn't allowed to publish."))
+    args = ["blog", *command, "--room", _GID, _NID, "--slug", "hello", "--yes"]
+    assert cli.main(args) == 1
+    assert _api().sent("update_stage") == []
+    assert _api().sent("publish") == []
+    err = capsys.readouterr().err
+    assert ("isn't allowed to publish" if status == 403 else "not an agent's") in err
+
+
+def test_an_allowed_agent_publishes_and_schedules(tmp_home, patch_api) -> None:
     _login(tmp_home)
     patch_api(agent=True)
-    args = ["blog", "publish", "--room", _GID, _NID, "--slug", "hello", "--yes"]
-    assert cli.main(args) == 2
-    assert _api().sent("update_stage") == []
-    assert "Nothing was saved" in capsys.readouterr().err
+    base = ["--room", _GID, _NID, "--yes"]
+    assert cli.main(["blog", "publish", *base]) == 0
+    assert _api().sent("publish")[0][3]["acknowledge"] is True
+    assert cli.main(["blog", "stage", *base, "--at", "tomorrow 9am"]) == 0
+    assert _api().sent("update_stage")[-1][3]["publish_at"] == "tomorrow 9am"
+
+
+def test_list_names_the_agent_that_published_a_post(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(posts={"posts": [{"id": _PID, "title": "Hello", "posted_by": "Claude (Vycari)"}]})
+    assert cli.main(["blog", "list", "--room", _GID]) == 0
+    assert "posted by Claude (Vycari)" in capsys.readouterr().out
 
 
 def test_an_agent_saves_the_words_of_a_post(tmp_home, patch_api) -> None:

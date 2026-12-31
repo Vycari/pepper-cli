@@ -119,8 +119,8 @@ def _block(text: object) -> list[str]:
 def posts_lines(payload: dict[str, Any]) -> list[str]:
     """The room's posts, one line each (title, address, date, tags), then the notes not yet posts.
 
-    Whatever the server sent is printed: ``scheduled_for`` and the picture only when they are
-    there.
+    Whatever the server sent is printed: ``scheduled_for``, the agent that published a post
+    (``posted_by``) and the picture only when they are there.
     """
     posts = payload.get("posts")
     lines: list[str] = []
@@ -141,6 +141,8 @@ def posts_lines(payload: dict[str, Any]) -> list[str]:
             tags.append("note edited since")
         if post.get("scheduled_for"):
             tags.append(f"scheduled for {sanitize_line(str(post['scheduled_for']))}")
+        if post.get("posted_by"):
+            tags.append(f"posted by {sanitize_line(str(post['posted_by']))}")
         suffix = f"  [{', '.join(tags)}]" if tags else ""
         lines.append(f"{title}  {address}  {when}{suffix}")
         post_id = sanitize_line(str(post.get("id") or ""))
