@@ -469,6 +469,15 @@ def test_an_agents_refused_stage_saves_nothing(tmp_home, patch_api, capsys, flag
     assert "Nothing was saved" in capsys.readouterr().err
 
 
+def test_an_agents_refused_publish_saves_nothing(tmp_home, patch_api, capsys) -> None:
+    _login(tmp_home)
+    patch_api(agent=True)
+    args = ["blog", "publish", "--room", _GID, _NID, "--slug", "hello", "--yes"]
+    assert cli.main(args) == 2
+    assert _api().sent("update_stage") == []
+    assert "Nothing was saved" in capsys.readouterr().err
+
+
 def test_an_agent_saves_the_words_of_a_post(tmp_home, patch_api) -> None:
     _login(tmp_home)
     patch_api(agent=True)

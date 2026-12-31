@@ -10794,6 +10794,16 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
     """
 
     def run(api: api_client.ApiClient) -> int:
+        if api.is_agent_token:
+            # Refused before the stage is touched: the words below are saved first, and an agent
+            # may save those.
+            _emit_error(
+                args,
+                "usage",
+                "an agent cannot publish: a room owner publishes on their own login. "
+                "Nothing was saved.",
+            )
+            return 2
         target = _blog_note(api, args)
         if target is None:
             return 2
