@@ -10722,6 +10722,10 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
             ) is not None:
                 return code
             changes["acknowledge"] = True
+            # What an agent saved is scheduled only with the check that showed it. Sent only when
+            # there is some, so a server that does not know the field is never sent it.
+            if shown.get("agent_saved") and isinstance(shown.get("source"), str):
+                changes["source"] = shown["source"]
         _print_blog_stage(api.update_blog_stage(*target, changes), args)
         return 0
 

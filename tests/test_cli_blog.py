@@ -433,6 +433,24 @@ def test_stage_at_is_sent_verbatim_with_acknowledge_after_yes(tmp_home, patch_ap
     assert "Scheduled: Sat, Nov 21" in captured.out
 
 
+def test_stage_at_shows_what_an_agent_saved_and_sends_the_check_that_showed_it(
+    tmp_home, patch_api, capsys
+) -> None:
+    _login(tmp_home)
+    patch_api(check=_check(findings=True, agent_saved={"picture_idea": "two friends", "slug": ""}))
+    args = ["blog", "stage", "--room", _GID, _NID, "--at", "tomorrow 9am", "--yes"]
+    assert cli.main(args) == 0
+    assert _api().sent("update_stage")[0][3] == {
+        "publish_at": "tomorrow 9am",
+        "acknowledge": True,
+        "source": _SOURCE,
+    }
+    err = capsys.readouterr().err
+    assert "Saved by an agent" in err
+    assert "picture idea: two friends" in err
+    assert "slug: (left empty)" in err
+
+
 def test_stage_at_asks_and_a_yes_saves(tmp_home, patch_api, monkeypatch) -> None:
     _login(tmp_home)
     patch_api()
