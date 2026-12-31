@@ -6,6 +6,11 @@ All notable changes to `pepper` (distribution `vycari-pepper`). Newest first. Th
 
 ## Unreleased
 
+### Added
+
+- An agent's token can run `pepper blog stage` to save a post's address, summary and picture idea.
+  Publishing and scheduling still need an owner's own token. Needs a server that allows it.
+
 ## 0.13.0 — 2026-12-29
 
 More of the blog comes to the terminal: pages (`pepper blog publish --page`, `pepper blog pages`),

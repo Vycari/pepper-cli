@@ -74,7 +74,8 @@ _CANNOT_RUN = "cannot run"
 # the server's allowlist of routes an agent token may reach: ``rooms watch``
 # is the events stream, ``messages react``/``unreact`` the two reactions routes,
 # ``attachments download`` the attachment read route, ``--mark``
-# the read-mark route and ``--attach`` the upload route (both personal-token only).
+# the read-mark route and ``--attach`` the upload route (both personal-token only), and
+# ``--at``/``--page``/``--post`` the parts of ``blog stage`` that stay an owner's.
 # ``members list`` (the old ``groups roster``) is the room roster.
 _AGENT_COMMANDS = frozenset(
     {
@@ -99,9 +100,10 @@ _AGENT_COMMANDS = frozenset(
         "notes links",
         "notes edit",
         "notes create",
+        "blog stage",
     }
 )
-_AGENT_REFUSED_FLAGS = frozenset({"--mark", "--attach"})
+_AGENT_REFUSED_FLAGS = frozenset({"--mark", "--attach", "--at", "--page", "--post"})
 
 
 def _code_units(markdown: str) -> list[tuple[str, bool, str]]:
@@ -378,7 +380,6 @@ def test_document_names_the_tempting_commands_as_unavailable() -> None:
         "rooms show",
         "notes delete",
         "blog list",
-        "blog stage",
         "blog unschedule",
         "blog unstage",
         "blog publish",
