@@ -1115,6 +1115,20 @@ def test_a_malformed_positioned_frame_is_skipped_with_a_resync_and_the_stream_go
     assert streams[1].headers.get("last-event-id") == "5"
 
 
+def test_an_empty_cursor_path_exits_2_before_connecting(monkeypatch, capsys):
+    """VR-189d2790: an empty --cursor-file must fail at startup, not start the channel
+    and crash mid-session when Path("").with_name(".lock") raises."""
+    fake = _Fake(_CONNECTED)
+
+    result = run_channel(
+        monkeypatch, fake, ["--cursor-file", ""], script=lambda s: None, handshake=False
+    )
+
+    assert result.code == 2
+    assert not [r for r in fake.requests if r.url.path.endswith("/events/stream")]
+    assert "empty" in capsys.readouterr().err
+
+
 def test_kinds_and_ignore_kinds_narrow_what_is_pushed_and_the_cursor_still_moves(
     monkeypatch, tmp_path
 ):
