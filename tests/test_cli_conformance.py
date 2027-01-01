@@ -194,13 +194,14 @@ VERBS = frozenset(
         "labels",
         "meeting",
         # `graph label-create/update/delete` manage the label objects themselves, and
-        # `graph person-labels` / `graph birthday` change one person: the write half of
-        # the People page reads above (#479), deferred from that PR to keep it reads-only.
+        # `graph person-labels` / `graph birthday` / `graph person-note` change one
+        # person: the write half of the People page reads above (#479).
         "label-create",
         "label-update",
         "label-delete",
         "person-labels",
         "birthday",
+        "person-note",
         # `graph entity` and `graph catalog` read one page by id: the entity page and the shared
         # catalog entry, which are the graph's two kinds of object (not a `show` of a list row).
         "entity",
@@ -320,6 +321,7 @@ ROOM_NA = {
             "label-delete",
             "person-labels",
             "birthday",
+            "person-note",
         )
     },
     "brief": "your own morning brief; the server exposes no room's brief to a PAT here",
@@ -1428,6 +1430,13 @@ WRITE_ROUTES: dict[tuple[str, str], tuple[int, object]] = {
         {"birthday": {"month": 3, "day": 5, "year": 1990, "source": "user"}},
     ),
     ("DELETE", f"/api/v1/graph/people/{_ID}/birthday"): (200, {"birthday": None}),
+    ("POST", f"/api/v1/graph/people/{_ID}/note"): (
+        200,
+        {
+            "note": {"id": _NOTE, "title": "Ada Lovelace", "url": f"/artifacts/{_NOTE}"},
+            "created": True,
+        },
+    ),
 }
 
 
@@ -1586,6 +1595,7 @@ JSON_CASES: dict[str, list[str]] = {
     "graph label-delete": ["graph", "label-delete", _LABEL, "--yes"],
     "graph person-labels": ["graph", "person-labels", _ID, "--label", _LABEL],
     "graph birthday": ["graph", "birthday", _ID, "--month", "3", "--day", "5", "--year", "1990"],
+    "graph person-note": ["graph", "person-note", _ID],
     "graph meeting": ["graph", "meeting", "e1"],
     "todos list": ["todos", "list"],
     "rooms list": ["rooms", "list"],

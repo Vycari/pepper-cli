@@ -176,8 +176,10 @@ ever want to look back at a specific conversation in detail.
   <colour>]` renames or recolours one (a blank colour clears it), and `graph
   label-delete <id> --yes` deletes one for good. `pepper graph person-labels
   <id> [--label <label id>]` sets the labels a person wears (pass each id, or
-  none to clear them), and `pepper graph birthday <id> --month <n> --day <n>
-  [--year <yyyy>]` sets their birthday, with `--clear` to remove it.
+  none to clear them), `pepper graph birthday <id> --month <n> --day <n>
+  [--year <yyyy>]` sets their birthday (with `--clear` to remove it), and
+  `pepper graph person-note <id>` opens or creates your note about them (titled
+  with their name; read and edit it afterwards with `pepper notes`).
 - **Before a meeting:** `pepper graph meeting <event id>` shows who is coming,
   what is open with each of them, when you all last met, and your notes
   that name them. `pepper graph upcoming` lists the event ids.

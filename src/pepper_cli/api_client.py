@@ -3747,6 +3747,28 @@ class ApiClient:
         resp = self._request("DELETE", f"/api/v1/graph/people/{quote(entity_id, safe='')}/birthday")
         return _wire_row(resp.json(), "birthday response")
 
+    def graph_person_note_create(self, entity_id: str) -> dict[str, Any]:
+        """``POST /api/v1/graph/people/{id}/note``: get or create a person's note (200).
+
+        Sends an empty POST (no request body). The first call creates the note
+        titled with the person's name (``created: true``); later calls return
+        that same note (``created: false``). 404 for an id that is not one of
+        the caller's people or the rollout being off, 422 for a rejected id."""
+        resp = self._request("POST", f"/api/v1/graph/people/{quote(entity_id, safe='')}/note")
+        data = _wire_row(resp.json(), "person note response")
+        note = data.get("note")
+        if not isinstance(note, dict):
+            raise _malformed("person note response missing 'note' object")
+        note_id = note.get("id")
+        if not isinstance(note_id, str) or not note_id.strip():
+            raise _malformed("person note response missing 'id'")
+        for key in ("title", "url"):
+            if not isinstance(note.get(key), str):
+                raise _malformed(f"person note response missing '{key}'")
+        if not isinstance(data.get("created"), bool):
+            raise _malformed("person note response missing 'created' boolean")
+        return data
+
     def graph_meeting_people(self, event_id: str) -> dict[str, Any]:
         """``GET /api/v1/graph/meetings/people``: the People section of one meeting: each attendee
         with what is open with them, when this group last met, and the notes that name them.
