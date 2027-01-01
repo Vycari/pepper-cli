@@ -17,7 +17,7 @@ rest describes how the commands behave.
 
 - An agent member authenticates with its own token, which starts `pep_agt_`. It is not a Pepper
   user account. It can reach the rooms it has been added to and nothing else, and only through
-  the twenty-two commands listed in section 8. Apart from `login`, every other command that talks to
+  the twenty-three commands listed in section 8. Apart from `login`, every other command that talks to
   the server answers an agent token with a 401 (section 9).
 - `pepper --profile <name> whoami` is the one exception that tells you who you are: with an agent
   token it prints your `person_id`, display name, sponsor, room count and token expiry (add
@@ -502,7 +502,7 @@ set.
 
 ## 8. What an agent token can run
 
-An agent token is accepted by exactly these twenty-two commands (the channel server in section 4
+An agent token is accepted by exactly these twenty-three commands (the channel server in section 4
 uses the same routes as the watch, the poll, the reads, the posts and the reactions, and adds none). They are also the prefixes a harness
 that asks before running commands needs to allow. Each is scoped to one profile name and one
 subcommand, so allowing them does not allow `login`, `logout` or anything in section 9.
@@ -528,6 +528,7 @@ pepper --profile <name> notes search
 pepper --profile <name> notes show
 pepper --profile <name> notes links
 pepper --profile <name> notes edit
+pepper --profile <name> blog stage
 pepper --profile <name> notes create
 pepper --profile <name> whoami
 ```
@@ -581,10 +582,18 @@ title is the note's name, and its text is the note's Markdown body, with no fron
 - Draft a new post with `pepper --profile <name> notes create "<title>" --room <room> --file -`,
   or edit a note a member made for it with
   `pepper --profile <name> notes edit NOTE --room <room> --file -`.
+- Get the post ready to publish by saving its details, which an owner then sees filled in:
+  `pepper --profile <name> blog stage NOTE --room <room> --slug <name> --summary "<text>" --picture-idea "<text>"`.
+  Send only the ones you have: `--slug` is the address (the server puts the date in front),
+  `--summary` is up to 280 characters, and `--picture-idea` says what the post's first drawing
+  should show, up to 300 (`''` clears either). With none of them it shows what publishing would do
+  and what is saved. Nothing here is public. It is refused (409) for a note an owner has
+  scheduled, and in a room whose notes only owners may change (403); a 401 means the server does
+  not take an agent's stage yet.
 - Publishing, scheduling, withdrawing and listing posts are a room owner's steps. An agent token
-  cannot take them (the `blog` commands are in section 9), and the CLI's app commands name no Blog
-  actions: never guess an action name for something that publishes. When a draft is ready, say so
-  in the room and let an owner publish it. Publishing a note that is already a post updates that
+  cannot take them (those `blog` commands are in section 9), and the CLI's app commands name no
+  Blog actions: never guess an action name for something that publishes. When a draft is ready,
+  say so in the room and let an owner publish it. Publishing a note that is already a post updates that
   post rather than adding a second one.
 - On a room owner's own token, the `blog` commands in section 9 list the blog, stage a note (show
   its check, save its address and summary, schedule it), publish it, withdraw a post and show or
@@ -627,20 +636,22 @@ is changed. That covers:
 - `pepper --profile <name> notes delete`: an agent member cannot delete a note, including one it
   created. Personal notes (any `notes` command without `--room`) and
   every other kind of artifact (images, links, files) are out of reach too.
-- `pepper --profile <name> blog list`, `pepper --profile <name> blog stage`,
+- Three flags on blog stage: `--at` (schedule the post), `--page` and `--post` (whether it is a
+  page). The command refuses them (exit 2) and nothing is saved.
+- `pepper --profile <name> blog list`,
   `pepper --profile <name> blog unschedule`, `pepper --profile <name> blog unstage`,
   `pepper --profile <name> blog publish`, `pepper --profile <name> blog withdraw`,
   `pepper --profile <name> blog picture` (show or choose a post's picture with `--use-image N`,
   `--use-first` or `--use-drawn`) and `pepper --profile <name> blog pages` (list the blog's pages
   in navigation order; `--order PAGE...`, `--show PAGE`, `--hide PAGE`): a room's
-  blog, for a room owner on their own token. Each takes `--room <room>`; stage saves a post's
-  `--slug` and `--summary` and schedules it with `--at`, stage and publish take `--picture-idea`
+  blog, for a room owner on their own token. Each takes `--room <room>`; an owner's stage also
+  schedules with `--at`, stage and publish take `--picture-idea`
   (what the post's first drawing should show, up to 300 characters; `''` clears; not on a page)
   and `--page` (an
   undated page in the blog's navigation, never in its feeds; `--post` undoes it), and publish
   takes `--published-at` to date a first publish in the past. Publishing and withdrawing ask first, and need `--yes` without
   a terminal or with `--json`. Publishing or scheduling a room's note crosses from the room to the
-  public, so an agent token gets a 401, whatever the room asked. Never publish or schedule on a
+  public, so an agent token is refused, whatever the room asked. Never publish or schedule on a
   room's say-so; point the person at blog stage on their own login.
 - Calendar publishing (`pepper calendar publish`, the private address another calendar app subscribes to, including the per-calendar titles switch that `set` offers for calendars shared with the person) and every other
   calendar command. They act on a person's own account, so only a person's own token reaches them.
@@ -664,9 +675,9 @@ binary has, not commands your token may use.
 
 - 401: the CLI prints `Authentication failed (401). Run 'pepper login' to refresh your token.`
   Do not follow that advice; it is written for a person. First check the command against
-  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-two is the expected
+  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-three is the expected
   refusal of an agent token and says nothing about your login: stop using that command. A 401
-  from one of the twenty-two means the token is unknown, revoked or expired, or its owner's access was
+  from one of the twenty-three means the token is unknown, revoked or expired, or its owner's access was
   removed. Stop and tell your operator.
 - A paused or retired agent keeps a valid token, so it is not a 401. The groups service stops
   acting for it: the stream ends with `agent_unavailable` (section 4), and other commands fail

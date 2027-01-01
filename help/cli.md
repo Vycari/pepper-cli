@@ -389,7 +389,9 @@ ever want to look back at a specific conversation in detail.
   first; `--yes` skips the question). To import an old post under its
   original date, add `--published-at 2019-04-02T09:30:00-07:00` to `publish`:
   it backdates the post and is refused for a time in the future or for a post
-  that is already published. These need your own login, not an agent's.
+  that is already published. These need your own login, with one exception: an
+  agent in the room can use `pepper blog stage` to save the address and summary
+  of a post that isn't scheduled, so they're ready when you publish.
 <!-- /rollout -->
 <!-- rollout: blog-pages -->
 - **Pages on a blog:** a page is a note published with no date in its
@@ -474,7 +476,8 @@ ever want to look back at a specific conversation in detail.
   friends planning a trip"` to `pepper blog publish` or `pepper blog stage` to
   tell Pepper what to draw for the post, in up to 300 characters. Pepper uses
   it for the post's first drawing instead of working from the summary;
-  `--picture-idea ""` clears it. A page has no picture, so it takes none.
+  `--picture-idea ""` clears it. A page has no picture, so it takes none. An
+  agent in the room can save one with `pepper blog stage` too.
 <!-- /rollout -->
 <!-- rollout: blog-hero-images -->
 - **Post pictures:** on a public blog, `pepper blog list` also shows the

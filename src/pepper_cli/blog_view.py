@@ -67,6 +67,14 @@ def check_lines(check: dict[str, Any], *, with_address: bool = True) -> list[str
         elif review.get("diff"):
             lines.append("Changed since the last version a person saved:")
             lines.extend(_block(review.get("diff")))
+    saved = check.get("agent_saved")
+    if isinstance(saved, dict) and saved:
+        lines.append("Saved by an agent, and used unless you give your own:")
+        lines.extend(
+            f"  {sanitize_line(str(name)).replace('_', ' ')}: "
+            f"{sanitize_line(str(value or '')) or '(left empty)'}"
+            for name, value in saved.items()
+        )
     if check.get("findings"):
         lines.append("The check found things above to review before this goes public.")
     return lines

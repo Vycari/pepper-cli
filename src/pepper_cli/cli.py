@@ -3135,8 +3135,8 @@ def _build_parser(
             "one. `stage` shows what publishing would do and what to review first, and saves the "
             "address, summary and a time to "
             "publish; `publish` shows the check, asks, and publishes exactly what it showed. "
-            "Needs your own token (an agent token is refused), the blog app installed in the "
-            "room, and the blog rollout."
+            "Needs your own token, the blog app installed in the room, and the blog rollout. An "
+            "agent's token can only `stage` a slug, summary and picture idea."
         ),
     )
     sub_blog = p_blog.add_subparsers(dest="blog_action", required=True)
@@ -10572,9 +10572,10 @@ def _blog_kind_differs(check: dict[str, Any], kind: str | None, args: argparse.N
 def _report_blog_api_error(exc: api_client.ApiError, args: argparse.Namespace | None = None) -> int:
     """One line for the statuses ``blog stage``/``blog publish`` meet.
 
-    401 is the person's token: an agent token is refused with it, so the line says these commands
-    need a person's own. 404 is the server's "no such room or note, or you are not a member"
-    and also its "publishing is not available yet", so the server's own words are shown (exit 2).
+    401 is the person's token: an agent token is refused with it by everything but ``blog stage``
+    (and by that on a server that predates it), so the line says so. 404 is the server's "no such
+    room or note, or you are not a member" and also its "publishing is not available yet", so the
+    server's own words are shown (exit 2).
     A 422 from request validation carries a list instead of a string; its first message is
     shown. Everything else (403 not an owner, 409 changed since the check or not acknowledged,
     400 for a bad slug or summary) is the generic ``Server returned N: detail`` (exit 1).
@@ -10583,7 +10584,8 @@ def _report_blog_api_error(exc: api_client.ApiError, args: argparse.Namespace | 
         _emit_error(
             args,
             "auth",
-            "Authentication failed (401). Blog commands need your own token, not an agent's; "
+            "Authentication failed (401). Blog commands need your own token, not an agent's "
+            "(an agent can only save a post's details with 'blog stage'); "
             "run 'pepper login' to refresh it.",
             status=401,
         )
@@ -10659,6 +10661,15 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
         changes["publish_at"] = args.at
 
     def run(api: api_client.ApiClient) -> int:
+        if api.is_agent_token and (args.at is not None or args.kind is not None):
+            # The server refuses these to an agent, but only after --at has saved the words below.
+            _emit_error(
+                args,
+                "usage",
+                "an agent cannot use --at, --page or --post: a room owner schedules a post and "
+                "chooses its kind. Nothing was saved.",
+            )
+            return 2
         target = _blog_note(api, args)
         if target is None:
             return 2
@@ -10720,6 +10731,10 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
             ) is not None:
                 return code
             changes["acknowledge"] = True
+            # What an agent saved is scheduled only with the check that showed it. Sent only when
+            # there is some, so a server that does not know the field is never sent it.
+            if shown.get("agent_saved") and isinstance(shown.get("source"), str):
+                changes["source"] = shown["source"]
         _print_blog_stage(api.update_blog_stage(*target, changes), args)
         return 0
 
@@ -10779,6 +10794,16 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
     """
 
     def run(api: api_client.ApiClient) -> int:
+        if api.is_agent_token:
+            # Refused before the stage is touched: the words below are saved first, and an agent
+            # may save those.
+            _emit_error(
+                args,
+                "usage",
+                "an agent cannot publish: a room owner publishes on their own login. "
+                "Nothing was saved.",
+            )
+            return 2
         target = _blog_note(api, args)
         if target is None:
             return 2
