@@ -7,6 +7,7 @@ ever parsed as Rich markup.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from rich.text import Text
@@ -204,58 +205,249 @@ class JumpScreen(ModalScreen[state.Conversation | state.OwnApp | None]):
         self.dismiss(None)
 
 
-def room_info_text(info: dict[str, Any]) -> Text:
-    """The room-info card from ``GET /groups/{id}``. Every field is read defensively: the
-    answer is a plain dict, and a missing or odd value is skipped rather than raised on."""
-    out = Text()
-    out.append(sanitize_line(str(info.get("display_name") or "Room")), style="bold")
+@dataclass(frozen=True)
+class RoomInfoCard:
+    """Normalized room-info payload shared by :func:`room_info_text` and :class:`InfoScreen`."""
+
+    display_name: str
+    kind: str
+    members: tuple[str, ...]
+    active_topics: int
+    archived_topics: int
+    apps_unavailable: bool
+    apps: tuple[str, ...]
+
+
+def parse_room_info(info: dict[str, Any]) -> RoomInfoCard:
+    """Normalize ``GET /groups/{id}`` defensively: missing or odd values are skipped rather
+    than raised on."""
+    display_name = sanitize_line(str(info.get("display_name") or "Room"))
     kind = sanitize_line(str(info.get("kind") or ""))
-    if kind:
-        out.append(f"  ({kind})", style="dim")
-    members = [m for m in info.get("members") or [] if isinstance(m, dict)]
-    out.append(f"\n\nMembers ({len(members)})", style="bold")
-    for member in members:
+    members: list[str] = []
+    for member in info.get("members") or []:
+        if not isinstance(member, dict):
+            continue
         name = sanitize_line(str(member.get("display_name") or "?"))
         role = sanitize_line(str(member.get("role") or ""))
         you = " (you)" if member.get("is_you") else ""
-        out.append(f"\n  {name}{you}" + (f" · {role}" if role else ""))
+        members.append(f"{name}{you}" + (f" · {role}" if role else ""))
     topics = [t for t in info.get("topics") or [] if isinstance(t, dict)]
-    live = [t for t in topics if not t.get("archived")]
-    out.append(f"\n\nTopics ({len(live)} active, {len(topics) - len(live)} archived)", style="bold")
-    apps = info.get("apps")
-    apps = apps if isinstance(apps, dict) else {}
-    out.append("\n\nApps", style="bold")
-    if apps.get("unavailable"):
-        out.append("\n  unavailable right now", style="dim")
-    else:
-        installed = [a for a in apps.get("installed") or [] if isinstance(a, dict)]
-        if not installed:
-            out.append("\n  none installed", style="dim")
-        for app in installed:
+    active_topics = sum(1 for t in topics if not t.get("archived"))
+    archived_topics = len(topics) - active_topics
+    apps_raw = info.get("apps")
+    apps_dict = apps_raw if isinstance(apps_raw, dict) else {}
+    apps_unavailable = bool(apps_dict.get("unavailable"))
+    installed: list[str] = []
+    if not apps_unavailable:
+        for app in apps_dict.get("installed") or []:
+            if not isinstance(app, dict):
+                continue
             label = app.get("title") or app.get("name") or app.get("app_key") or "app"
-            out.append("\n  " + sanitize_line(str(label)))
+            installed.append(sanitize_line(str(label)))
+    return RoomInfoCard(
+        display_name=display_name,
+        kind=kind,
+        members=tuple(members),
+        active_topics=active_topics,
+        archived_topics=archived_topics,
+        apps_unavailable=apps_unavailable,
+        apps=tuple(installed),
+    )
+
+
+def room_info_text(info: dict[str, Any]) -> Text:
+    """The room-info card from ``GET /groups/{id}``. Every field is read defensively: the
+    answer is a plain dict, and a missing or odd value is skipped rather than raised on."""
+    card = parse_room_info(info)
+    out = Text()
+    out.append(card.display_name, style="bold")
+    if card.kind:
+        out.append(f"  ({card.kind})", style="dim")
+    out.append(f"\n\nMembers ({len(card.members)})", style="bold")
+    for member in card.members:
+        out.append(f"\n  {member}")
+    out.append("\n\nApps", style="bold")
+    if card.apps_unavailable:
+        out.append("\n  unavailable right now", style="dim")
+    elif not card.apps:
+        out.append("\n  none installed", style="dim")
+    else:
+        for app in card.apps:
+            out.append(f"\n  {app}")
+    out.append(
+        f"\n\nTopics ({card.active_topics} active, {card.archived_topics} archived)",
+        style="bold",
+    )
     return out
 
 
+class _RoomInfoSectionHeader(Static):
+    """Focusable toggle header for a collapsible Room info section."""
+
+    can_focus = True
+    ALLOW_SELECT = False
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("enter,space", "toggle_section", "Toggle section", show=False),
+    ]
+
+    def __init__(self, title: str, *, classes: str | None = None) -> None:
+        self._title = title
+        super().__init__(self._label(False), classes=classes)
+
+    def _label(self, expanded: bool) -> Text:
+        arrow = "▼" if expanded else "▶"
+        return Text(f"{arrow} {self._title}")
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.update(self._label(expanded))
+
+    def action_toggle_section(self) -> None:
+        if isinstance(self.parent, _RoomInfoSection):
+            self.parent.toggle()
+
+    async def _on_click(self, event: events.Click) -> None:
+        self.focus()
+        event.stop()
+        if isinstance(self.parent, _RoomInfoSection):
+            self.parent.toggle()
+
+
+class _RoomInfoSection(Vertical):
+    """A collapsible Room info section starting closed with count in its header."""
+
+    def __init__(self, title: str, items: Sequence[str], *, classes: str | None = None) -> None:
+        super().__init__(classes=classes)
+        self.expanded = False
+        self._header = _RoomInfoSectionHeader(title, classes="info-section-header")
+        self._body = Static(Text("\n".join(items)), classes="info-section-body")
+        self._body.display = False
+
+    def compose(self) -> ComposeResult:
+        yield self._header
+        yield self._body
+
+    def toggle(self) -> None:
+        self.expanded = not self.expanded
+        self._body.display = self.expanded
+        self._header.set_expanded(self.expanded)
+        if self.expanded:
+            self.call_after_refresh(self._header.scroll_visible)
+
+
 class InfoScreen(ModalScreen[None]):
-    """The room-info card. Esc, q or Enter closes it."""
+    """Modal info card: either plain ``Text`` (Esc, q or Enter closes) or a collapsible
+    :class:`RoomInfoCard` (Esc or q closes; Enter/Space toggles the focused section)."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape,q,enter", "close", "Close")]
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape,q", "close", "Close"),
+        Binding("enter", "close_if_plain", "Close", show=False),
+        Binding("up", "nav(-1)", "Previous / scroll up", show=False, priority=True),
+        Binding("down", "nav(1)", "Next / scroll down", show=False, priority=True),
+    ]
 
-    def __init__(self, body: Text) -> None:
+    def __init__(self, body: Text | RoomInfoCard) -> None:
         super().__init__()
         self._body = body
 
+    def _has_collapsibles(self) -> bool:
+        if not isinstance(self._body, RoomInfoCard):
+            return False
+        card = self._body
+        return bool(card.members or (not card.apps_unavailable and card.apps))
+
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            # A big room's member list is taller than the screen: the body scrolls (↑/↓,
-            # PgUp/PgDn, the wheel) and the closing hint stays in view under it.
-            with VerticalScroll(id="info-body"):
-                yield Static(self._body)
-            yield Static(Text("Esc closes", style="dim"))
+            if isinstance(self._body, Text):
+                # A long body is taller than the screen: it scrolls (↑/↓, PgUp/PgDn, the
+                # wheel) and the closing hint stays in view under it.
+                with VerticalScroll(id="info-body"):
+                    yield Static(self._body)
+                yield Static(Text("Esc closes", style="dim"))
+                return
+
+            card = self._body
+            has_collapsibles = self._has_collapsibles()
+            with VerticalScroll(id="info-body", can_focus=not has_collapsibles):
+                title = Text(card.display_name, style="bold")
+                if card.kind:
+                    title.append(f"  ({card.kind})", style="dim")
+                yield Static(title)
+
+                if card.members:
+                    yield _RoomInfoSection(
+                        f"Members ({len(card.members)})",
+                        card.members,
+                        classes="info-section",
+                    )
+                else:
+                    empty_members = Text("Members (0)", style="bold")
+                    empty_members.append("\n  none", style="dim")
+                    yield Static(empty_members, classes="info-section")
+
+                if card.apps_unavailable:
+                    unavailable = Text("Apps", style="bold")
+                    unavailable.append("\n  unavailable right now", style="dim")
+                    yield Static(unavailable, classes="info-section")
+                elif card.apps:
+                    yield _RoomInfoSection(
+                        f"Apps ({len(card.apps)})",
+                        card.apps,
+                        classes="info-section",
+                    )
+                else:
+                    empty_apps = Text("Apps", style="bold")
+                    empty_apps.append("\n  none installed", style="dim")
+                    yield Static(empty_apps, classes="info-section")
+
+                yield Static(
+                    Text(
+                        f"Topics ({card.active_topics} active, {card.archived_topics} archived)",
+                        style="bold",
+                    ),
+                    classes="info-section",
+                )
+
+            hint = (
+                "↑/↓ scroll · Enter toggle · Esc close"
+                if has_collapsibles
+                else "↑/↓ scroll · Esc close"
+            )
+            yield Static(Text(hint, style="dim"))
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "close_if_plain":
+            return isinstance(self._body, Text)
+        return True
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+    def action_close_if_plain(self) -> None:
+        if isinstance(self._body, Text):
+            self.dismiss(None)
+
+    def action_nav(self, direction: int) -> None:
+        body = self.query_one("#info-body", VerticalScroll)
+        headers = (
+            list(self.query(_RoomInfoSectionHeader)) if isinstance(self._body, RoomInfoCard) else []
+        )
+        focused = self.focused
+        if not headers or not isinstance(focused, _RoomInfoSectionHeader) or focused not in headers:
+            (body.scroll_down if direction > 0 else body.scroll_up)(animate=False)
+            return
+        if direction > 0 and body.scroll_y < body.max_scroll_y:
+            body.scroll_down(animate=False)
+            return
+        if direction < 0 and body.scroll_y > 0:
+            body.scroll_up(animate=False)
+            return
+        idx = headers.index(focused)
+        next_idx = max(0, min(len(headers) - 1, idx + direction))
+        if next_idx != idx:
+            target = headers[next_idx]
+            target.focus()
+            target.scroll_visible()
 
 
 class SplashScreen(ModalScreen[None]):

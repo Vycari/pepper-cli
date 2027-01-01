@@ -110,6 +110,26 @@ ModalScreen {
     max-height: 60vh;
 }
 
+#info-body .info-section {
+    height: auto;
+    margin-top: 1;
+}
+
+#info-body .info-section-header {
+    width: auto;
+    text-style: bold;
+}
+
+#info-body .info-section-header:focus {
+    background: $block-cursor-background;
+    color: $block-cursor-foreground;
+    text-style: $block-cursor-text-style;
+}
+
+#info-body .info-section-body {
+    padding-left: 2;
+}
+
 #picker-list, #jump-list {
     height: auto;
     max-height: 14;

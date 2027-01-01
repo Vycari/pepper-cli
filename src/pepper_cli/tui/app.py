@@ -68,7 +68,7 @@ from pepper_cli.tui.screens import (
     PickerScreen,
     PromptScreen,
     SplashScreen,
-    room_info_text,
+    parse_room_info,
 )
 from pepper_cli.tui.sidebar import Sidebar
 from pepper_cli.tui.thread import ThreadScroll, ThreadView
@@ -2121,7 +2121,7 @@ class PepperApp(App[None]):
 
     def _show_info(self, info: dict[str, Any], room_id: str) -> None:
         self._shelves.pop(room_id, None)  # the room's apps may have changed: read them again
-        self.push_screen(InfoScreen(room_info_text(info)))
+        self.push_screen(InfoScreen(parse_room_info(info)))
 
     # ------------------------------------------------------------------ read marks
 
