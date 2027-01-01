@@ -158,11 +158,33 @@ def test_sidebar_orders_pepper_first_and_caps_topics_at_five_with_show_more() ->
     marks = state.ReadMarks()
     current = state.Conversation(ts.ROOM_A, "t7")
     rows = state.build_sidebar(
-        rooms, marks, current=current, manual={}, show_all=set(), pepper_dot=True
+        rooms,
+        marks,
+        current=current,
+        manual={},
+        show_all=set(),
+        pepper_dot=True,
+        new_room="enabled",
     )
-    assert [r.kind for r in rows][:5] == ["own_app", "own_app", "rule", "pepper", "room"]
+    assert [r.kind for r in rows][:9] == [
+        "own_app",
+        "own_app",
+        "spacer",
+        "spacer",
+        "newroom",
+        "spacer",
+        "spacer",
+        "pepper",
+        "room",
+    ]
+    assert next(r for r in rows if r.kind == "newroom").disabled is False
     assert next(r for r in rows if r.kind == "pepper").unread is True
-    assert not any(r.unread for r in rows if r.kind in ("own_app", "rule"))
+    assert not any(r.unread for r in rows if r.kind in ("own_app", "rule", "spacer", "newroom"))
+    hidden = state.build_sidebar(
+        rooms, marks, current=current, manual={}, show_all=set(), pepper_dot=False
+    )
+    assert not any(r.kind in ("newroom", "spacer") for r in hidden)
+    assert [r.kind for r in hidden][:4] == ["own_app", "own_app", "rule", "pepper"]
     topics = [r.label for r in rows if r.kind == "topic"]
     assert topics == ["Topic 7", "Topic 6", "Topic 5", "Topic 4", "Topic 3"]
     more = next(r for r in rows if r.kind == "more")
@@ -208,8 +230,63 @@ def test_row_conversation_and_header_text() -> None:
     assert topic_row.conversation == state.Conversation(ts.ROOM_A, "t7")
     assert state.header_text(state.PEPPER, rooms) == "Pepper · Today"
     assert state.header_text(state.Conversation(ts.ROOM_A, "t7"), rooms) == "Big › Topic 7"
+    assert (
+        state.header_text(
+            state.Conversation("missing-room", "t9"),
+            rooms,
+            provisional_names={"missing-room": "Provisional"},
+        )
+        == "Provisional"
+    )
+    assert state.header_text(state.Conversation("missing-room", "t9"), rooms) == ""
     assert state.header_text(state.Conversation(ts.ROOM_A, "gone"), rooms) == "Big"
     assert state.header_text(state.Conversation("gone", "x"), rooms) == ""
+
+
+def test_new_room_state_and_parse_contacts_csv() -> None:
+    assert (
+        state.new_room_state(
+            groups_loaded=False, groups_enabled=True, groups_degraded=False, fatal=False
+        )
+        == "hidden"
+    )
+    assert (
+        state.new_room_state(
+            groups_loaded=True, groups_enabled=False, groups_degraded=False, fatal=False
+        )
+        == "hidden"
+    )
+    assert (
+        state.new_room_state(
+            groups_loaded=True, groups_enabled=True, groups_degraded=False, fatal=True
+        )
+        == "hidden"
+    )
+    assert (
+        state.new_room_state(
+            groups_loaded=True, groups_enabled=True, groups_degraded=True, fatal=False
+        )
+        == "disabled"
+    )
+    assert (
+        state.new_room_state(
+            groups_loaded=True, groups_enabled=True, groups_degraded=False, fatal=False
+        )
+        == "enabled"
+    )
+
+    assert state.parse_contacts_csv("") == ([], None)
+    assert state.parse_contacts_csv("   ") == ([], None)
+    assert state.parse_contacts_csv("Ada, ada@example.com, Ada") == (
+        ["Ada", "ada@example.com"],
+        None,
+    )
+    assert state.parse_contacts_csv("Ada, ")[0] == []
+    assert state.parse_contacts_csv("Ada, ")[1] is not None
+    assert state.parse_contacts_csv("Ada, , Bob")[1] is not None
+    assert state.parse_contacts_csv(", Ada")[1] is not None
+    too_many = ", ".join(f"p{i}@example.com" for i in range(21))
+    assert state.parse_contacts_csv(too_many) == ([], "Too many contacts (max 20).")
 
 
 def test_sidebar_groups_sealed_rooms_under_other_conversations() -> None:

@@ -140,11 +140,13 @@ async def test_enter_on_the_todos_row_opens_your_pane_with_your_rooms_sections()
         assert "due Oct 30" in text
         assert "▸ Closed (2)" in text
         assert "Old own chore" not in text
-        # The row carries the marker while open; the other row, the rule and Pepper do not.
+        # The row carries the marker while open; the other row, spacing and Pepper do not.
         assert label(app, "app:me:todo") == "▌ Todos"
         assert label(app, "app:me:notes") == "Notes"
         assert label(app, "pepper") == "Pepper"
-        assert set(label(app, "rule")) == {"─"}
+        assert "rule" not in app.sidebar._by_key
+        assert label(app, "gap:newroom:top") == ""
+        assert label(app, "gap:newroom:bottom") == ""
         reads = [(p, q) for _m, p, q in server.requests if p.startswith("/api/v1/todos")]
         assert reads[0] == ("/api/v1/todos", {"status": "all"})
         assert reads[1] == ("/api/v1/todos/rooms", {})
@@ -766,7 +768,12 @@ async def test_up_and_down_step_over_the_rule_under_your_own_rows() -> None:
         app.sidebar.focus()
         await pilot.press("up")
         assert app.sidebar.highlighted_row is not None
+        assert app.sidebar.highlighted_row.key == "newroom"
+        await pilot.press("up")
+        assert app.sidebar.highlighted_row is not None
         assert app.sidebar.highlighted_row.key == "app:me:notes"
+        await pilot.press("down")
+        assert app.sidebar.highlighted_row.key == "newroom"
         await pilot.press("down")
         assert app.sidebar.highlighted_row.kind == "pepper"
 

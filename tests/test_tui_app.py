@@ -42,8 +42,17 @@ async def test_opens_on_the_pepper_dm_and_lists_rooms() -> None:
         assert "Pepper" in plain(app, "#header")
         assert "hello there" in body_text(app)
         keys = list(app.sidebar._by_key)
-        # Your own Todos and Notes, a rule, then Pepper, then the rooms.
-        assert keys[:4] == ["app:me:todo", "app:me:notes", "rule", "pepper"]
+        # Your own Todos and Notes, padded rounded + New room, then Pepper, then the rooms.
+        assert keys[:8] == [
+            "app:me:todo",
+            "app:me:notes",
+            "gap:newroom:top",
+            "spacer:newroom:top",
+            "newroom",
+            "spacer:newroom:bottom",
+            "gap:newroom:bottom",
+            "pepper",
+        ]
         assert f"room:{ts.ROOM_A}" in keys
         # The server's list ETag came back: later polls send If-None-Match.
         await until(pilot, lambda: any(r[1] == "/api/v1/groups" for r in server.requests[3:]))

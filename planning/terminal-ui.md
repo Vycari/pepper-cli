@@ -49,7 +49,7 @@ scope, so the Messages section described here is stable.
 
 | Web behaviour | Source | Terminal |
 |---|---|---|
-| A "Messages" section label with a compose button ("Start a conversation") | `web/templates/_sidebar.html` | Sidebar title "Messages". Room create is out of scope for P1–P3 |
+| A "Messages" section label with a compose button ("Start a conversation") | `web/templates/_sidebar.html` | Sidebar title "Messages". Room create is out of scope for P1–P3 *(added 2026-12-26: see [`planning/tui-create-room.md`](tui-create-room.md))* |
 | **Pepper** row first (`/chat`, "P" avatar). It has **no unread dot** | `_sidebar.html` | First row, "Pepper". No dot in P1 (§15 D) |
 | Rooms below, recency-ranked. Each row shows avatar/colour, name, a sub-line ("N people · active 2h ago") and an unread dot | `_sidebar.html`, `web/static/shell.js` `fillGroupsRail`, `api/groups.py` `list_groups` | Server order kept as-is. The name shows in the room `color`, the dot `●` sits at the right edge, and the sub-line shows in a footer for the highlighted row only |
 | Only the **active** room expands to show its topics. Others stay collapsed | `shell.js`, `GET /groups/{id}/topics/nav` | Same rule: the selected room auto-expands. `→`/`←` expand or collapse any room by hand (§14 decision 2) |

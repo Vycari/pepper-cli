@@ -26,7 +26,7 @@ maintainers chose making `people` optional (`nargs="*"`) over a new flag or comm
 ## Goals
 
 - `pepper rooms create --name "<name>"` with no people sends `people: []` and prints the new
-  room id (the full `{group_id, display_name, created}` object under `--json`).
+  room id (the full `{group_id, topic_id, display_name, created}` object under `--json`).
 - `--name` stays required locally (non-empty after trimming): exit 2 and the J8 `usage` error
   under `--json`, before any request, including with no arguments at all.
 - `--help` shows `--name NAME [PERSON ...]`, and the missing-name error gives an example and says

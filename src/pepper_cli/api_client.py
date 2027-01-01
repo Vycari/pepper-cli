@@ -5115,6 +5115,18 @@ class ApiClient:
             _optional_list(body, "topics", what), "group topic", _group_topic_from_dict
         )
 
+    def get_group_default_topic_id(self, group_id: str) -> str | None:
+        """``GET /api/v1/groups/{gid}/topics``: return ``group.default_topic_id`` if present."""
+        what = "group topics response"
+        body = _wire_row(self._request("GET", f"/api/v1/groups/{group_id}/topics").json(), what)
+        group = body.get("group")
+        if not isinstance(group, dict):
+            return None
+        raw_tid = group.get("default_topic_id")
+        if not isinstance(raw_tid, str):
+            return None
+        return raw_tid.strip() or None
+
     def list_group_messages(
         self,
         group_id: str,
@@ -5491,8 +5503,10 @@ class ApiClient:
         shapes of older servers parse, but the CLI refuses an unnamed create
         before calling this.
 
-        Answers ``{group_id, display_name, created}``. ``created`` is ``False``
-        when the service handed back a room that already existed.
+        Answers ``{group_id, display_name, created}`` and may also include an
+        optional ``topic_id`` (not yet typed in ``contracts/api-v1.openapi.json``;
+        see https://github.com/Vycari/pepper-cli/issues/562). ``created`` is
+        ``False`` when the service handed back a room that already existed.
         """
         payload: dict[str, Any] = {"people": people}
         if name:

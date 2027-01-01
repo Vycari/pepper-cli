@@ -308,11 +308,19 @@ class FakeServer:
     page_size: int | None = None
     #: ``group_id -> GET /groups/{id}`` answer (a default is built from the rooms list).
     infos: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: ``group_id -> "group"`` object included in ``GET /groups/{id}/topics`` answers.
+    topic_groups: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: JSON bodies of the mutating message calls, in arrival order.
     edits: list[dict[str, Any]] = field(default_factory=list)
     reactions_sent: list[tuple[str, str, str]] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
     created_topics: list[str] = field(default_factory=list)
+    #: Contacts returned by ``GET /api/v1/people/contacts/search``.
+    contacts: list[dict[str, Any]] = field(default_factory=list)
+    #: Payloads posted to ``POST /api/v1/groups``, in arrival order.
+    created_rooms: list[dict[str, Any]] = field(default_factory=list)
+    #: Optional override handler for ``POST /api/v1/groups``.
+    create_group_handler: Callable[[dict[str, Any]], Any] | None = None
     #: Answers to the person event stream, popped one per connection. With none the route is a
     #: 404 (an older server), and the app falls back to its polls for good.
     streams: list[StreamScript] = field(default_factory=list)
@@ -720,6 +728,42 @@ class FakeServer:
                     "person_id": self.person_id,
                 },
             )
+        if path == "/api/v1/people/contacts/search":
+            q = query.get("q", "").casefold()
+            if len(q) < 2:
+                return httpx.Response(200, json={"contacts": []})
+            found = [
+                c
+                for c in self.contacts
+                if q in str(c.get("name") or "").casefold()
+                or q in str(c.get("handle") or "").casefold()
+            ]
+            return httpx.Response(200, json={"contacts": found})
+        if path == "/api/v1/groups" and request.method == "POST":
+            body = json.loads(request.content) if request.content else {}
+            self.created_rooms.append(body)
+            if self.create_group_handler is not None:
+                result = self.create_group_handler(body)
+                if isinstance(result, httpx.Response):
+                    return result
+                return httpx.Response(201, json=result)
+            idx = len(self.created_rooms)
+            gid = f"new-room-{idx}"
+            tid = f"new-room-topic-{idx}"
+            name = body.get("name") or f"Room {idx}"
+            new_topic = topic(tid, "general", self._next_at())
+            self.rooms.insert(0, room(gid, name, [new_topic]))
+            self.messages[tid] = []
+            self.bump()
+            return httpx.Response(
+                201,
+                json={
+                    "group_id": gid,
+                    "topic_id": tid,
+                    "display_name": name,
+                    "created": True,
+                },
+            )
         if path == "/api/v1/groups":
             etag = f'"rev-{self.rev}"'
             if request.headers.get("If-None-Match") == etag:
@@ -788,8 +832,13 @@ class FakeServer:
             if len(parts) == 5 and parts[4] == "topics":
                 if request.method == "POST":
                     return self._create_topic(request, parts[3])
-                room_row = next(r for r in self.rooms if r["group_id"] == parts[3])
-                return httpx.Response(200, json={"topics": room_row["topics"]})
+                room_row = next((r for r in self.rooms if r["group_id"] == parts[3]), None)
+                if room_row is None:
+                    return httpx.Response(404, json={"detail": "no such room"})
+                payload: dict[str, Any] = {"topics": room_row["topics"]}
+                if parts[3] in self.topic_groups:
+                    payload["group"] = self.topic_groups[parts[3]]
+                return httpx.Response(200, json=payload)
             if len(parts) == 7 and parts[6] == "messages" and request.method == "POST":
                 return self._post_message(request, parts[5])
             if len(parts) == 7 and parts[6] == "messages":
