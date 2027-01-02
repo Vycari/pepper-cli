@@ -3136,7 +3136,8 @@ def _build_parser(
             "address, summary and a time to "
             "publish; `publish` shows the check, asks, and publishes exactly what it showed. "
             "Needs your own token, the blog app installed in the room, and the blog rollout. An "
-            "agent's token can only `stage` a slug, summary and picture idea."
+            "agent's token can `stage` a slug, summary and picture idea, and where an owner of "
+            "the room allows it, publish, schedule, list and withdraw its own posts."
         ),
     )
     sub_blog = p_blog.add_subparsers(dest="blog_action", required=True)
@@ -10572,8 +10573,8 @@ def _blog_kind_differs(check: dict[str, Any], kind: str | None, args: argparse.N
 def _report_blog_api_error(exc: api_client.ApiError, args: argparse.Namespace | None = None) -> int:
     """One line for the statuses ``blog stage``/``blog publish`` meet.
 
-    401 is the person's token: an agent token is refused with it by everything but ``blog stage``
-    (and by that on a server that predates it), so the line says so. 404 is the server's "no such
+    401 is the token: an agent's is refused with it by the commands that stay an owner's (and by
+    any of them on a server that predates it), so the line says so. 404 is the server's "no such
     room or note, or you are not a member" and also its "publishing is not available yet", so the
     server's own words are shown (exit 2).
     A 422 from request validation carries a list instead of a string; its first message is
@@ -10584,9 +10585,8 @@ def _report_blog_api_error(exc: api_client.ApiError, args: argparse.Namespace | 
         _emit_error(
             args,
             "auth",
-            "Authentication failed (401). Blog commands need your own token, not an agent's "
-            "(an agent can only save a post's details with 'blog stage'); "
-            "run 'pepper login' to refresh it.",
+            "Authentication failed (401). Blog commands like this need your own token, not an "
+            "agent's; run 'pepper login' to refresh it.",
             status=401,
         )
         return 1
@@ -10624,6 +10624,33 @@ def _blog_note(api: api_client.ApiClient, args: argparse.Namespace) -> tuple[str
     return group_id, note_id
 
 
+def _blog_agent_owner_flags(
+    api: api_client.ApiClient, args: argparse.Namespace, *flags: tuple[str, str | None]
+) -> bool:
+    """Whether an agent gave a flag that stays an owner's: said (usage), and nothing is sent."""
+    given = [name for name, value in flags if value is not None]
+    if not api.is_agent_token or not given:
+        return False
+    _emit_error(
+        args,
+        "usage",
+        f"an agent cannot use {' or '.join(given)}: that is a room owner's choice. "
+        "Nothing was saved.",
+    )
+    return True
+
+
+def _blog_agent_may_publish(api: api_client.ApiClient, group_id: str) -> None:
+    """Ask the server whether this agent may publish here, before a command saves anything.
+
+    An owner of the room allows it, one agent and one room at a time. The list of posts is the
+    read that needs the same permission, so a refusal (403, or a 401 from a server that predates
+    it) is raised from here with the server's own words, and the stage is untouched.
+    """
+    if api.is_agent_token:
+        api.list_blog_posts(group_id)
+
+
 def _print_blog_stage(stage: dict[str, Any], args: argparse.Namespace) -> None:
     """The saved stage as text, or the server's stage unchanged under ``--json``."""
 
@@ -10646,6 +10673,7 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
     read with ``publish_at``), stops on a refused check (exit 1, no time saved), asks y/N
     (``--yes`` skips it; required off a terminal and under ``--json``) and sends
     ``acknowledge: true`` only after that yes. A declined question exits 0 with ``Aborted.``.
+    An agent may use ``--at`` where an owner allows it to publish, and never ``--page``/``--post``.
     Exit 0 ok, 1 auth/API (409 refusal, 422 bad time), 2 bad input.
     """
     changes: dict[str, Any] = {}
@@ -10661,18 +10689,14 @@ def cmd_blog_stage(args: argparse.Namespace) -> int:
         changes["publish_at"] = args.at
 
     def run(api: api_client.ApiClient) -> int:
-        if api.is_agent_token and (args.at is not None or args.kind is not None):
-            # The server refuses these to an agent, but only after --at has saved the words below.
-            _emit_error(
-                args,
-                "usage",
-                "an agent cannot use --at, --page or --post: a room owner schedules a post and "
-                "chooses its kind. Nothing was saved.",
-            )
+        if _blog_agent_owner_flags(api, args, ("--page or --post", args.kind)):
             return 2
         target = _blog_note(api, args)
         if target is None:
             return 2
+        if args.at is not None:
+            # Before the words below are saved: any agent may save those, few may set a time.
+            _blog_agent_may_publish(api, target[0])
         # With --at the stage is read below, after any slug or summary is saved, at that time; with
         # --page/--post it is read first too, so a published note of the other kind is refused
         # before anything is saved.
@@ -10789,24 +10813,22 @@ def cmd_blog_publish(args: argparse.Namespace) -> int:
     ``--yes``), whether or not the check had findings; the server decides when it matters. A
     check the server marks refused is shown and the command stops without publishing. A declined
     question exits 0 with ``Aborted.``, like ``notes delete``. ``--json`` prints the server's
-    publish answer unchanged. Exit 0 ok, 1 auth/API (409 when the note changed since the check),
+    publish answer unchanged. An agent may publish where an owner of the room allows it, but not
+    with ``--page``, ``--post`` or ``--published-at``.
+    Exit 0 ok, 1 auth/API (409 when the note changed since the check),
     2 bad input (no such room or note, no ``--yes`` where it is needed).
     """
 
     def run(api: api_client.ApiClient) -> int:
-        if api.is_agent_token:
-            # Refused before the stage is touched: the words below are saved first, and an agent
-            # may save those.
-            _emit_error(
-                args,
-                "usage",
-                "an agent cannot publish: a room owner publishes on their own login. "
-                "Nothing was saved.",
-            )
+        if _blog_agent_owner_flags(
+            api, args, ("--page or --post", args.kind), ("--published-at", args.published_at)
+        ):
             return 2
         target = _blog_note(api, args)
         if target is None:
             return 2
+        # Before the words below are saved: any agent may save those, few may publish.
+        _blog_agent_may_publish(api, target[0])
         stage = api.get_blog_stage(*target, published_at=args.published_at)
         check = stage.get("check")
         if not isinstance(check, dict):

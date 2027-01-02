@@ -393,6 +393,14 @@ ever want to look back at a specific conversation in detail.
   agent in the room can use `pepper blog stage` to save the address and summary
   of a post that isn't scheduled, so they're ready when you publish.
 <!-- /rollout -->
+<!-- rollout: agent-blog-publish -->
+- **Letting an agent publish:** an owner of the room can allow one agent to
+  publish the room's blog, from the room's info page. That agent's `pepper blog
+  publish` then works, and so do `stage --at`, `unschedule`, `list`, and
+  `withdraw` for a post it published itself. Every owner gets a notification
+  when it publishes or sets a time, and can withdraw the post. Whether a note is
+  a page, and giving a post a past date, stay your choice.
+<!-- /rollout -->
 <!-- rollout: blog-pages -->
 - **Pages on a blog:** a page is a note published with no date in its
   address, like an About page. Add `--page` to `pepper blog publish` (with
