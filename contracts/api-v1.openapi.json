@@ -8593,7 +8593,7 @@
             ]
           },
           "source": {
-            "maxLength": 256,
+            "maxLength": 320,
             "minLength": 1,
             "type": "string"
           },
@@ -12910,7 +12910,7 @@
           "source": {
             "anyOf": [
               {
-                "maxLength": 256,
+                "maxLength": 320,
                 "type": "string"
               },
               {
