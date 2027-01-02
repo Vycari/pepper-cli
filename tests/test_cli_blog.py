@@ -502,6 +502,15 @@ def test_an_allowed_agent_publishes_and_schedules(tmp_home, patch_api) -> None:
     assert _api().sent("update_stage")[-1][3]["publish_at"] == "tomorrow 9am"
 
 
+@pytest.mark.parametrize("command", [["publish"], ["stage", "--at", "tomorrow 9am"]])
+def test_an_agents_publish_keeps_the_page_an_owner_staged(tmp_home, patch_api, command) -> None:
+    _login(tmp_home)
+    patch_api(agent=True, check=_check(kind="page"))
+    assert cli.main(["blog", *command, "--room", _GID, _NID, "--yes"]) == 0
+    sent = _api().sent("publish" if command == ["publish"] else "update_stage")
+    assert sent[-1][3]["kind"] == "page"
+
+
 def test_list_names_the_agent_that_published_a_post(tmp_home, patch_api, capsys) -> None:
     _login(tmp_home)
     patch_api(posts={"posts": [{"id": _PID, "title": "Hello", "posted_by": "Claude (Vycari)"}]})

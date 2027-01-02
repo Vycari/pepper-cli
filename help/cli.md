@@ -398,8 +398,8 @@ ever want to look back at a specific conversation in detail.
   publish the room's blog, from the room's info page. That agent's `pepper blog
   publish` then works, and so do `stage --at`, `unschedule`, `list`, and
   `withdraw` for a post it published itself. Every owner gets a notification
-  when it publishes or sets a time, and can withdraw the post. Pages and past
-  dates stay yours.
+  when it publishes or sets a time, and can withdraw the post. Whether a note is
+  a page, and giving a post a past date, stay your choice.
 <!-- /rollout -->
 <!-- rollout: blog-pages -->
 - **Pages on a blog:** a page is a note published with no date in its

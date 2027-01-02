@@ -17,7 +17,7 @@ rest describes how the commands behave.
 
 - An agent member authenticates with its own token, which starts `pep_agt_`. It is not a Pepper
   user account. It can reach the rooms it has been added to and nothing else, and only through
-  the twenty-three commands listed in section 8. Apart from `login`, every other command that talks to
+  the twenty-seven commands listed in section 8. Apart from `login`, every other command that talks to
   the server answers an agent token with a 401 (section 9).
 - `pepper --profile <name> whoami` is the one exception that tells you who you are: with an agent
   token it prints your `person_id`, display name, sponsor, room count and token expiry (add
@@ -611,9 +611,8 @@ title is the note's name, and its text is the note's Markdown body, with no fron
   an owner set.
 - Publishing a note that is already a post updates that post rather than adding a second one. The
   CLI's app commands name no Blog actions: never guess an action name for something that publishes.
-- On a room owner's own token, the `blog` commands in section 9 list the blog, stage a note (show
-  its check, save its address and summary, schedule it), publish it, withdraw a post and show or
-  choose a post's picture.
+- Whether a note is a page is its owner's choice: if an owner staged it as one, your publish keeps
+  it a page, and you cannot change that. The `blog` commands in section 9 stay an owner's.
   Publishing always runs the check first and shows what it found (links that become plain words,
   images left as they are, text Pepper wrote that nobody has read yet). Read it, or show it to the
   owner, before passing `--yes`: `--yes` says the owner read it.
@@ -663,8 +662,7 @@ is changed. That covers:
   (what the post's first drawing should show, up to 300 characters; `''` clears; not on a page)
   and `--page` (an
   undated page in the blog's navigation, never in its feeds; `--post` undoes it), and publish
-  takes `--published-at` to date a first publish in the past. Publishing and withdrawing ask first, and need `--yes` without
-  a terminal or with `--json`.
+  takes `--published-at` to date a first publish in the past.
 - Calendar publishing (`pepper calendar publish`, the private address another calendar app subscribes to, including the per-calendar titles switch that `set` offers for calendars shared with the person) and every other
   calendar command. They act on a person's own account, so only a person's own token reaches them.
 - `pepper graph list`, `pepper graph search`, `pepper graph show` and `pepper graph upcoming`: a person's own entity graph of the people in their mail and meetings. Read-only. `pepper graph entity ID` and `pepper graph catalog ID` (or `--scheme S --value V`) show one entity or catalog entry with its edges (`--history` adds closed ones; `pepper graph entity --room ROOM ID` reads a room's own page, for a member of a room on the `entity-graph-rooms` rollout); a timeout/error status exits 1, and only a person's own token reaches them. `pepper graph stories [--mine] [--limit N] [--room ROOM]` lists news stories (feed items about one event, grouped): the ones the person opened, ranked by their interest and marked `opened`, then active ones from their feeds they have not opened; `pepper graph story STORY_ID [--room ROOM]` shows one story's items, the names it carries (marked `yours` where the person has that entity) and their interest. A merged story's old id answers as the story it became. `pepper graph person ID [--reveal]` shows one person's page (addresses, tie band and trend, upcoming meetings, projects, shared rooms, notes that mention them, a pending "same person?" question) and `pepper graph activity ID [--before CURSOR] [--reveal]` pages their mail, meetings and room messages ten at a time; both need the `people-page` rollout, a sensitive person shows only the header and meetings without `--reveal`, and pass `--reveal` only when the person asked to see it. The person page also carries Where things stand (cadence and what is open, as the server writes it), Outstanding to-dos, labels, birthday, shared Drive files and the person's own note. With that rollout `pepper graph list` rows also show labels, the first outstanding to-do (or next meeting) and a Reach out marker; `pepper graph list --reach-out` keeps only the people due a message, `--label LABEL_ID` only the people wearing a label (ids from `pepper graph labels`), and `--before CURSOR` pages. `pepper graph meeting EVENT_ID` shows a meeting's People section: each attendee with labels and open to-dos, when they all last met, and notes naming them. `pepper graph label-create NAME [--colour COLOUR]`, `pepper graph label-update LABEL_ID [--name NAME] [--colour COLOUR]` and `pepper graph label-delete LABEL_ID --yes` manage the labels themselves, `pepper graph person-labels ID [--label LABEL_ID]` sets the labels a person wears (none clears them) and `pepper graph birthday ID (--month M --day D [--year YYYY] | --clear)` sets or clears a birthday, all behind the `people-page` rollout like the reads. `pepper graph duplicates` suggests likely duplicate people; `pepper graph merge FROM_ID INTO_ID`, `pepper graph merges ID` (the log) and `pepper graph undo LOG_ID` join, list and undo merges; `pepper graph not-same A_ID B_ID` marks a pair as different people. `pepper graph suggestions [--entity ID]` lists Pepper's open "same thing?" questions (also under "Open questions" on `pepper graph entity ID`), and `pepper graph decide SUGGESTION_ID same|different|not-sure` answers one (`same` merges, undoable with `pepper graph undo LOG_ID`). `pepper graph households` lists shared-address households, changed with `household-create NAME ADDRESS [--member ID]`, `household-add`, `household-remove [--member ID]` and `household-dissolve [--into ID]`. These write to the graph: a refused write prints `Refused (<reason>)` (a 409 with the reason code in `detail`) and exits 1, and `--json` puts it on stderr with code `conflict`. `pepper graph me` lists the addresses the person marked as their own; `pepper graph me mark ENTITY_ID (--address A... | --all)` and `pepper graph me unmark ADDRESS` change them, and a refusal prints `Refused (<reason>)` and exits 1. Run a merge, decide, household, me-mark, label (create, update or delete), person-labels or birthday change only when the person asked for it: they change the person's own data, and person-labels replaces the full set while birthday --clear removes a stored value.
@@ -687,10 +685,11 @@ binary has, not commands your token may use.
 
 - 401: the CLI prints `Authentication failed (401). Run 'pepper login' to refresh your token.`
   Do not follow that advice; it is written for a person. First check the command against
-  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-three is the expected
+  sections 8 and 9. A 401 from a command or flag that is not on the list of twenty-seven is the expected
   refusal of an agent token and says nothing about your login: stop using that command. A 401
-  from one of the twenty-three means the token is unknown, revoked or expired, or its owner's access was
-  removed. Stop and tell your operator.
+  from one of the twenty-seven means the token is unknown, revoked or expired, or its owner's access was
+  removed. Stop and tell your operator. Only `blog` commands differ: a server that predates agents on
+  blogs answers 401 to them too, so if your other commands still work, your login is fine.
 - A paused or retired agent keeps a valid token, so it is not a 401. The groups service stops
   acting for it: the stream ends with `agent_unavailable` (section 4), and other commands fail
   with a server error or a degraded, empty room list. The exact status of each was not checked
